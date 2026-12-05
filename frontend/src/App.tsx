@@ -133,13 +133,21 @@ export default function App(): React.ReactElement {
   const handleLogout = async () => {
     await logoutTeacher();
     setCurrentUser(null);
+    setPage('overview');
     setAssignments([]);
     setActiveId(null);
     setDetail(null);
     setReviewQueue([]);
+    setReviewIdx(0);
+    setReviewMode('paper');
+    setScoreEdits({});
+    setChecklistEdits({});
+    setTeacherComment('');
+    setSelectedQuestionIdx(0);
     setAnalytics(null);
     setRuntimeSettings(null);
     setNewOcrToken('');
+    setUploadLogs([]);
     setStatusMsg('');
   };
 

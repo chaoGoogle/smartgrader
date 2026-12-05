@@ -40,7 +40,7 @@ class QuestionCreate(BaseModel):
     question_no: str = Field(..., min_length=1, max_length=64)
     title: str = Field(..., min_length=1, max_length=200)
     capability_tier: CapabilityTier
-    max_score: float = Field(..., gt=0, le=1000)
+    max_score: float = Field(..., gt=0, le=1000, allow_inf_nan=False)
     reference_image_id: Optional[int] = None
     diagram_as_scoring_point: bool = True
     verifier_plugin: Optional[str] = None
@@ -55,7 +55,7 @@ class AssignmentCreate(BaseModel):
 
     title: str = Field(..., min_length=1, max_length=200)
     course_name: str = Field(default="计算机组成原理 (408)", max_length=120)
-    total_score: float = Field(default=100.0, gt=0, le=1000)
+    total_score: float = Field(default=100.0, gt=0, le=1000, allow_inf_nan=False)
     roster_json: list[RosterStudent] = Field(default_factory=list)
 
 
@@ -71,7 +71,7 @@ class QuestionConfirmItem(BaseModel):
     """教师终审单题确认得分与 L3 清单勾选状态。"""
 
     question_id: int
-    final_score: float = Field(..., ge=0)
+    final_score: float = Field(..., ge=0, allow_inf_nan=False)
     checklist_state_json: Optional[list[dict[str, Any]]] = None
     feedback: Optional[str] = Field(default=None, max_length=2000)
 

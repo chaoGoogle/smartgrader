@@ -201,7 +201,16 @@ def _grade_l1_diagram_calc(question: AssignmentQuestion, text: str) -> dict[str,
         "student_tag_entry_bits": int(entry_m.group(1)) if entry_m else None,
         "student_total_capacity": cap_m.group(1) if cap_m else None,
     }
-    report = verifier_router.verify("cache_direct_map", payload)
+    try:
+        report = verifier_router.verify("cache_direct_map", payload)
+    except Exception as exc:
+        return {
+            "score": 0.0,
+            "needs_attention": True,
+            "attention_reason": "Cache 验算参数异常待人工核查",
+            "feedback": f"本题验算参数存在异常（{exc}），已自动转入人工复核队列。",
+            "diff": {"error": str(exc)},
+        }
     return {
         "score": report.suggested_score,
         "needs_attention": not report.passed,
@@ -244,9 +253,22 @@ def _grade_l2_binary_vertical(question: AssignmentQuestion, text: str) -> dict[s
             "final_sign_bit": sign_m.group(1) if sign_m else "0",
             "final_product": prod_m.group(1) if prod_m else None,
         }
-        report = verifier_router.verify("sign_mag_mul", payload)
+        verify_payload = payload
+        target_plugin = "sign_mag_mul"
     else:
-        report = verifier_router.verify(plugin_id, {**params, "max_score": question.max_score})
+        verify_payload = {**params, "max_score": question.max_score}
+        target_plugin = plugin_id
+
+    try:
+        report = verifier_router.verify(target_plugin, verify_payload)
+    except Exception as exc:
+        return {
+            "score": 0.0,
+            "needs_attention": True,
+            "attention_reason": "L2 验算器参数异常待人工核查",
+            "feedback": f"本题验算参数存在异常（{exc}），已自动转入人工复核队列。",
+            "diff": {"error": str(exc)},
+        }
 
     return {
         "score": report.suggested_score,

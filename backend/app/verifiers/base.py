@@ -101,7 +101,16 @@ def diff_bits(expected: str, actual: str) -> BitDiffResult:
 
 def parse_signed_fraction(raw: str) -> tuple[int, str, str]:
     """解析定点二进制小数真值（如 '+0.1101'、'-0.1011'），返回 (sign_bit, int_part, frac_part)。"""
-    s = raw.strip().replace("_", "").replace(" ", "")
+    s = (
+        raw.strip()
+        .replace("_", "")
+        .replace(" ", "")
+        .replace("−", "-")
+        .replace("–", "-")
+        .replace("—", "-")
+        .replace("－", "-")
+        .replace("＋", "+")
+    )
     sign_bit = 0
     if s.startswith("+"):
         s = s[1:]
@@ -114,6 +123,8 @@ def parse_signed_fraction(raw: str) -> tuple[int, str, str]:
     int_part = int_part or "0"
     if not frac_part or any(c not in "01" for c in int_part + frac_part):
         raise ValueError(f"包含非法比特字符：{raw!r}")
+    if len(int_part) + len(frac_part) > 64:
+        raise ValueError(f"二进制定点小数位宽超出 64 位安全上限：{len(int_part) + len(frac_part)}")
     return sign_bit, int_part, frac_part
 
 

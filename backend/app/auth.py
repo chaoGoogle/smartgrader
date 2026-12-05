@@ -101,8 +101,11 @@ def hash_password(plain_password: str) -> str:
     return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${dk.hex()}"
 
 
-def verify_password(plain_password: str, stored_hash: str) -> bool:
-    """使用常量时间比对验证明文密码与存储哈希是否一致。"""
+def verify_password(plain_password: str, stored_hash: str | None) -> bool:
+    """使用常量时间比对验证明文密码；用户不存在时仍执行同等 PBKDF2 迭代以消除计时枚举侧信道。"""
+    if not stored_hash:
+        hashlib.pbkdf2_hmac("sha256", plain_password.encode("utf-8"), b"smartgrader_salt", PBKDF2_ITERATIONS)
+        return False
     try:
         algo, iter_str, salt_hex, dk_hex = stored_hash.split("$", 3)
         if algo != "pbkdf2_sha256":
@@ -166,7 +169,7 @@ def decode_access_token(token: str) -> dict[str, Any]:
         raise HTTPException(status_code=401, detail="身份令牌解析失败") from exc
 
     exp = payload.get("exp")
-    if not isinstance(exp, int) or exp < int(time.time()):
+    if type(exp) is not int or exp < int(time.time()):
         raise HTTPException(status_code=401, detail="登录状态已过期，请重新登录")
     return payload
 

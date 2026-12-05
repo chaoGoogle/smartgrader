@@ -5,13 +5,15 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -89,6 +91,25 @@ app.add_middleware(
 )
 
 
+def _sanitize_json_value(value: Any) -> Any:
+    """递归清理非有限浮点数（NaN/Infinity），避免 422 校验错误序列化时触发 500。"""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_value(v) for v in value]
+    if isinstance(value, tuple):
+        return [_sanitize_json_value(v) for v in value]
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def handle_validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    """统一拦截请求参数校验失败并清理非法浮点输入，确保稳定返回 HTTP 422。"""
+    return JSONResponse(status_code=422, content={"detail": _sanitize_json_value(exc.errors())})
+
+
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     """为所有响应注入标准安全响应头，防止 MIME 嗅探与点击劫持。"""
@@ -96,6 +117,8 @@ async def add_security_headers(request: Request, call_next):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
     return response
 
 
@@ -354,7 +377,8 @@ def login_teacher(
     login_rate_limiter.check_allowed(rate_key)
 
     user = db.execute(select(TeacherUser).where(TeacherUser.username == uname)).scalar_one_or_none()
-    if user is None or not user.is_active or not verify_password(payload.password, user.password_hash):
+    password_ok = verify_password(payload.password, user.password_hash if user is not None else None)
+    if user is None or not user.is_active or not password_ok:
         login_rate_limiter.record_failure(rate_key)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
 
@@ -724,6 +748,14 @@ def create_submission(
         existing.student_name = payload.student_name
         existing.page_image_ids_json = payload.page_image_ids
         existing.review_status = ReviewStatus.PENDING_OCR.value
+        existing.final_total = None
+        existing.confirmed_at = None
+        existing.teacher_comment = ""
+        existing.priority_score = 0.0
+        existing.priority_tags_json = []
+        for g in existing.question_grades:
+            g.final_score = None
+            g.teacher_adjusted = False
         db.commit()
         db.refresh(existing)
         return _serialize_submission_detail(existing)
@@ -811,7 +843,7 @@ def confirm_submission_review(
         if grade is None:
             continue
         max_s = grade.question.max_score if grade.question else 100.0
-        if item.final_score < 0 or item.final_score > max_s:
+        if not math.isfinite(item.final_score) or item.final_score < 0 or item.final_score > max_s:
             raise HTTPException(
                 status_code=400,
                 detail=f"题目 {grade.question.question_no if grade.question else grade.question_id} 终审得分 {item.final_score} 超出合法区间 [0, {max_s}]",
@@ -824,9 +856,10 @@ def confirm_submission_review(
         if item.feedback is not None:
             grade.feedback = item.feedback
 
-    final_total = sum(
-        (g.final_score if g.final_score is not None else g.ai_draft_score) for g in sub.question_grades
-    )
+    for g in sub.question_grades:
+        if g.final_score is None:
+            g.final_score = g.ai_draft_score
+    final_total = sum((g.final_score or 0.0) for g in sub.question_grades)
     sub.final_total = round(final_total, 1)
     sub.teacher_comment = payload.teacher_comment
     sub.review_status = ReviewStatus.TEACHER_CONFIRMED.value
