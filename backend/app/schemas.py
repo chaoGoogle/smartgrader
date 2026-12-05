@@ -1,5 +1,5 @@
 """
-SmartGrader v2.2 FastAPI 请求与响应 Pydantic v2 模型定义。
+SmartGrader v2.2 FastAPI 请求与响应 Pydantic v2 模型定义（强枚举与边界校验）。
 """
 
 from __future__ import annotations
@@ -7,46 +7,48 @@ from __future__ import annotations
 from typing import Any, Optional
 from pydantic import BaseModel, Field
 
+from app.models import CapabilityTier
+
 
 class RosterStudent(BaseModel):
     """班级花名册单个学生条目。"""
 
-    student_no: str
-    student_name: str
-    note: str = ""
+    student_no: str = Field(..., min_length=1, max_length=64)
+    student_name: str = Field(..., min_length=1, max_length=100)
+    note: str = Field(default="", max_length=200)
 
 
 class QuestionCreate(BaseModel):
-    """新增或更新单题评价标准请求体。"""
+    """新增或更新单题评价标准请求体（强校验 capability_tier 合法枚举）。"""
 
-    order_index: int = 1
-    question_no: str
-    title: str
-    capability_tier: str
-    max_score: float = Field(..., gt=0)
+    order_index: int = Field(default=1, ge=1, le=200)
+    question_no: str = Field(..., min_length=1, max_length=64)
+    title: str = Field(..., min_length=1, max_length=200)
+    capability_tier: CapabilityTier
+    max_score: float = Field(..., gt=0, le=1000)
     reference_image_id: Optional[int] = None
     diagram_as_scoring_point: bool = True
     verifier_plugin: Optional[str] = None
     verifier_params_json: dict[str, Any] = Field(default_factory=dict)
     checklist_items_json: list[dict[str, Any]] = Field(default_factory=list)
     rubric_flags_json: dict[str, Any] = Field(default_factory=dict)
-    custom_prompt: str = ""
+    custom_prompt: str = Field(default="", max_length=4000)
 
 
 class AssignmentCreate(BaseModel):
     """创建作业批改任务请求体。"""
 
     title: str = Field(..., min_length=1, max_length=200)
-    course_name: str = Field(default="计算机组成原理 (408)")
-    total_score: float = Field(default=100.0, gt=0)
+    course_name: str = Field(default="计算机组成原理 (408)", max_length=120)
+    total_score: float = Field(default=100.0, gt=0, le=1000)
     roster_json: list[RosterStudent] = Field(default_factory=list)
 
 
 class SubmissionCreate(BaseModel):
     """创建或关联学生提交照片请求体。"""
 
-    student_no: str
-    student_name: str
+    student_no: str = Field(..., min_length=1, max_length=64)
+    student_name: str = Field(..., min_length=1, max_length=100)
     page_image_ids: list[int] = Field(default_factory=list)
 
 
@@ -56,14 +58,14 @@ class QuestionConfirmItem(BaseModel):
     question_id: int
     final_score: float = Field(..., ge=0)
     checklist_state_json: Optional[list[dict[str, Any]]] = None
-    feedback: Optional[str] = None
+    feedback: Optional[str] = Field(default=None, max_length=2000)
 
 
 class SubmissionConfirmRequest(BaseModel):
     """教师确认单份作业人工终审请求体。"""
 
     question_scores: list[QuestionConfirmItem]
-    teacher_comment: str = ""
+    teacher_comment: str = Field(default="", max_length=2000)
 
 
 class SettingsUpdateRequest(BaseModel):

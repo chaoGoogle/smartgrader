@@ -111,6 +111,7 @@ def _save_variant_pillow(
 def encode_four_variants(raw_bytes: bytes, sha: str, storage_root: Path) -> EncodedVariants:
     """
     纯 CPU 与磁盘图像四档派生函数（完全线程安全，可在 asyncio.to_thread 中并发执行）。
+    遇到损坏或截断图像时自动清理临时目录并抛出清晰 ValueError（映射 HTTP 400）。
     """
     asset_dir = storage_root / "assets" / sha[:2] / sha
     archive_path = asset_dir / "archive.webp"
@@ -121,11 +122,16 @@ def encode_four_variants(raw_bytes: bytes, sha: str, storage_root: Path) -> Enco
     save_fn = _save_variant_pyvips if HAS_PYVIPS else _save_variant_pillow
     engine_name = "pyvips" if HAS_PYVIPS else "pillow"
 
-    width, height = save_fn(raw_bytes, settings.image_archive_max_edge, settings.image_webp_quality, archive_path)
-    archive_bytes = archive_path.read_bytes()
-    save_fn(archive_bytes, settings.image_ocr_max_edge, 90, ocr_path)
-    save_fn(archive_bytes, settings.image_preview_max_edge, 86, preview_path)
-    save_fn(archive_bytes, settings.image_thumb_max_edge, 82, thumb_path)
+    try:
+        width, height = save_fn(raw_bytes, settings.image_archive_max_edge, settings.image_webp_quality, archive_path)
+        archive_bytes = archive_path.read_bytes()
+        save_fn(archive_bytes, settings.image_ocr_max_edge, 90, ocr_path)
+        save_fn(archive_bytes, settings.image_preview_max_edge, 86, preview_path)
+        save_fn(archive_bytes, settings.image_thumb_max_edge, 82, thumb_path)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"图片文件已损坏或无法正常解码：{exc}") from exc
 
     return EncodedVariants(
         width=width,

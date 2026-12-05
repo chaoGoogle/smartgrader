@@ -9,6 +9,8 @@ L1 / L2 / L3 分级路由批改与标准图反推核心服务。
 
 from __future__ import annotations
 
+import asyncio
+
 import re
 from pathlib import Path
 from typing import Any
@@ -327,6 +329,122 @@ def _grade_l3_circuit_drawing(
         "cropped_diagram_path": cropped_path_str,
         "diff": {"has_8_chips": has_8_chips, "has_decoder": has_decoder},
     }
+
+
+async def grade_assignment_concurrently(
+    db: Session,
+    submissions: list[Submission],
+    questions: list[AssignmentQuestion],
+    runtime_cfg: dict[str, Any] | None = None,
+    *, 
+    ocr_client: PaddleOCRVLClient | None = None,
+) -> int:
+    """
+    整班有界并发初评流水线：
+    - 阶段 1（并发 I/O + 线程池）：通过 asyncio.Semaphore(grading_concurrency) 并发调用飞桨 OCR 并复用连接池；
+    - 阶段 2（主线程安全写库）：统一在请求主线程落库初评草案，彻底避免跨线程共享 SQLAlchemy Session。
+    """
+    pending_subs = [s for s in submissions if s.review_status != ReviewStatus.TEACHER_CONFIRMED.value]
+    if not pending_subs:
+        return 0
+
+    # 预提取每份提交的首图资产（主线程安全读取）
+    asset_map: dict[int, ImageAsset | None] = {
+        s.id: (db.get(ImageAsset, int(s.page_image_ids_json[0])) if s.page_image_ids_json else None)
+        for s in pending_subs
+    }
+    opts = LayoutParsingOptions(
+        use_doc_orientation_classify=bool((runtime_cfg or {}).get('paddleocr_vl_use_orientation', settings.paddleocr_vl_use_orientation)),
+        use_doc_unwarping=bool((runtime_cfg or {}).get('paddleocr_vl_use_unwarping', settings.paddleocr_vl_use_unwarping)),
+        use_layout_detection=True,
+        visualize=False,
+    )
+    sem = asyncio.Semaphore(settings.grading_concurrency)
+    client = ocr_client or build_ocr_client_from_settings(runtime_cfg)
+
+    async def _run_one_ocr(sub: Submission) -> tuple[int, LayoutParsingResponse]:
+        async with sem:
+            asset = asset_map[sub.id]
+            if asset is not None:
+                resp = await client.parse_image_file(asset.ocr_path, options=opts, hint_student_no=sub.student_no)
+            else:
+                resp = await client.parse_image_bytes(b'mock', options=opts, hint_student_no=sub.student_no)
+            return sub.id, resp
+
+    if ocr_client is None:
+        async with client:
+            ocr_results = dict(await asyncio.gather(*(_run_one_ocr(s) for s in pending_subs)))
+    else:
+        ocr_results = dict(await asyncio.gather(*(_run_one_ocr(s) for s in pending_subs)))
+
+    for sub in pending_subs:
+        await _apply_ocr_result_to_submission(db, sub, questions, asset_map[sub.id], ocr_results[sub.id])
+    return len(pending_subs)
+
+
+async def _apply_ocr_result_to_submission(
+    db: Session,
+    submission: Submission,
+    questions: list[AssignmentQuestion],
+    first_asset: ImageAsset | None,
+    ocr_resp: LayoutParsingResponse,
+) -> Submission:
+    """将飞桨 OCR 解析结果按题型分发至 L1/L2/L3 引擎并落库为 ai_draft 草案。"""
+    blocks = ocr_resp.pages[0].parsing_res_list if ocr_resp.pages else []
+    page_dims = (ocr_resp.pages[0].width, ocr_resp.pages[0].height) if ocr_resp.pages else (0, 0)
+    full_text = '\n'.join(b.block_content for b in blocks)
+    storage_root = settings.ensure_directories()
+
+    for old in list(submission.question_grades):
+        db.delete(old)
+    db.flush()
+
+    total_draft = 0.0
+    priority_score = 0.0
+    priority_tags: list[str] = []
+
+    for idx, q in enumerate(questions):
+        block = blocks[idx] if idx < len(blocks) else None
+        q_text = block.block_content if block is not None else full_text
+        bbox = block.block_bbox if block is not None else None
+
+        if q.capability_tier == CapabilityTier.L1_TEXT.value:
+            res = _grade_l1_text(q, q_text)
+        elif q.capability_tier == CapabilityTier.L1_DIAGRAM_CALC.value:
+            res = _grade_l1_diagram_calc(q, q_text)
+        elif q.capability_tier == CapabilityTier.L2_BINARY_VERTICAL.value:
+            res = _grade_l2_binary_vertical(q, q_text)
+        else:
+            res = await asyncio.to_thread(_grade_l3_circuit_drawing, q, q_text, first_asset, bbox, page_dims, storage_root, submission.id)
+
+        grade = SubmissionQuestionGrade(
+            submission_id=submission.id,
+            question_id=q.id,
+            extracted_content_json={'ocr_text': q_text, 'bbox': bbox, 'ocr_log_id': ocr_resp.log_id},
+            verifier_diff_json=res.get('diff', {}),
+            checklist_state_json=res.get('checklist_state', []),
+            cropped_diagram_path=res.get('cropped_diagram_path'),
+            ai_draft_score=float(res['score']),
+            final_score=None,
+            needs_attention=bool(res['needs_attention']),
+            attention_reason=str(res.get('attention_reason', '')),
+            feedback=str(res.get('feedback', '')),
+        )
+        db.add(grade)
+        total_draft += float(res['score'])
+        if res['needs_attention']:
+            priority_score += 30.0 if q.capability_tier == CapabilityTier.L2_BINARY_VERTICAL.value else 20.0
+            if res.get('attention_reason'):
+                priority_tags.append(str(res['attention_reason']))
+
+    submission.ai_draft_total = round(total_draft, 1)
+    submission.final_total = None
+    submission.review_status = ReviewStatus.AI_DRAFT.value
+    submission.priority_score = priority_score
+    submission.priority_tags_json = priority_tags[:4]
+    db.commit()
+    db.refresh(submission)
+    return submission
 
 
 async def grade_submission_pipeline(

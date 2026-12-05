@@ -50,6 +50,7 @@ from app.security import (
 from app.services.excel_exporter import ReviewGateLockedError, build_gradebook_xlsx
 from app.services.grading_engine import (
     build_ocr_client_from_settings,
+    grade_assignment_concurrently,
     grade_submission_pipeline,
     reverse_engineer_rubric_from_tier,
 )
@@ -387,7 +388,9 @@ def add_question(assignment_id: int, payload: QuestionCreate, db: Session = Depe
     assignment = db.get(Assignment, assignment_id)
     if assignment is None:
         raise HTTPException(status_code=404, detail="未找到指定作业任务")
-    q = AssignmentQuestion(assignment_id=assignment_id, **payload.model_dump())
+    q_data = payload.model_dump()
+    q_data['capability_tier'] = payload.capability_tier.value
+    q = AssignmentQuestion(assignment_id=assignment_id, **q_data)
     db.add(q)
     db.commit()
     db.refresh(q)
@@ -400,7 +403,9 @@ def update_question(question_id: int, payload: QuestionCreate, db: Session = Dep
     q = db.get(AssignmentQuestion, question_id)
     if q is None:
         raise HTTPException(status_code=404, detail="未找到指定题目")
-    for k, v in payload.model_dump().items():
+    q_data = payload.model_dump()
+    q_data['capability_tier'] = payload.capability_tier.value
+    for k, v in q_data.items():
         setattr(q, k, v)
     db.commit()
     db.refresh(q)
@@ -414,6 +419,8 @@ async def reverse_rubric_from_image(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """上传教材/PPT 标准参考图（安全校验 + 非阻塞瘦身），由飞桨解析并反推核查清单草案。"""
+    if capability_tier not in {t.value for t in CapabilityTier}:
+        raise HTTPException(status_code=400, detail=f"非法能力分级枚举：{capability_tier}")
     raw = await read_validated_upload(file, settings.max_upload_bytes)
     try:
         ingest = await ingest_image_async(db, raw, file.filename or "reference.webp")
@@ -503,6 +510,9 @@ def create_submission(assignment_id: int, payload: SubmissionCreate, db: Session
     assignment = db.get(Assignment, assignment_id)
     if assignment is None:
         raise HTTPException(status_code=404, detail="未找到指定作业任务")
+    for aid in payload.page_image_ids:
+        if db.get(ImageAsset, aid) is None:
+            raise HTTPException(status_code=400, detail=f"关联的图片资产不存在：{aid}")
     existing = db.execute(
         select(Submission).where(
             Submission.assignment_id == assignment_id,
@@ -540,11 +550,9 @@ async def run_assignment_grading(assignment_id: int, db: Session = Depends(get_d
         raise HTTPException(status_code=400, detail="请先配置至少一道题目评价标准")
 
     runtime_cfg = _load_runtime_settings(db, include_secrets=True)
-    processed = 0
-    for sub in assignment.submissions:
-        if sub.review_status != ReviewStatus.TEACHER_CONFIRMED.value:
-            await grade_submission_pipeline(db, sub, assignment.questions, runtime_cfg=runtime_cfg)
-            processed += 1
+    processed = await grade_assignment_concurrently(
+        db, assignment.submissions, assignment.questions, runtime_cfg=runtime_cfg
+    )
 
     refreshed = _load_assignment_eager(db, assignment_id)
     assert refreshed is not None
@@ -594,6 +602,12 @@ def confirm_submission_review(
         grade = grade_map.get(item.question_id)
         if grade is None:
             continue
+        max_s = grade.question.max_score if grade.question else 100.0
+        if item.final_score < 0 or item.final_score > max_s:
+            raise HTTPException(
+                status_code=400,
+                detail=f"题目 {grade.question.question_no if grade.question else grade.question_id} 终审得分 {item.final_score} 超出合法区间 [0, {max_s}]",
+            )
         if abs(item.final_score - grade.ai_draft_score) > 1e-6:
             grade.teacher_adjusted = True
         grade.final_score = item.final_score

@@ -55,6 +55,7 @@ export default function App(): React.ReactElement {
   const [selectedQuestionIdx, setSelectedQuestionIdx] = useState<number>(0);
   const [analytics, setAnalytics] = useState<Awaited<ReturnType<typeof fetchAnalytics>> | null>(null);
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null);
+  const [newOcrToken, setNewOcrToken] = useState<string>('');
   const [uploadLogs, setUploadLogs] = useState<Array<{ name: string; info: string }>>([]);
   const [studentNoInput, setStudentNoInput] = useState<string>('202614');
   const [studentNameInput, setStudentNameInput] = useState<string>('李思远');
@@ -125,11 +126,19 @@ export default function App(): React.ReactElement {
         checklist_state_json: checklistEdits[g.question_id],
       }));
       await confirmSubmission(currentSub.id, payload, teacherComment);
-      await refreshActiveAssignment(activeId);
-      setAssignments(await fetchAssignments());
-      if (reviewIdx + 1 < reviewQueue.length) {
-        setReviewIdx(reviewIdx + 1);
-      }
+      const [d, q, a, list] = await Promise.all([
+        fetchAssignmentDetail(activeId),
+        fetchReviewQueue(activeId),
+        fetchAnalytics(activeId),
+        fetchAssignments(),
+      ]);
+      setDetail(d);
+      setReviewQueue(q.items);
+      setAnalytics(a);
+      setAssignments(list);
+      // 终审后队列会自动将待审卷置顶，精准切到第一份未终审答卷，杜绝漏审下一名学生
+      const nextPendingIdx = q.items.findIndex((item) => item.review_status !== 'teacher_confirmed');
+      setReviewIdx(nextPendingIdx >= 0 ? nextPendingIdx : 0);
       setStatusMsg(`已完成 ${currentSub.student_name}（${currentSub.student_no}）的人工终审确认。`);
     } catch (err) {
       setStatusMsg(`终审提交失败：${(err as Error).message}`);
@@ -633,6 +642,8 @@ export default function App(): React.ReactElement {
                             <div className="flex items-center gap-1 text-xs font-bold text-blue-700">
                               <input
                                 type="number"
+                                min={0}
+                                max={g.max_score}
                                 step="0.5"
                                 value={scoreEdits[g.question_id] ?? g.final_score}
                                 onChange={(e) =>
@@ -881,10 +892,13 @@ export default function App(): React.ReactElement {
                     </label>
                     <input
                       type="password"
-                      value={runtimeSettings.paddleocr_vl_token}
-                      onChange={(e) =>
-                        setRuntimeSettings({ ...runtimeSettings, paddleocr_vl_token: e.target.value })
+                      value={newOcrToken}
+                      placeholder={
+                        runtimeSettings.paddleocr_vl_token
+                          ? `已配置（${runtimeSettings.paddleocr_vl_token}），留空则保持不变`
+                          : '请输入 AI Studio Token（自建本地服务可留空）'
                       }
+                      onChange={(e) => setNewOcrToken(e.target.value)}
                       className="w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono"
                     />
                   </div>
@@ -908,8 +922,9 @@ export default function App(): React.ReactElement {
                   <div className="flex gap-2 pt-1">
                     <button
                       onClick={async () => {
-                        const saved = await saveSettings(runtimeSettings);
+                        const saved = await saveSettings({ ...runtimeSettings, paddleocr_vl_token: newOcrToken });
                         setRuntimeSettings(saved);
+                        setNewOcrToken('');
                         setStatusMsg('已保存飞桨 PaddleOCR-VL 与模型配置。');
                       }}
                       className="rounded-lg bg-blue-600 px-4 py-1.5 font-semibold text-white"

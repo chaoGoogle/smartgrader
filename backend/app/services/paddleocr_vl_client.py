@@ -182,9 +182,24 @@ class PaddleOCRVLClient:
         config: PaddleOCRVLConfig,
         http_client: Optional[httpx.AsyncClient] = None,
     ) -> None:
-        """初始化客户端，支持注入自定义 httpx.AsyncClient 用于测试与连接池复用。"""
+        """初始化客户端，支持注入自定义 httpx.AsyncClient 或通过 async with 复用持久连接池。"""
         self.config = config
         self._external_client = http_client
+        self._managed_client: Optional[httpx.AsyncClient] = None
+
+    async def __aenter__(self) -> "PaddleOCRVLClient":
+        """进入异步上下文时初始化持久连接池，批量批改时复用 TCP/TLS 连接。"""
+        if self._external_client is None and self.config.mode != DeploymentMode.MOCK:
+            limits = httpx.Limits(max_connections=20, max_keepalive_connections=10)
+            timeout = httpx.Timeout(self.config.timeout_seconds, connect=10.0)
+            self._managed_client = httpx.AsyncClient(timeout=timeout, limits=limits)
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        """退出异步上下文时优雅关闭内部连接池。"""
+        if self._managed_client is not None:
+            await self._managed_client.aclose()
+            self._managed_client = None
 
     async def parse_image_bytes(
         self,
@@ -271,8 +286,9 @@ class PaddleOCRVLClient:
         last_exc: Optional[Exception] = None
         for attempt in range(self.config.max_retries + 1):
             try:
-                if self._external_client is not None:
-                    response = await self._external_client.post(url, json=payload, headers=headers)
+                active_client = self._external_client or self._managed_client
+                if active_client is not None:
+                    response = await active_client.post(url, json=payload, headers=headers)
                 else:
                     timeout = httpx.Timeout(self.config.timeout_seconds, connect=10.0)
                     async with httpx.AsyncClient(timeout=timeout) as client:

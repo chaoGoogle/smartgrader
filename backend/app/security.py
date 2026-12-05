@@ -1,9 +1,9 @@
 """
-SmartGrader v2.2 安全防护核心模块。
+SmartGrader v2.2 安全防护核心模块（第四轮对抗性加固版）。
 集中提供：
-1. API 密钥脱敏与掩码识别（防止 GET /api/settings 明文回传密钥）；
-2. 出站 URL SSRF 防护（禁止非 http/https 协议与云厂商元数据地址）；
-3. 上传文件分块限流读取与图像魔数校验（防大文件 OOM 与伪造后缀文件）；
+1. API 密钥脱敏与精确掩码识别；
+2. 出站 URL 深度 SSRF 防护（拦截 IPv4-mapped IPv6、十进制/十六进制混淆 IP、云元数据地址与非 http/https 协议）；
+3. 上传文件分块限流读取与图像魔数校验；
 4. 存储目录路径穿越校验；
 5. Excel 单元格防公式注入转义。
 """
@@ -11,13 +11,13 @@ SmartGrader v2.2 安全防护核心模块。
 from __future__ import annotations
 
 import ipaddress
+import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import HTTPException, UploadFile
 
-# 允许的常见图像文件魔数头（含 JPEG/PNG/WebP/BMP/GIF/TIFF/HEIF）
 _BLOCKED_METADATA_HOSTS = {
     "169.254.169.254",
     "100.100.100.200",
@@ -40,16 +40,31 @@ def mask_secret(secret: str) -> str:
 
 
 def is_masked_placeholder(value: str) -> bool:
-    """判断前端提交的密钥是否为未修改的掩码占位符。"""
+    """精确判断前端提交的密钥是否为空或系统生成的掩码占位符（避免误吞真实新密钥）。"""
     v = (value or "").strip()
-    return v == "" or v.startswith("****")
+    return v == "" or bool(re.fullmatch(r"\*{4,}.{0,4}", v))
+
+
+def _check_ip_safety(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, field_name: str) -> None:
+    """校验 IP 地址（含解包 IPv4-mapped IPv6）是否命中云元数据或非法保留网段。"""
+    # 若为 IPv4-mapped IPv6（例如 ::ffff:169.254.169.254），必须先解包为 IPv4 再校验
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+
+    if str(ip) in _BLOCKED_METADATA_HOSTS:
+        raise HTTPException(status_code=400, detail=f"{field_name} 禁止指向云元数据或未指定地址")
+    if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        raise HTTPException(status_code=400, detail=f"{field_name} 禁止指向链路本地或保留网段地址")
+    # 拦截阿里云元数据 CGNAT 精准网段 100.100.100.200/32
+    if isinstance(ip, ipaddress.IPv4Address) and ip == ipaddress.IPv4Address("100.100.100.200"):
+        raise HTTPException(status_code=400, detail=f"{field_name} 禁止指向云元数据地址")
 
 
 def validate_outbound_url(raw_url: str, *, field_name: str = "URL") -> str:
     """
-    校验出站服务地址合法性，防范 SSRF 攻击：
+    校验出站服务地址合法性，防范多种 SSRF 绕过：
     - 仅允许 http / https 协议；
-    - 禁止指向云元数据地址（如 169.254.169.254、100.100.100.200）及链路本地网段；
+    - 拦截纯数字十进制 IP、十六进制 IP、IPv4-mapped IPv6（::ffff:169.254.169.254）与云元数据域名；
     - 放行本机 localhost/127.0.0.1 与校内局域网私有飞桨容器地址。
     """
     url = (raw_url or "").strip()
@@ -58,15 +73,25 @@ def validate_outbound_url(raw_url: str, *, field_name: str = "URL") -> str:
         raise HTTPException(status_code=400, detail=f"{field_name} 仅支持合法的 http/https 地址")
 
     host = parsed.hostname.lower().strip("[]")
-    if host in _BLOCKED_METADATA_HOSTS:
+    if host in _BLOCKED_METADATA_HOSTS or host.endswith(".metadata.google.internal"):
         raise HTTPException(status_code=400, detail=f"{field_name} 禁止指向云元数据地址")
+
+    # 拦截纯整数（十进制 IP 如 2852039166）或 0x 十六进制混淆 IP 写法
+    if re.fullmatch(r"(?:0x[0-9a-f]+|\d+)", host):
+        try:
+            int_ip = int(host, 0)
+            if 0 <= int_ip <= 0xFFFFFFFF:
+                _check_ip_safety(ipaddress.IPv4Address(int_ip), field_name)
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+        raise HTTPException(status_code=400, detail=f"{field_name} 禁止使用十进制或十六进制混淆 IP 格式")
 
     try:
         ip = ipaddress.ip_address(host)
-        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-            raise HTTPException(status_code=400, detail=f"{field_name} 禁止指向链路本地或保留网段地址")
+        _check_ip_safety(ip, field_name)
     except ValueError:
-        # 域名形式已通过黑名单校验
         pass
 
     return url
@@ -76,36 +101,25 @@ def is_valid_image_magic(head: bytes) -> bool:
     """校验文件头魔数字节，确保上传内容确为合法图像格式。"""
     if len(head) < 12:
         return False
-    # JPEG
     if head.startswith(b"\xff\xd8\xff"):
         return True
-    # PNG
     if head.startswith(b"\x89PNG\r\n\x1a\n"):
         return True
-    # WebP (RIFF....WEBP)
     if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return True
-    # BMP
     if head.startswith(b"BM"):
         return True
-    # GIF
     if head.startswith((b"GIF87a", b"GIF89a")):
         return True
-    # TIFF
     if head.startswith((b"II*\x00", b"MM\x00*")):
         return True
-    # HEIF / HEIC / AVIF (ISO Base Media ftyp box)
     if head[4:8] == b"ftyp":
         return True
     return False
 
 
 async def read_validated_upload(file: UploadFile, max_bytes: int) -> bytes:
-    """
-    分块读取上传文件并执行大小与魔数双校验：
-    - 超过 max_bytes 立即中断读取并抛出 HTTP 413，防止超大文件撑爆内存；
-    - 魔数不符合常见图像格式则抛出 HTTP 400。
-    """
+    """分块读取上传文件并执行大小上限与图像魔数双校验。"""
     chunks: list[bytes] = []
     total = 0
     chunk_size = 256 * 1024
