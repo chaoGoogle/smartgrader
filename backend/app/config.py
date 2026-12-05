@@ -1,0 +1,99 @@
+"""
+阅卷助手 SmartGrader 后端全局配置模块。
+统一管理数据库路径、本地图像存储目录、飞桨 PaddleOCR-VL 官方接口参数、
+L1 语义大模型接口及 100% 强制人工复核硬约束（系统锁定不可关闭）。
+"""
+
+from pathlib import Path
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """系统运行配置类，优先从环境变量或 .env 文件加载。"""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # 数据库与本地存储配置
+    smartgrader_database_url: str = Field(
+        default="sqlite:///./data/smartgrader.db",
+        description="SQLAlchemy 数据库连接串",
+    )
+    smartgrader_storage_dir: str = Field(
+        default="./data/storage",
+        description="作业原图、标准图与派生图存储根目录",
+    )
+
+    # 飞桨 PaddleOCR-VL 官方服务配置（POST /layout-parsing）
+    paddleocr_vl_base_url: str = Field(
+        default="http://localhost:8080",
+        description="飞桨 PaddleOCR-VL 服务基础地址（自建容器或 AI Studio 托管）",
+    )
+    paddleocr_vl_token: str = Field(
+        default="",
+        description="百度 AI Studio 鉴权 Token（自建本地服务可留空）",
+    )
+    paddleocr_vl_mock_mode: bool = Field(
+        default=True,
+        description="是否启用离线 Mock 模式（未启动 GPU 服务时用于演示与测试）",
+    )
+    paddleocr_vl_use_orientation: bool = Field(
+        default=True,
+        description="是否开启文档方向分类自动旋正（useDocOrientationClassify）",
+    )
+    paddleocr_vl_use_unwarping: bool = Field(
+        default=True,
+        description="是否开启曲面/折痕展平矫正（useDocUnwarping）",
+    )
+    paddleocr_vl_timeout_seconds: float = Field(
+        default=120.0,
+        description="调用飞桨 OCR 接口超时秒数",
+    )
+
+    # L1 语义初评大模型配置（OpenAI 协议兼容）
+    llm_api_base_url: str = Field(
+        default="https://api.deepseek.com/v1",
+        description="OpenAI 协议兼容接口地址",
+    )
+    llm_api_key: str = Field(
+        default="",
+        description="语义大模型 API Key",
+    )
+    llm_model_name: str = Field(
+        default="deepseek-reasoner",
+        description="L1 简答题初评与标准图反推模型名",
+    )
+    llm_mock_mode: bool = Field(
+        default=True,
+        description="是否启用语义判分离线 Mock 模式",
+    )
+
+    # 大图视觉无损瘦身与三档派生参数
+    image_archive_max_edge: int = Field(default=2560, description="归档底图长边上限")
+    image_ocr_max_edge: int = Field(default=2048, description="OCR 推理图长边上限")
+    image_preview_max_edge: int = Field(default=1280, description="复核台预览图长边上限")
+    image_thumb_max_edge: int = Field(default=320, description="列表缩略图长边上限")
+    image_webp_quality: int = Field(default=92, description="归档 WebP 视觉无损质量")
+
+    # 系统硬约束（不可通过环境变量关闭）
+    @property
+    def mandatory_human_review_locked(self) -> bool:
+        """强制全量人工复核门禁：系统永久锁定为 True，禁止跳过复核。"""
+        return True
+
+    def ensure_directories(self) -> Path:
+        """确保本地存储与数据库父目录存在并返回存储根路径。"""
+        storage = Path(self.smartgrader_storage_dir).resolve()
+        storage.mkdir(parents=True, exist_ok=True)
+        if self.smartgrader_database_url.startswith("sqlite:///"):
+            db_rel = self.smartgrader_database_url.replace("sqlite:///", "", 1)
+            if db_rel != ":memory:":
+                Path(db_rel).resolve().parent.mkdir(parents=True, exist_ok=True)
+        return storage
+
+
+settings = Settings()
