@@ -292,16 +292,19 @@ def _grade_l3_circuit_drawing(
     cropped_path_str: str | None = None
     if image_asset is not None:
         dest = storage_root / "crops" / f"sub_{submission_id}_q_{question.id}.webp"
-        if diagram_bbox and len(diagram_bbox) == 4:
-            crop_roi_from_archive(
-                image_asset.archive_path,
-                bbox=diagram_bbox,
-                dest_path=dest,
-                source_width=page_dims[0] or None,
-                source_height=page_dims[1] or None,
-            )
-            cropped_path_str = str(dest)
-        else:
+        if diagram_bbox and len(diagram_bbox) == 4 and Path(image_asset.archive_path).exists():
+            try:
+                crop_roi_from_archive(
+                    image_asset.archive_path,
+                    bbox=diagram_bbox,
+                    dest_path=dest,
+                    source_width=page_dims[0] or None,
+                    source_height=page_dims[1] or None,
+                )
+                cropped_path_str = str(dest)
+            except Exception:
+                cropped_path_str = image_asset.preview_path if Path(image_asset.preview_path).exists() else None
+        elif Path(image_asset.preview_path).exists():
             cropped_path_str = image_asset.preview_path
 
     has_8_chips = ("8" in text and "16K" in text.upper()) or ("8片" in text)
@@ -342,6 +345,7 @@ def _grade_l3_circuit_drawing(
             }
         )
 
+    draft_score = min(question.max_score, round(draft_score, 1))
     return {
         "score": draft_score,
         "needs_attention": True,

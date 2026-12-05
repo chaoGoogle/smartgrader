@@ -82,11 +82,21 @@ class CacheDirectMapVerifier:
 
     def verify(self, req: CacheDirectMapRequest) -> CacheDirectMapReport:
         """精确推导三位宽、每行标记项位宽及总容量，支持图框融合与漏加脏位连带容错。"""
+        if req.words_per_block <= 0 or req.word_size_bits <= 0 or req.cache_data_words <= 0:
+            raise ValueError("Cache 块大小、字长与总字数必须为正整数")
+        if (req.words_per_block * req.word_size_bits) % 8 != 0 or req.cache_data_words % req.words_per_block != 0:
+            raise ValueError("Cache 参数无法整除换算为字节与行数")
         block_bytes = (req.words_per_block * req.word_size_bits) // 8
         cache_lines = req.cache_data_words // req.words_per_block
-        exp_offset = int(round(math.log2(block_bytes)))
-        exp_index = int(round(math.log2(cache_lines)))
+        if block_bytes <= 0 or (block_bytes & (block_bytes - 1)) != 0:
+            raise ValueError(f"块大小 {block_bytes}B 必须为 2 的正整数次幂")
+        if cache_lines <= 0 or (cache_lines & (cache_lines - 1)) != 0:
+            raise ValueError(f"Cache 行数 {cache_lines} 必须为 2 的正整数次幂")
+        exp_offset = block_bytes.bit_length() - 1
+        exp_index = cache_lines.bit_length() - 1
         exp_tag = req.main_mem_addr_bits - exp_index - exp_offset
+        if exp_tag < 0:
+            raise ValueError(f"主存地址位宽({req.main_mem_addr_bits})小于 Cache 索引与块内偏移之和({exp_index + exp_offset})")
 
         # 每行标记项 = Tag + 有效位(1) + 脏位(回写法1) + 替换位(0)
         dirty_bits = 1 if req.write_back else 0
@@ -230,8 +240,24 @@ class CacheDirectMapVerifier:
                 )
             )
         else:
-            stu_bits = parse_capacity_to_bits(req.student_total_capacity, word_size_bits=req.word_size_bits)
-            if stu_bits == exp_total_bits:
+            try:
+                stu_bits: int | None = parse_capacity_to_bits(req.student_total_capacity, word_size_bits=req.word_size_bits)
+            except ValueError:
+                stu_bits = None
+            if stu_bits is None:
+                independent_errors += 1
+                deduction += 6.0
+                checks.append(
+                    FieldCheckResult(
+                        field_name="total_capacity",
+                        status=FieldStatus.INDEPENDENT_ERROR,
+                        expected_standard=exp_kbits_label,
+                        actual=str(req.student_total_capacity),
+                        deducted=True,
+                        message=f"学生总容量表达式 '{req.student_total_capacity}' 无法自动解析，请教师目视核对（标准答案 {exp_kbits_label}）",
+                    )
+                )
+            elif stu_bits == exp_total_bits:
                 checks.append(
                     FieldCheckResult(
                         field_name="total_capacity",

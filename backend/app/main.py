@@ -24,7 +24,9 @@ from app.auth import (
     create_access_token,
     get_current_user,
     hash_password,
+    ip_login_rate_limiter,
     login_rate_limiter,
+    register_rate_limiter,
     require_admin_user,
     verify_password,
 )
@@ -338,8 +340,16 @@ def health_check() -> dict[str, Any]:
 
 
 @app.post("/api/auth/register")
-def register_teacher(payload: RegisterRequest, response: Response, db: Session = Depends(get_db)) -> dict[str, Any]:
-    """注册教师账号：首位注册者自动成为管理员，后续注册者为教师角色，并自动下发登录态。"""
+def register_teacher(
+    payload: RegisterRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """注册教师账号：含按 IP 防刷限流，首位注册者自动成为管理员，后续注册者为教师角色。"""
+    client_ip = request.client.host if request.client else "unknown"
+    register_rate_limiter.check_allowed(client_ip)
+    register_rate_limiter.record_failure(client_ip)
     uname = payload.username.strip().lower()
     exists = db.execute(select(TeacherUser).where(TeacherUser.username == uname)).scalar_one_or_none()
     if exists is not None:
@@ -379,11 +389,13 @@ def login_teacher(
     uname = payload.username.strip().lower()
     client_ip = request.client.host if request.client else "unknown"
     rate_key = f"{client_ip}:{uname}"
+    ip_login_rate_limiter.check_allowed(client_ip)
     login_rate_limiter.check_allowed(rate_key)
 
     user = db.execute(select(TeacherUser).where(TeacherUser.username == uname)).scalar_one_or_none()
     password_ok = verify_password(payload.password, user.password_hash if user is not None else None)
     if user is None or not user.is_active or not password_ok:
+        ip_login_rate_limiter.record_failure(client_ip)
         login_rate_limiter.record_failure(rate_key)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
 

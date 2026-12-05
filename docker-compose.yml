@@ -5,11 +5,13 @@ services:
     ports:
       - "8000:8000"
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       - SMARTGRADER_DATABASE_URL=sqlite:////app/data/smartgrader.db
       - SMARTGRADER_STORAGE_DIR=/app/data/storage
       - PADDLEOCR_VL_BASE_URL=${PADDLEOCR_VL_BASE_URL:-http://paddleocr-vl-api:8080}
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-}
     volumes:
       - ./data:/app/data
     restart: unless-stopped

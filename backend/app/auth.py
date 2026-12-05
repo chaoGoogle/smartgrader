@@ -80,7 +80,9 @@ class LoginRateLimiter:
         self._records.clear()
 
 
-login_rate_limiter = LoginRateLimiter()
+login_rate_limiter = LoginRateLimiter(max_failures=10, window_seconds=60)
+ip_login_rate_limiter = LoginRateLimiter(max_failures=30, window_seconds=60)
+register_rate_limiter = LoginRateLimiter(max_failures=15, window_seconds=60)
 
 
 def _b64url_encode(data: bytes) -> str:

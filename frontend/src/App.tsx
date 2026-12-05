@@ -163,7 +163,7 @@ export default function App(): React.ReactElement {
     setStatusMsg('');
   };
 
-  const currentSub = reviewQueue[reviewIdx] ?? null;
+  const currentSub = reviewQueue[reviewIdx] ?? reviewQueue[0] ?? null;
 
   // 切换当前审阅学生时同步本地分数与 L3 核查清单草稿
   useEffect(() => {
@@ -241,6 +241,8 @@ export default function App(): React.ReactElement {
     try {
       const created = await seed408Demo();
       setActiveId(created.id);
+      setReviewIdx(0);
+      setSelectedQuestionIdx(0);
       setAssignments(await fetchAssignments());
       await refreshActiveAssignment(created.id);
       setStatusMsg('已生成《计算机组成原理》(408) 四题示例任务并完成 L1/L2/L3 初评草案。');
@@ -315,19 +317,20 @@ export default function App(): React.ReactElement {
   };
 
   /** 切换 L3 核查清单勾选并实时重算本题终审分值。 */
-  const toggleL3Check = (questionId: number, itemId: string) => {
+  const toggleL3Check = (questionId: number, itemId: string, maxScore: number) => {
     setChecklistEdits((prev) => {
       const list = (prev[questionId] || []).map((item) =>
         item.id === itemId ? { ...item, checked: !item.checked } : item,
       );
-      const sum = list.reduce((acc, it) => acc + (it.checked ? it.points : 0), 0);
+      const rawSum = list.reduce((acc, it) => acc + (it.checked ? it.points : 0), 0);
+      const sum = Math.min(maxScore, Number(rawSum.toFixed(1)));
       setScoreEdits((s) => ({ ...s, [questionId]: sum }));
       return { ...prev, [questionId]: list };
     });
   };
 
   const pendingCount = detail?.pending_review_count ?? 0;
-  const activeQuestion = detail?.questions[selectedQuestionIdx] ?? null;
+  const activeQuestion = detail?.questions[selectedQuestionIdx] ?? detail?.questions[0] ?? null;
   const l3Grade = currentSub?.question_grades.find((g) => g.capability_tier === 'L3_CIRCUIT_DRAWING') ?? null;
 
   if (!authChecked) {
@@ -580,6 +583,8 @@ export default function App(): React.ReactElement {
                             <button
                               onClick={async () => {
                                 setActiveId(a.id);
+                                setReviewIdx(0);
+                                setSelectedQuestionIdx(0);
                                 await refreshActiveAssignment(a.id);
                                 setPage('review');
                               }}
@@ -645,6 +650,17 @@ export default function App(): React.ReactElement {
                       />
                     </label>
                   </div>
+
+                  {activeQuestion.reference_image_url && (
+                    <div className="mb-4 rounded-lg border border-slate-200 bg-slate-50 p-3">
+                      <div className="mb-1.5 text-xs font-semibold text-slate-600">已绑定标准参考图（L3 双图对照与反推基准）</div>
+                      <img
+                        src={activeQuestion.reference_image_url}
+                        alt="本题标准参考图"
+                        className="max-h-60 rounded border border-slate-200 object-contain"
+                      />
+                    </div>
+                  )}
 
                   <div className="space-y-2">
                     {activeQuestion.checklist_items_json.map((item) => (
@@ -882,11 +898,23 @@ export default function App(): React.ReactElement {
                       ))}
                     </div>
 
-                    <div className="mt-4 flex items-center justify-between border-t pt-3">
+                    <div className="mt-3">
+                      <label className="mb-1 block text-xs font-semibold text-slate-600">教师终审评语（随成绩单导出）</label>
+                      <textarea
+                        rows={2}
+                        maxLength={2000}
+                        value={teacherComment}
+                        onChange={(e) => setTeacherComment(e.target.value)}
+                        placeholder="可选：填写针对该生的订正建议或加减分说明…"
+                        className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                      />
+                    </div>
+
+                    <div className="mt-3 flex items-center justify-between border-t pt-3">
                       <div className="text-sm">
                         终审总分：
                         <strong className="text-lg text-blue-700">
-                          {Object.values(scoreEdits).reduce((a, b) => a + b, 0)}
+                          {Number(Object.values(scoreEdits).reduce((a, b) => a + b, 0).toFixed(1))}
                         </strong>{' '}
                         / {detail?.total_score ?? 100}
                       </div>
@@ -939,7 +967,7 @@ export default function App(): React.ReactElement {
                             <input
                               type="checkbox"
                               checked={item.checked}
-                              onChange={() => toggleL3Check(l3Grade.question_id, item.id)}
+                              onChange={() => toggleL3Check(l3Grade.question_id, item.id, l3Grade.max_score)}
                               className="mt-0.5"
                             />
                             <div className="flex-1">
