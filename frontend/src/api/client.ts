@@ -1,0 +1,255 @@
+/**
+ * SmartGrader v2.2 前端 REST API 客户端封装。
+ * 与 FastAPI 后端 /api/* 生产路由一一对应。
+ */
+
+export interface AssignmentSummary {
+  id: number;
+  title: string;
+  course_name: string;
+  total_score: number;
+  question_count: number;
+  roster_count: number;
+  submitted_count: number;
+  graded_count: number;
+  confirmed_count: number;
+  pending_review_count: number;
+  can_publish_official: boolean;
+}
+
+export interface QuestionItem {
+  id: number;
+  assignment_id: number;
+  order_index: number;
+  question_no: string;
+  title: string;
+  capability_tier: string;
+  max_score: number;
+  reference_image_url: string | null;
+  diagram_as_scoring_point: boolean;
+  verifier_plugin: string | null;
+  verifier_params_json: Record<string, unknown>;
+  checklist_items_json: Array<{ id: string; label: string; desc: string; points: number; mode: string }>;
+  custom_prompt: string;
+}
+
+export interface AssignmentDetail extends AssignmentSummary {
+  questions: QuestionItem[];
+  missing_students: Array<{ student_no: string; student_name: string; note?: string }>;
+}
+
+export interface L2StepDiff {
+  step: number;
+  multiplier_bit: string;
+  operation: string;
+  expected_shifted_p: string;
+  expected_shifted_q: string;
+  student_shifted_p: string;
+  student_shifted_q: string;
+  status: 'exact_match' | 'carry_over_exempt' | 'independent_error' | 'missing';
+  mismatch_indices: number[];
+  deducted_points: number;
+  note: string;
+}
+
+export interface L3CheckItem {
+  id: string;
+  label: string;
+  desc: string;
+  points: number;
+  mode: string;
+  checked: boolean;
+  ai_suggested: boolean;
+  reason: string;
+}
+
+export interface SubmissionQuestionGrade {
+  id: number;
+  question_id: number;
+  question_no: string;
+  question_title: string;
+  capability_tier: string;
+  max_score: number;
+  reference_image_url: string | null;
+  extracted_content_json: { ocr_text?: string };
+  verifier_diff_json: { step_diffs?: L2StepDiff[]; summary?: string };
+  checklist_state_json: L3CheckItem[];
+  cropped_diagram_url: string | null;
+  ai_draft_score: number;
+  final_score: number;
+  needs_attention: boolean;
+  attention_reason: string;
+  feedback: string;
+  teacher_adjusted: boolean;
+}
+
+export interface SubmissionDetail {
+  id: number;
+  assignment_id: number;
+  student_no: string;
+  student_name: string;
+  review_status: 'pending_ocr' | 'ai_draft' | 'teacher_confirmed';
+  priority_score: number;
+  priority_tags: string[];
+  ai_draft_total: number;
+  final_total: number | null;
+  teacher_comment: string;
+  pages: Array<{ asset_id: number; preview_url: string; archive_url: string; thumb_url: string }>;
+  question_grades: SubmissionQuestionGrade[];
+}
+
+export interface RuntimeSettings {
+  paddleocr_vl_base_url: string;
+  paddleocr_vl_token: string;
+  paddleocr_vl_mock_mode: boolean;
+  paddleocr_vl_use_orientation: boolean;
+  paddleocr_vl_use_unwarping: boolean;
+  llm_api_base_url: string;
+  llm_api_key: string;
+  llm_model_name: string;
+  llm_mock_mode: boolean;
+  image_lossless_slim_enabled: boolean;
+  mandatory_human_review_locked: boolean;
+  verifier_plugins: Array<{ plugin_id: string; name: string; enabled: boolean }>;
+}
+
+/** 统一 JSON 请求辅助函数。 */
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(url, init);
+  if (!resp.ok) {
+    const text = await resp.text();
+    throw new Error(text || `HTTP ${resp.status}`);
+  }
+  return resp.json() as Promise<T>;
+}
+
+/** 获取全部作业任务摘要列表。 */
+export function fetchAssignments(): Promise<AssignmentSummary[]> {
+  return requestJson('/api/assignments');
+}
+
+/** 一键创建《计算机组成原理》(408) 示例任务并完成 L1/L2/L3 初评。 */
+export function seed408Demo(): Promise<AssignmentSummary> {
+  return requestJson('/api/assignments/seed-408-demo', { method: 'POST' });
+}
+
+/** 获取作业详情与逐题标准。 */
+export function fetchAssignmentDetail(id: number): Promise<AssignmentDetail> {
+  return requestJson(`/api/assignments/${id}`);
+}
+
+/** 获取按疑难优先级排序的全量人工复核队列。 */
+export function fetchReviewQueue(
+  id: number,
+): Promise<{ summary: AssignmentSummary; items: SubmissionDetail[] }> {
+  return requestJson(`/api/assignments/${id}/review-queue`);
+}
+
+/** 上传已瘦身的学生手写照片（服务端执行 SHA-256 去重与 pyvips 三档派生）。 */
+export async function uploadHomeworkImage(file: File): Promise<{
+  asset_id: number;
+  deduplicated: boolean;
+  saved_ratio: number;
+  width: number;
+  height: number;
+  preview_url: string;
+}> {
+  const fd = new FormData();
+  fd.append('file', file);
+  return requestJson('/api/images/upload', { method: 'POST', body: fd });
+}
+
+/** 为学生创建提交并绑定图片资产。 */
+export function createSubmission(
+  assignmentId: number,
+  studentNo: string,
+  studentName: string,
+  pageImageIds: number[],
+): Promise<SubmissionDetail> {
+  return requestJson(`/api/assignments/${assignmentId}/submissions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      student_no: studentNo,
+      student_name: studentName,
+      page_image_ids: pageImageIds,
+    }),
+  });
+}
+
+/** 触发整班作业的飞桨 PaddleOCR-VL 路由初评。 */
+export function triggerGrading(assignmentId: number): Promise<{ processed_count: number; summary: AssignmentSummary }> {
+  return requestJson(`/api/assignments/${assignmentId}/grade`, { method: 'POST' });
+}
+
+/** 提交单份人工终审确认（状态流转至 teacher_confirmed）。 */
+export function confirmSubmission(
+  submissionId: number,
+  questionScores: Array<{
+    question_id: number;
+    final_score: number;
+    checklist_state_json?: L3CheckItem[];
+  }>,
+  teacherComment: string,
+): Promise<SubmissionDetail> {
+  return requestJson(`/api/submissions/${submissionId}/confirm`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ question_scores: questionScores, teacher_comment: teacherComment }),
+  });
+}
+
+/** 上传标准参考图自动反推核查清单草案。 */
+export async function reverseRubricImage(
+  capabilityTier: string,
+  file: File,
+): Promise<{ reference_image_url: string; suggested_title: string; note: string; checklist_items: Array<{ id: string; label: string; desc: string; points: number; mode: string }> }> {
+  const fd = new FormData();
+  fd.append('capability_tier', capabilityTier);
+  fd.append('file', file);
+  return requestJson('/api/questions/reverse-rubric', { method: 'POST', body: fd });
+}
+
+/** 获取学情诊断数据与签发门禁状态。 */
+export function fetchAnalytics(assignmentId: number): Promise<{
+  summary: AssignmentSummary;
+  confirmed_avg_score: number;
+  question_stats: Array<{
+    question_id: number;
+    question_no: string;
+    title: string;
+    capability_tier: string;
+    max_score: number;
+    avg_score: number;
+    score_rate_pct: number;
+    advice: string;
+  }>;
+  student_rows: Array<{
+    submission_id: number;
+    student_no: string;
+    student_name: string;
+    ai_draft_total: number;
+    final_total: number | null;
+    review_status: string;
+  }>;
+}> {
+  return requestJson(`/api/assignments/${assignmentId}/analytics`);
+}
+
+/** 读取与更新飞桨 PaddleOCR-VL 产线及大模型设置。 */
+export function fetchSettings(): Promise<RuntimeSettings> {
+  return requestJson('/api/settings');
+}
+
+export function saveSettings(payload: Partial<RuntimeSettings>): Promise<RuntimeSettings> {
+  return requestJson('/api/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+/** 测试飞桨 PaddleOCR-VL 官方接口连通性。 */
+export function testOcrConnection(): Promise<{ ok: boolean; endpoint: string; detail: string }> {
+  return requestJson('/api/settings/test-ocr', { method: 'POST' });
+}
