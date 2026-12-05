@@ -1,11 +1,11 @@
 """
-SmartGrader v2.2 安全防护核心模块（第四轮对抗性加固版）。
+SmartGrader v2.2 安全防护核心模块（第七轮对抗性加固版）。
 集中提供：
 1. API 密钥脱敏与精确掩码识别；
-2. 出站 URL 深度 SSRF 防护（拦截 IPv4-mapped IPv6、十进制/十六进制混淆 IP、云元数据地址与非 http/https 协议）；
+2. 出站 URL 深度 SSRF 防护（拦截八进制/十六进制/整数/简写混淆 IP、IPv4-mapped IPv6、尾部点域名、URL 凭据混淆与云元数据地址）；
 3. 上传文件分块限流读取与图像魔数校验；
 4. 存储目录路径穿越校验；
-5. Excel 单元格防公式注入转义。
+5. Excel 单元格防公式注入转义（含前导空白与换行符穿透防护）。
 """
 
 from __future__ import annotations
@@ -26,7 +26,8 @@ _BLOCKED_METADATA_HOSTS = {
     "fd00:ec2::254",
 }
 
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_CHARS = ("=", "+", "-", "@")
+_NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)$")
 
 
 def mask_secret(secret: str) -> str:
@@ -47,7 +48,6 @@ def is_masked_placeholder(value: str) -> bool:
 
 def _check_ip_safety(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, field_name: str) -> None:
     """校验 IP 地址（含解包 IPv4-mapped IPv6）是否命中云元数据或非法保留网段。"""
-    # 若为 IPv4-mapped IPv6（例如 ::ffff:169.254.169.254），必须先解包为 IPv4 再校验
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
 
@@ -55,38 +55,46 @@ def _check_ip_safety(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, field_na
         raise HTTPException(status_code=400, detail=f"{field_name} 禁止指向云元数据或未指定地址")
     if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
         raise HTTPException(status_code=400, detail=f"{field_name} 禁止指向链路本地或保留网段地址")
-    # 拦截阿里云元数据 CGNAT 精准网段 100.100.100.200/32
     if isinstance(ip, ipaddress.IPv4Address) and ip == ipaddress.IPv4Address("100.100.100.200"):
         raise HTTPException(status_code=400, detail=f"{field_name} 禁止指向云元数据地址")
 
 
+def _reject_obfuscated_ipv4_host(host: str, field_name: str) -> None:
+    """拦截八进制（0251.0376...）、十六进制（0xa9...）、整数与简写（169.254.43518）混淆 IPv4。"""
+    parts = host.split(".")
+    if 1 <= len(parts) <= 4 and all(_NUMERIC_LABEL_RE.fullmatch(part) for part in parts):
+        is_obfuscated = (
+            len(parts) != 4
+            or any(part.startswith("0x") for part in parts)
+            or any(len(part) > 1 and part.startswith("0") for part in parts)
+        )
+        if is_obfuscated:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{field_name} 禁止使用八进制、十六进制、整数或简写混淆 IP 格式",
+            )
+
+
 def validate_outbound_url(raw_url: str, *, field_name: str = "URL") -> str:
     """
-    校验出站服务地址合法性，防范多种 SSRF 绕过：
-    - 仅允许 http / https 协议；
-    - 拦截纯数字十进制 IP、十六进制 IP、IPv4-mapped IPv6（::ffff:169.254.169.254）与云元数据域名；
+    校验出站服务地址合法性，防范各类 SSRF 绕过：
+    - 仅允许 http / https 协议，禁止内嵌 userinfo（user:pass@host）；
+    - 去除域名尾部点后校验云元数据黑名单；
+    - 拦截八进制/十六进制/整数/简写混淆 IP 与 IPv4-mapped IPv6（::ffff:169.254.169.254）；
     - 放行本机 localhost/127.0.0.1 与校内局域网私有飞桨容器地址。
     """
     url = (raw_url or "").strip()
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise HTTPException(status_code=400, detail=f"{field_name} 仅支持合法的 http/https 地址")
+    if parsed.username is not None or parsed.password is not None:
+        raise HTTPException(status_code=400, detail=f"{field_name} 禁止在 URL 中内嵌用户名或密码凭据")
 
-    host = parsed.hostname.lower().strip("[]")
-    if host in _BLOCKED_METADATA_HOSTS or host.endswith(".metadata.google.internal"):
+    host = parsed.hostname.lower().strip("[]").rstrip(".")
+    if not host or host in _BLOCKED_METADATA_HOSTS or host.endswith(".metadata.google.internal"):
         raise HTTPException(status_code=400, detail=f"{field_name} 禁止指向云元数据地址")
 
-    # 拦截纯整数（十进制 IP 如 2852039166）或 0x 十六进制混淆 IP 写法
-    if re.fullmatch(r"(?:0x[0-9a-f]+|\d+)", host):
-        try:
-            int_ip = int(host, 0)
-            if 0 <= int_ip <= 0xFFFFFFFF:
-                _check_ip_safety(ipaddress.IPv4Address(int_ip), field_name)
-        except HTTPException:
-            raise
-        except Exception:
-            pass
-        raise HTTPException(status_code=400, detail=f"{field_name} 禁止使用十进制或十六进制混淆 IP 格式")
+    _reject_obfuscated_ipv4_host(host, field_name)
 
     try:
         ip = ipaddress.ip_address(host)
@@ -153,7 +161,9 @@ def assert_safe_storage_path(target: Path, storage_root: Path) -> Path:
 
 
 def sanitize_excel_cell(value: Any) -> Any:
-    """防止 Excel/CSV 公式注入：对以 =/+/-/@ 等危险字符开头的文本加单引号转义。"""
-    if isinstance(value, str) and value and value[0] in _FORMULA_PREFIXES:
-        return "'" + value
+    """防止 Excel/CSV 公式注入：拦截直接或经前导空格/制表/换行修饰的 =/+/-/@ 公式载荷。"""
+    if isinstance(value, str) and value:
+        stripped = value.lstrip(" \t\r\n")
+        if value[0] in ("\t", "\r", "\n") or (stripped and stripped[0] in _FORMULA_CHARS):
+            return "'" + value
     return value

@@ -1,13 +1,21 @@
 """
-SmartGrader v2.2 FastAPI 请求与响应 Pydantic v2 模型定义（含教师注册/登录与强枚举校验）。
+SmartGrader v2.2 FastAPI 请求与响应 Pydantic v2 模型定义（含强非空、长度上限与非有限浮点防护）。
 """
 
 from __future__ import annotations
 
 from typing import Any, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.models import CapabilityTier
+
+
+def _require_non_blank(value: str) -> str:
+    """去除首尾空白并拒绝纯空白字符串，防止空标题/空姓名入库。"""
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("字段内容不能为空白字符")
+    return cleaned
 
 
 class RegisterRequest(BaseModel):
@@ -16,6 +24,12 @@ class RegisterRequest(BaseModel):
     username: str = Field(..., min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_]+$")
     display_name: str = Field(..., min_length=1, max_length=100)
     password: str = Field(..., min_length=8, max_length=128)
+
+    @field_validator("display_name")
+    @classmethod
+    def _validate_display_name(cls, v: str) -> str:
+        """校验教师显示姓名不可为纯空白。"""
+        return _require_non_blank(v)
 
 
 class LoginRequest(BaseModel):
@@ -32,9 +46,15 @@ class RosterStudent(BaseModel):
     student_name: str = Field(..., min_length=1, max_length=100)
     note: str = Field(default="", max_length=200)
 
+    @field_validator("student_no", "student_name")
+    @classmethod
+    def _validate_student_fields(cls, v: str) -> str:
+        """校验花名册学号与姓名不可为纯空白。"""
+        return _require_non_blank(v)
+
 
 class QuestionCreate(BaseModel):
-    """新增或更新单题评价标准请求体（强校验 capability_tier 合法枚举）。"""
+    """新增或更新单题评价标准请求体（强校验 capability_tier 合法枚举与非空标题）。"""
 
     order_index: int = Field(default=1, ge=1, le=200)
     question_no: str = Field(..., min_length=1, max_length=64)
@@ -45,9 +65,15 @@ class QuestionCreate(BaseModel):
     diagram_as_scoring_point: bool = True
     verifier_plugin: Optional[str] = None
     verifier_params_json: dict[str, Any] = Field(default_factory=dict)
-    checklist_items_json: list[dict[str, Any]] = Field(default_factory=list)
+    checklist_items_json: list[dict[str, Any]] = Field(default_factory=list, max_length=50)
     rubric_flags_json: dict[str, Any] = Field(default_factory=dict)
     custom_prompt: str = Field(default="", max_length=4000)
+
+    @field_validator("question_no", "title")
+    @classmethod
+    def _validate_question_text(cls, v: str) -> str:
+        """校验题号与题目标题不可为纯空白。"""
+        return _require_non_blank(v)
 
 
 class AssignmentCreate(BaseModel):
@@ -56,15 +82,27 @@ class AssignmentCreate(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
     course_name: str = Field(default="计算机组成原理 (408)", max_length=120)
     total_score: float = Field(default=100.0, gt=0, le=1000, allow_inf_nan=False)
-    roster_json: list[RosterStudent] = Field(default_factory=list)
+    roster_json: list[RosterStudent] = Field(default_factory=list, max_length=500)
+
+    @field_validator("title", "course_name")
+    @classmethod
+    def _validate_assignment_text(cls, v: str) -> str:
+        """校验作业标题与课程名称不可为纯空白。"""
+        return _require_non_blank(v)
 
 
 class SubmissionCreate(BaseModel):
-    """创建或关联学生提交照片请求体。"""
+    """创建或关联学生提交照片请求体（单次最多绑定 20 页图片）。"""
 
     student_no: str = Field(..., min_length=1, max_length=64)
     student_name: str = Field(..., min_length=1, max_length=100)
-    page_image_ids: list[int] = Field(default_factory=list)
+    page_image_ids: list[int] = Field(default_factory=list, max_length=20)
+
+    @field_validator("student_no", "student_name")
+    @classmethod
+    def _validate_sub_text(cls, v: str) -> str:
+        """校验提交学生学号与姓名不可为纯空白。"""
+        return _require_non_blank(v)
 
 
 class QuestionConfirmItem(BaseModel):

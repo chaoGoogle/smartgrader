@@ -32,6 +32,7 @@ export interface QuestionItem {
   title: string;
   capability_tier: string;
   max_score: number;
+  reference_image_id: number | null;
   reference_image_url: string | null;
   diagram_as_scoring_point: boolean;
   verifier_plugin: string | null;
@@ -120,12 +121,31 @@ export interface RuntimeSettings {
   verifier_plugins: Array<{ plugin_id: string; name: string; enabled: boolean }>;
 }
 
-/** 统一 JSON 请求辅助函数。 */
+let onUnauthorizedCb: (() => void) | null = null;
+
+/** 注册会话过期（401）全局回调，用于自动切回登录页。 */
+export function setUnauthorizedHandler(cb: (() => void) | null): void {
+  onUnauthorizedCb = cb;
+}
+
+/** 统一 JSON 请求辅助函数（自动解析 FastAPI 错误明细并处理会话过期 401）。 */
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, { credentials: 'same-origin', ...init });
   if (!resp.ok) {
+    if (resp.status === 401 && !url.startsWith('/api/auth/')) {
+      onUnauthorizedCb?.();
+    }
     const text = await resp.text();
-    throw new Error(text || `HTTP ${resp.status}`);
+    let message = text || `HTTP ${resp.status}`;
+    try {
+      const parsed = JSON.parse(text) as { detail?: unknown };
+      if (typeof parsed.detail === 'string' && parsed.detail) {
+        message = parsed.detail;
+      }
+    } catch {
+      // 非 JSON 响应保持原文本
+    }
+    throw new Error(message);
   }
   return resp.json() as Promise<T>;
 }
@@ -210,11 +230,43 @@ export function confirmSubmission(
 export async function reverseRubricImage(
   capabilityTier: string,
   file: File,
-): Promise<{ reference_image_url: string; suggested_title: string; note: string; checklist_items: Array<{ id: string; label: string; desc: string; points: number; mode: string }> }> {
+): Promise<{
+  reference_image_id: number;
+  reference_image_url: string;
+  verifier_plugin: string | null;
+  verifier_params: Record<string, unknown>;
+  suggested_title: string;
+  note: string;
+  checklist_items: Array<{ id: string; label: string; desc: string; points: number; mode: string }>;
+}> {
   const fd = new FormData();
   fd.append('capability_tier', capabilityTier);
   fd.append('file', file);
   return requestJson('/api/questions/reverse-rubric', { method: 'POST', body: fd });
+}
+
+/** 持久化更新单题标准参考图、能力分级与核查清单。 */
+export function updateQuestion(
+  questionId: number,
+  payload: {
+    order_index: number;
+    question_no: string;
+    title: string;
+    capability_tier: string;
+    max_score: number;
+    reference_image_id: number | null;
+    diagram_as_scoring_point: boolean;
+    verifier_plugin: string | null;
+    verifier_params_json: Record<string, unknown>;
+    checklist_items_json: Array<{ id: string; label: string; desc: string; points: number; mode: string }>;
+    custom_prompt: string;
+  },
+): Promise<QuestionItem> {
+  return requestJson(`/api/questions/${questionId}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
 }
 
 /** 获取学情诊断数据与签发门禁状态。 */

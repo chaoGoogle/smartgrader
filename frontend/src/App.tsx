@@ -19,12 +19,14 @@ import {
   registerTeacher,
   reverseRubricImage,
   saveSettings,
+  setUnauthorizedHandler,
   seed408Demo,
   testOcrConnection,
   triggerGrading,
+  updateQuestion,
   uploadHomeworkImage,
 } from './api/client';
-import { usePrefetchNext } from './hooks/usePrefetchNext';
+import { clearPrefetchCache, usePrefetchNext } from './hooks/usePrefetchNext';
 import { SlimmedImageResult, slimImageBeforeUpload } from './utils/imageSlimmer';
 
 type PageId = 'overview' | 'rubric' | 'upload' | 'review' | 'analytics' | 'settings';
@@ -87,7 +89,7 @@ export default function App(): React.ReactElement {
   }, []);
 
   /** 初始化拉取任务列表与飞桨引擎配置（需已登录）。 */
-  const bootstrap = useCallback(async () => {
+  const bootstrap = useCallback(async (preferredId?: number | null) => {
     const me = await fetchCurrentUser();
     setCurrentUser(me);
     setAuthChecked(true);
@@ -96,11 +98,20 @@ export default function App(): React.ReactElement {
     setAssignments(list);
     setRuntimeSettings(cfg);
     if (list.length > 0) {
-      const targetId = activeId ?? list[0].id;
+      const targetId = preferredId ?? list[0].id;
       setActiveId(targetId);
       await refreshActiveAssignment(targetId);
     }
-  }, [activeId, refreshActiveAssignment]);
+  }, [refreshActiveAssignment]);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      clearPrefetchCache();
+      setCurrentUser(null);
+      setStatusMsg('登录状态已过期，请重新登录');
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
 
   useEffect(() => {
     bootstrap().catch((err) => {
@@ -132,6 +143,7 @@ export default function App(): React.ReactElement {
   /** 退出登录并清空内存状态。 */
   const handleLogout = async () => {
     await logoutTeacher();
+    clearPrefetchCache();
     setCurrentUser(null);
     setPage('overview');
     setAssignments([]);
@@ -270,16 +282,33 @@ export default function App(): React.ReactElement {
     }
   };
 
-  /** 标准参考图上传并触发 AI 反推文字核查清单。 */
+  /** 标准参考图上传、AI 反推文字核查清单并立即持久化回写至当前题目。 */
   const handleReverseRubric = async (file: File | null, tier: string) => {
-    if (!file) return;
+    if (!file || !activeQuestion || !activeId) return;
     setBusy(true);
     try {
       const slim = await slimImageBeforeUpload(file, 2560);
       const res = await reverseRubricImage(tier, slim.file);
-      setStatusMsg(`${res.note}（参考图瘦身节省 ${slim.savedPercent}）`);
+      await updateQuestion(activeQuestion.id, {
+        order_index: activeQuestion.order_index,
+        question_no: activeQuestion.question_no,
+        title: activeQuestion.title,
+        capability_tier: activeQuestion.capability_tier,
+        max_score: activeQuestion.max_score,
+        reference_image_id: res.reference_image_id,
+        diagram_as_scoring_point: activeQuestion.diagram_as_scoring_point,
+        verifier_plugin: res.verifier_plugin ?? activeQuestion.verifier_plugin,
+        verifier_params_json:
+          Object.keys(res.verifier_params || {}).length > 0
+            ? res.verifier_params
+            : activeQuestion.verifier_params_json,
+        checklist_items_json: res.checklist_items.length > 0 ? res.checklist_items : activeQuestion.checklist_items_json,
+        custom_prompt: activeQuestion.custom_prompt,
+      });
+      await refreshActiveAssignment(activeId);
+      setStatusMsg(`已保存标准参考图并更新核查清单：${res.note}（参考图瘦身节省 ${slim.savedPercent}）`);
     } catch (err) {
-      setStatusMsg(`标准图反推失败：${(err as Error).message}`);
+      setStatusMsg(`标准图反推或保存失败：${(err as Error).message}`);
     } finally {
       setBusy(false);
     }
@@ -795,12 +824,14 @@ export default function App(): React.ReactElement {
                                 max={g.max_score}
                                 step="0.5"
                                 value={scoreEdits[g.question_id] ?? g.final_score}
-                                onChange={(e) =>
+                                onChange={(e) => {
+                                  const raw = Number(e.target.value);
+                                  const clamped = Number.isFinite(raw) ? Math.min(g.max_score, Math.max(0, raw)) : 0;
                                   setScoreEdits((prev) => ({
                                     ...prev,
-                                    [g.question_id]: Number(e.target.value),
-                                  }))
-                                }
+                                    [g.question_id]: clamped,
+                                  }));
+                                }}
                                 className="w-14 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-center"
                               />
                               <span>/ {g.max_score}</span>

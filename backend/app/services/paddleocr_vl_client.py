@@ -193,7 +193,7 @@ class PaddleOCRVLClient:
         if self._external_client is None and self.config.mode != DeploymentMode.MOCK:
             limits = httpx.Limits(max_connections=20, max_keepalive_connections=10)
             timeout = httpx.Timeout(self.config.timeout_seconds, connect=10.0)
-            self._managed_client = httpx.AsyncClient(timeout=timeout, limits=limits)
+            self._managed_client = httpx.AsyncClient(timeout=timeout, limits=limits, follow_redirects=False)
         return self
 
     async def __aexit__(self, *_args: object) -> None:
@@ -261,7 +261,7 @@ class PaddleOCRVLClient:
 
         url = self.config.endpoint_url()
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
                 # 仅探测基础路径或 OPTIONS，不上传空文档消耗配额
                 resp = await client.options(url, headers=self.config.build_headers())
                 return {
@@ -292,7 +292,7 @@ class PaddleOCRVLClient:
                     response = await active_client.post(url, json=payload, headers=headers)
                 else:
                     timeout = httpx.Timeout(self.config.timeout_seconds, connect=10.0)
-                    async with httpx.AsyncClient(timeout=timeout) as client:
+                    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
                         response = await client.post(url, json=payload, headers=headers)
 
                 if response.status_code == 200:

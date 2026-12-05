@@ -65,6 +65,7 @@ from app.services.grading_engine import (
     reverse_engineer_rubric_from_tier,
 )
 from app.services.image_pipeline import ingest_image_async
+from app.services.paddleocr_vl_client import PaddleOCRVLError
 from app.verifiers.router import verifier_router
 
 
@@ -92,16 +93,20 @@ app.add_middleware(
 
 
 def _sanitize_json_value(value: Any) -> Any:
-    """递归清理非有限浮点数（NaN/Infinity），避免 422 校验错误序列化时触发 500。"""
-    if isinstance(value, float) and not math.isfinite(value):
+    """递归清理非有限浮点与异常对象（如 ValueError），确保 422 响应恒定可 JSON 序列化。"""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, BaseException):
         return str(value)
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
     if isinstance(value, dict):
-        return {k: _sanitize_json_value(v) for k, v in value.items()}
-    if isinstance(value, list):
+        return {str(k): _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
         return [_sanitize_json_value(v) for v in value]
-    if isinstance(value, tuple):
-        return [_sanitize_json_value(v) for v in value]
-    return value
+    return str(value)
 
 
 @app.exception_handler(RequestValidationError)
@@ -634,7 +639,10 @@ async def reverse_rubric_from_image(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     client = build_ocr_client_from_settings(_load_runtime_settings(db, include_secrets=True))
-    ocr_res = await client.parse_image_file(ingest.asset.ocr_path)
+    try:
+        ocr_res = await client.parse_image_file(ingest.asset.ocr_path)
+    except PaddleOCRVLError as exc:
+        raise HTTPException(status_code=502, detail=f"飞桨 PaddleOCR-VL 解析失败：{exc}") from exc
     text = ocr_res.pages[0].markdown_text if ocr_res.pages else ""
     draft = reverse_engineer_rubric_from_tier(capability_tier, ocr_text=text)
     return {
@@ -739,7 +747,9 @@ def create_submission(
     for aid in payload.page_image_ids:
         _require_owned_image(db, aid, current_user, not_found_status=400)
     existing = db.execute(
-        select(Submission).where(
+        select(Submission)
+        .options(selectinload(Submission.question_grades))
+        .where(
             Submission.assignment_id == assignment_id,
             Submission.student_no == payload.student_no,
         )
@@ -785,9 +795,12 @@ async def run_assignment_grading(
         raise HTTPException(status_code=400, detail="请先配置至少一道题目评价标准")
 
     runtime_cfg = _load_runtime_settings(db, include_secrets=True)
-    processed = await grade_assignment_concurrently(
-        db, assignment.submissions, assignment.questions, runtime_cfg=runtime_cfg
-    )
+    try:
+        processed = await grade_assignment_concurrently(
+            db, assignment.submissions, assignment.questions, runtime_cfg=runtime_cfg
+        )
+    except PaddleOCRVLError as exc:
+        raise HTTPException(status_code=502, detail=f"飞桨 PaddleOCR-VL 批改服务调用失败：{exc}") from exc
 
     refreshed = _load_assignment_eager(db, assignment_id)
     assert refreshed is not None
@@ -836,6 +849,8 @@ def confirm_submission_review(
     if sub is None:
         raise HTTPException(status_code=404, detail="未找到指定学生提交记录")
     _require_owned_assignment(db, sub.assignment_id, current_user)
+    if sub.review_status == ReviewStatus.PENDING_OCR.value or not sub.question_grades:
+        raise HTTPException(status_code=400, detail="该答卷尚未完成初评解析，请先执行初评后再人工终审")
 
     grade_map = {g.question_id: g for g in sub.question_grades}
     for item in payload.question_scores:
