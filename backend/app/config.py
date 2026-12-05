@@ -1,7 +1,7 @@
 """
 阅卷助手 SmartGrader 后端全局配置模块。
 统一管理数据库路径、本地图像存储目录、飞桨 PaddleOCR-VL 官方接口参数、
-L1 语义大模型接口及 100% 强制人工复核硬约束（系统锁定不可关闭）。
+安全防护阈值、并发度控制及 100% 强制人工复核硬约束（系统锁定不可关闭）。
 """
 
 from pathlib import Path
@@ -27,6 +27,15 @@ class Settings(BaseSettings):
         default="./data/storage",
         description="作业原图、标准图与派生图存储根目录",
     )
+
+    # 安全与 CORS 配置（禁止 wildcard + credentials）
+    cors_allow_origins: str = Field(
+        default="http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000",
+        description="逗号分隔的允许跨域来源白名单",
+    )
+    max_upload_mb: int = Field(default=25, ge=1, le=100, description="单张上传图片体积上限（MB）")
+    max_image_pixels: int = Field(default=40_000_000, description="单图最大像素上限（防解压炸弹）")
+    grading_concurrency: int = Field(default=4, ge=1, le=16, description="整班并发初评最大并发数")
 
     # 飞桨 PaddleOCR-VL 官方服务配置（POST /layout-parsing）
     paddleocr_vl_base_url: str = Field(
@@ -79,7 +88,16 @@ class Settings(BaseSettings):
     image_thumb_max_edge: int = Field(default=320, description="列表缩略图长边上限")
     image_webp_quality: int = Field(default=92, description="归档 WebP 视觉无损质量")
 
-    # 系统硬约束（不可通过环境变量关闭）
+    @property
+    def cors_origins_list(self) -> list[str]:
+        """解析允许的跨域白名单列表。"""
+        return [item.strip() for item in self.cors_allow_origins.split(",") if item.strip()]
+
+    @property
+    def max_upload_bytes(self) -> int:
+        """返回单图上传字节上限。"""
+        return self.max_upload_mb * 1024 * 1024
+
     @property
     def mandatory_human_review_locked(self) -> bool:
         """强制全量人工复核门禁：系统永久锁定为 True，禁止跳过复核。"""
