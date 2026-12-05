@@ -1,0 +1,617 @@
+"""
+阅卷助手 SmartGrader v2.2 FastAPI 后端主入口。
+提供任务管理、一题一标（含标准图反推）、大图无损瘦身入库与强缓存分发、
+飞桨 PaddleOCR-VL 路由初评、100% 强制人工复核台、学情诊断与双 Sheet 签发导出全部生产接口。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.config import settings
+from app.database import get_db, init_db
+from app.models import (
+    Assignment,
+    AssignmentQuestion,
+    CapabilityTier,
+    ImageAsset,
+    ReviewStatus,
+    Submission,
+    SubmissionQuestionGrade,
+    SystemSetting,
+)
+from app.schemas import (
+    AssignmentCreate,
+    QuestionCreate,
+    SettingsUpdateRequest,
+    SubmissionConfirmRequest,
+    SubmissionCreate,
+)
+from app.services.excel_exporter import ReviewGateLockedError, build_gradebook_xlsx
+from app.services.grading_engine import (
+    build_ocr_client_from_settings,
+    grade_submission_pipeline,
+    reverse_engineer_rubric_from_tier,
+)
+from app.services.image_pipeline import ingest_image
+from app.verifiers.router import verifier_router
+
+app = FastAPI(
+    title="阅卷助手 SmartGrader API",
+    version="2.2.0",
+    description="面向《计算机组成原理》(408) 的 L1/L2/L3 分级手写批改与 100% 强制人工复核工作台后端",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    """应用启动时初始化数据库与存储目录。"""
+    init_db()
+
+
+def _load_runtime_settings(db: Session) -> dict[str, Any]:
+    """合并默认配置与数据库持久化配置，并永久锁定强制人工复核门禁。"""
+    defaults = {
+        "paddleocr_vl_base_url": settings.paddleocr_vl_base_url,
+        "paddleocr_vl_token": settings.paddleocr_vl_token,
+        "paddleocr_vl_mock_mode": settings.paddleocr_vl_mock_mode,
+        "paddleocr_vl_use_orientation": settings.paddleocr_vl_use_orientation,
+        "paddleocr_vl_use_unwarping": settings.paddleocr_vl_use_unwarping,
+        "llm_api_base_url": settings.llm_api_base_url,
+        "llm_api_key": settings.llm_api_key,
+        "llm_model_name": settings.llm_model_name,
+        "llm_mock_mode": settings.llm_mock_mode,
+        "image_lossless_slim_enabled": True,
+    }
+    row = db.get(SystemSetting, "engine_config")
+    if row and isinstance(row.value_json, dict):
+        defaults.update(row.value_json)
+    defaults["mandatory_human_review_locked"] = True
+    defaults["verifier_plugins"] = verifier_router.list_plugins()
+    return defaults
+
+
+def _serialize_assignment_summary(assignment: Assignment) -> dict[str, Any]:
+    """将作业任务序列化为总览摘要结构。"""
+    subs = assignment.submissions
+    confirmed = sum(1 for s in subs if s.review_status == ReviewStatus.TEACHER_CONFIRMED.value)
+    graded = sum(1 for s in subs if s.review_status != ReviewStatus.PENDING_OCR.value)
+    roster_total = len(assignment.roster_json or []) or len(subs)
+    return {
+        "id": assignment.id,
+        "title": assignment.title,
+        "course_name": assignment.course_name,
+        "total_score": assignment.total_score,
+        "question_count": len(assignment.questions),
+        "roster_count": roster_total,
+        "submitted_count": len(subs),
+        "graded_count": graded,
+        "confirmed_count": confirmed,
+        "pending_review_count": max(0, len(subs) - confirmed),
+        "can_publish_official": len(subs) > 0 and confirmed == len(subs),
+        "created_at": assignment.created_at.isoformat() if assignment.created_at else None,
+    }
+
+
+def _serialize_question(q: AssignmentQuestion) -> dict[str, Any]:
+    """序列化单题评价标准详情。"""
+    return {
+        "id": q.id,
+        "assignment_id": q.assignment_id,
+        "order_index": q.order_index,
+        "question_no": q.question_no,
+        "title": q.title,
+        "capability_tier": q.capability_tier,
+        "max_score": q.max_score,
+        "reference_image_id": q.reference_image_id,
+        "reference_image_url": f"/api/images/{q.reference_image_id}/preview" if q.reference_image_id else None,
+        "diagram_as_scoring_point": q.diagram_as_scoring_point,
+        "verifier_plugin": q.verifier_plugin,
+        "verifier_params_json": q.verifier_params_json,
+        "checklist_items_json": q.checklist_items_json,
+        "rubric_flags_json": q.rubric_flags_json,
+        "custom_prompt": q.custom_prompt,
+    }
+
+
+def _serialize_submission_detail(sub: Submission) -> dict[str, Any]:
+    """序列化单份作业完整复核详情（含每题提取内容、L2 Diff 与 L3 清单）。"""
+    page_urls = [
+        {
+            "asset_id": aid,
+            "preview_url": f"/api/images/{aid}/preview",
+            "archive_url": f"/api/images/{aid}/archive",
+            "thumb_url": f"/api/images/{aid}/thumb",
+        }
+        for aid in (sub.page_image_ids_json or [])
+    ]
+    grades = []
+    for g in sorted(sub.question_grades, key=lambda x: x.question.order_index if x.question else x.question_id):
+        grades.append(
+            {
+                "id": g.id,
+                "question_id": g.question_id,
+                "question_no": g.question.question_no if g.question else "",
+                "question_title": g.question.title if g.question else "",
+                "capability_tier": g.question.capability_tier if g.question else "",
+                "max_score": g.question.max_score if g.question else 0.0,
+                "reference_image_url": (
+                    f"/api/images/{g.question.reference_image_id}/preview"
+                    if (g.question and g.question.reference_image_id)
+                    else None
+                ),
+                "extracted_content_json": g.extracted_content_json,
+                "verifier_diff_json": g.verifier_diff_json,
+                "checklist_state_json": g.checklist_state_json,
+                "cropped_diagram_url": f"/api/grades/{g.id}/cropped-diagram" if g.cropped_diagram_path else None,
+                "ai_draft_score": g.ai_draft_score,
+                "final_score": g.final_score if g.final_score is not None else g.ai_draft_score,
+                "needs_attention": g.needs_attention,
+                "attention_reason": g.attention_reason,
+                "feedback": g.feedback,
+                "teacher_adjusted": g.teacher_adjusted,
+            }
+        )
+    return {
+        "id": sub.id,
+        "assignment_id": sub.assignment_id,
+        "student_no": sub.student_no,
+        "student_name": sub.student_name,
+        "review_status": sub.review_status,
+        "priority_score": sub.priority_score,
+        "priority_tags": sub.priority_tags_json or [],
+        "ai_draft_total": sub.ai_draft_total,
+        "final_total": sub.final_total,
+        "teacher_comment": sub.teacher_comment,
+        "confirmed_at": sub.confirmed_at.isoformat() if sub.confirmed_at else None,
+        "pages": page_urls,
+        "question_grades": grades,
+    }
+
+
+@app.get("/api/health")
+def health_check() -> dict[str, Any]:
+    """系统存活健康检查接口。"""
+    return {
+        "status": "ok",
+        "version": "2.2.0",
+        "mandatory_human_review_locked": settings.mandatory_human_review_locked,
+    }
+
+
+@app.get("/api/settings")
+def get_system_settings(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """读取当前飞桨 PaddleOCR-VL 产线、大模型与图像瘦身配置。"""
+    return _load_runtime_settings(db)
+
+
+@app.put("/api/settings")
+def update_system_settings(payload: SettingsUpdateRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """保存飞桨产线与大模型接口配置（100% 强制人工复核门禁不可关闭）。"""
+    row = db.get(SystemSetting, "engine_config")
+    data = payload.model_dump()
+    if row is None:
+        row = SystemSetting(key="engine_config", value_json=data)
+        db.add(row)
+    else:
+        row.value_json = data
+    db.commit()
+    return _load_runtime_settings(db)
+
+
+@app.post("/api/settings/test-ocr")
+async def test_ocr_connection(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """测试当前配置的飞桨 PaddleOCR-VL 官方 /layout-parsing 服务连通性。"""
+    client = build_ocr_client_from_settings(_load_runtime_settings(db))
+    return await client.health_check()
+
+
+@app.get("/api/assignments")
+def list_assignments(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    """查询全部作业批改任务摘要列表。"""
+    rows = db.execute(select(Assignment).order_by(Assignment.id.desc())).scalars().all()
+    return [_serialize_assignment_summary(a) for a in rows]
+
+
+@app.post("/api/assignments")
+def create_assignment(payload: AssignmentCreate, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """新建作业批改任务。"""
+    assignment = Assignment(
+        title=payload.title,
+        course_name=payload.course_name,
+        total_score=payload.total_score,
+        roster_json=[r.model_dump() for r in payload.roster_json],
+    )
+    db.add(assignment)
+    db.commit()
+    db.refresh(assignment)
+    return _serialize_assignment_summary(assignment)
+
+
+@app.post("/api/assignments/seed-408-demo")
+async def seed_408_demo_assignment(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """一键初始化《计算机组成原理》(408) 完整示例任务（含 L1/L2/L3 四道标准题与演示提交）。"""
+    assignment = Assignment(
+        title="计组期中手写大题（第 2–5 章）",
+        course_name="计算机组成原理 (408)",
+        total_score=100.0,
+        roster_json=[
+            {"student_no": "202601", "student_name": "张小明"},
+            {"student_no": "202629", "student_name": "王雨桐"},
+            {"student_no": "202603", "student_name": "周明轩"},
+            {"student_no": "202619", "student_name": "刘宇航", "note": "尚未提交"},
+        ],
+    )
+    db.add(assignment)
+    db.flush()
+
+    presets = [
+        (1, "第 1 题", "CISC 与 RISC 区别", CapabilityTier.L1_TEXT.value, 20.0),
+        (2, "第 2 题（原18题）", "Cache 直接映射三格框与总容量", CapabilityTier.L1_DIAGRAM_CALC.value, 25.0),
+        (3, "第 3 题（原码乘）", "原码一位乘双栏竖式", CapabilityTier.L2_BINARY_VERTICAL.value, 30.0),
+        (4, "第 4 题（图 3.13）", "字位同时扩展及 CPU 连接图", CapabilityTier.L3_CIRCUIT_DRAWING.value, 25.0),
+    ]
+    questions: list[AssignmentQuestion] = []
+    for idx, qno, title, tier, score in presets:
+        draft = reverse_engineer_rubric_from_tier(tier)
+        q = AssignmentQuestion(
+            assignment_id=assignment.id,
+            order_index=idx,
+            question_no=qno,
+            title=title,
+            capability_tier=tier,
+            max_score=score,
+            diagram_as_scoring_point=True,
+            verifier_plugin=draft["verifier_plugin"],
+            verifier_params_json=draft["verifier_params"],
+            checklist_items_json=draft["checklist_items"],
+        )
+        db.add(q)
+        questions.append(q)
+    db.flush()
+
+    runtime_cfg = _load_runtime_settings(db)
+    for sno, sname in [("202601", "张小明"), ("202629", "王雨桐")]:
+        sub = Submission(assignment_id=assignment.id, student_no=sno, student_name=sname)
+        db.add(sub)
+        db.flush()
+        await grade_submission_pipeline(db, sub, questions, runtime_cfg=runtime_cfg)
+
+    db.refresh(assignment)
+    return _serialize_assignment_summary(assignment)
+
+
+@app.get("/api/assignments/{assignment_id}")
+def get_assignment_detail(assignment_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """获取作业详情、逐题评价标准列表及缺交名单。"""
+    assignment = db.get(Assignment, assignment_id)
+    if assignment is None:
+        raise HTTPException(status_code=404, detail="未找到指定作业任务")
+    submitted_nos = {s.student_no for s in assignment.submissions}
+    missing_students = [r for r in (assignment.roster_json or []) if r.get("student_no") not in submitted_nos]
+    return {
+        **_serialize_assignment_summary(assignment),
+        "questions": [_serialize_question(q) for q in assignment.questions],
+        "missing_students": missing_students,
+    }
+
+
+@app.post("/api/assignments/{assignment_id}/questions")
+def add_question(assignment_id: int, payload: QuestionCreate, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """为指定作业添加一道独立评价标准的题目。"""
+    assignment = db.get(Assignment, assignment_id)
+    if assignment is None:
+        raise HTTPException(status_code=404, detail="未找到指定作业任务")
+    q = AssignmentQuestion(assignment_id=assignment_id, **payload.model_dump())
+    db.add(q)
+    db.commit()
+    db.refresh(q)
+    return _serialize_question(q)
+
+
+@app.put("/api/questions/{question_id}")
+def update_question(question_id: int, payload: QuestionCreate, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """更新单题的 L1/L2/L3 评价标准与采分清单。"""
+    q = db.get(AssignmentQuestion, question_id)
+    if q is None:
+        raise HTTPException(status_code=404, detail="未找到指定题目")
+    for k, v in payload.model_dump().items():
+        setattr(q, k, v)
+    db.commit()
+    db.refresh(q)
+    return _serialize_question(q)
+
+
+@app.post("/api/questions/reverse-rubric")
+async def reverse_rubric_from_image(
+    capability_tier: str = Form(...),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """上传教材/PPT 标准参考图，由飞桨 PaddleOCR-VL 解析并自动反推文字核查清单草案。"""
+    raw = await file.read()
+    ingest = ingest_image(db, raw, file.filename or "reference.webp")
+    client = build_ocr_client_from_settings(_load_runtime_settings(db))
+    ocr_res = await client.parse_image_file(ingest.asset.ocr_path)
+    text = ocr_res.pages[0].markdown_text if ocr_res.pages else ""
+    draft = reverse_engineer_rubric_from_tier(capability_tier, ocr_text=text)
+    return {
+        "reference_image_id": ingest.asset.id,
+        "reference_image_url": f"/api/images/{ingest.asset.id}/preview",
+        "deduplicated": ingest.deduplicated,
+        "saved_ratio": ingest.saved_ratio,
+        **draft,
+    }
+
+
+@app.post("/api/images/upload")
+async def upload_image_asset(file: UploadFile = File(...), db: Session = Depends(get_db)) -> dict[str, Any]:
+    """上传学生手写照片：执行 SHA-256 秒传去重与 pyvips 视觉无损四档 WebP 派生。"""
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="上传图片内容为空")
+    res = ingest_image(db, raw, file.filename or "homework.webp")
+    return {
+        "asset_id": res.asset.id,
+        "sha256": res.asset.sha256,
+        "deduplicated": res.deduplicated,
+        "engine": res.engine,
+        "width": res.asset.width,
+        "height": res.asset.height,
+        "original_size_bytes": res.asset.original_size_bytes,
+        "archive_size_bytes": res.asset.archive_size_bytes,
+        "saved_ratio": res.saved_ratio,
+        "preview_url": f"/api/images/{res.asset.id}/preview",
+        "archive_url": f"/api/images/{res.asset.id}/archive",
+        "thumb_url": f"/api/images/{res.asset.id}/thumb",
+    }
+
+
+@app.get("/api/images/{asset_id}/{variant}")
+def serve_image_variant(asset_id: int, variant: str, db: Session = Depends(get_db)) -> FileResponse:
+    """分发内容寻址派生图（archive/ocr/preview/thumb），开启永久不可变强缓存加速复核台瞬切。"""
+    asset = db.get(ImageAsset, asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="图片资产不存在")
+    path_map = {
+        "archive": asset.archive_path,
+        "ocr": asset.ocr_path,
+        "preview": asset.preview_path,
+        "thumb": asset.thumb_path,
+    }
+    if variant not in path_map:
+        raise HTTPException(status_code=400, detail="不支持的图片档位（仅支持 archive/ocr/preview/thumb）")
+    target = Path(path_map[variant])
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="图片文件缺失")
+    return FileResponse(
+        path=target,
+        media_type="image/webp",
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
+@app.get("/api/grades/{grade_id}/cropped-diagram")
+def serve_cropped_diagram(grade_id: int, db: Session = Depends(get_db)) -> FileResponse:
+    """分发 L3 题自动裁切放大后的学生手绘电路图。"""
+    grade = db.get(SubmissionQuestionGrade, grade_id)
+    if grade is None or not grade.cropped_diagram_path:
+        raise HTTPException(status_code=404, detail="未找到裁切后的手绘图")
+    target = Path(grade.cropped_diagram_path)
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="裁切图文件缺失")
+    return FileResponse(path=target, media_type="image/webp")
+
+
+@app.post("/api/assignments/{assignment_id}/submissions")
+def create_submission(assignment_id: int, payload: SubmissionCreate, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """为学生创建作业提交记录并绑定已上传的图像资产。"""
+    assignment = db.get(Assignment, assignment_id)
+    if assignment is None:
+        raise HTTPException(status_code=404, detail="未找到指定作业任务")
+    existing = db.execute(
+        select(Submission).where(
+            Submission.assignment_id == assignment_id,
+            Submission.student_no == payload.student_no,
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        existing.student_name = payload.student_name
+        existing.page_image_ids_json = payload.page_image_ids
+        existing.review_status = ReviewStatus.PENDING_OCR.value
+        db.commit()
+        db.refresh(existing)
+        return _serialize_submission_detail(existing)
+
+    sub = Submission(
+        assignment_id=assignment_id,
+        student_no=payload.student_no,
+        student_name=payload.student_name,
+        page_image_ids_json=payload.page_image_ids,
+        review_status=ReviewStatus.PENDING_OCR.value,
+    )
+    db.add(sub)
+    db.commit()
+    db.refresh(sub)
+    return _serialize_submission_detail(sub)
+
+
+@app.post("/api/assignments/{assignment_id}/grade")
+async def run_assignment_grading(assignment_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """触发整班作业的 L1/L2/L3 路由初评（所有结果仅生成 ai_draft 草案，绝不跳过人工复核）。"""
+    assignment = db.get(Assignment, assignment_id)
+    if assignment is None:
+        raise HTTPException(status_code=404, detail="未找到指定作业任务")
+    if not assignment.questions:
+        raise HTTPException(status_code=400, detail="请先配置至少一道题目评价标准")
+
+    runtime_cfg = _load_runtime_settings(db)
+    processed = 0
+    for sub in assignment.submissions:
+        if sub.review_status != ReviewStatus.TEACHER_CONFIRMED.value:
+            await grade_submission_pipeline(db, sub, assignment.questions, runtime_cfg=runtime_cfg)
+            processed += 1
+
+    db.refresh(assignment)
+    return {
+        "assignment_id": assignment.id,
+        "processed_count": processed,
+        "summary": _serialize_assignment_summary(assignment),
+    }
+
+
+@app.get("/api/assignments/{assignment_id}/review-queue")
+def get_review_queue(assignment_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """获取全量人工复核队列：待审疑难卷（L2 错位/L1 跑题/L3 待核线）置顶排序，严禁跳过任何一份。"""
+    assignment = db.get(Assignment, assignment_id)
+    if assignment is None:
+        raise HTTPException(status_code=404, detail="未找到指定作业任务")
+
+    def sort_key(s: Submission):
+        # 未终审排在前面，同为未终审按疑难优先级降序排列
+        is_confirmed = 1 if s.review_status == ReviewStatus.TEACHER_CONFIRMED.value else 0
+        return (is_confirmed, -s.priority_score, s.student_no)
+
+    ordered = sorted(assignment.submissions, key=sort_key)
+    return {
+        "summary": _serialize_assignment_summary(assignment),
+        "items": [_serialize_submission_detail(s) for s in ordered],
+    }
+
+
+@app.post("/api/submissions/{submission_id}/confirm")
+def confirm_submission_review(
+    submission_id: int,
+    payload: SubmissionConfirmRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """教师点击确认单份作业终审，落库最终得分、L3 勾选留痕并流转状态为 teacher_confirmed。"""
+    sub = db.get(Submission, submission_id)
+    if sub is None:
+        raise HTTPException(status_code=404, detail="未找到指定学生提交记录")
+
+    grade_map = {g.question_id: g for g in sub.question_grades}
+    for item in payload.question_scores:
+        grade = grade_map.get(item.question_id)
+        if grade is None:
+            continue
+        if abs(item.final_score - grade.ai_draft_score) > 1e-6:
+            grade.teacher_adjusted = True
+        grade.final_score = item.final_score
+        if item.checklist_state_json is not None:
+            grade.checklist_state_json = item.checklist_state_json
+        if item.feedback is not None:
+            grade.feedback = item.feedback
+
+    final_total = sum(
+        (g.final_score if g.final_score is not None else g.ai_draft_score) for g in sub.question_grades
+    )
+    sub.final_total = round(final_total, 1)
+    sub.teacher_comment = payload.teacher_comment
+    sub.review_status = ReviewStatus.TEACHER_CONFIRMED.value
+    sub.confirmed_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(sub)
+    return _serialize_submission_detail(sub)
+
+
+@app.get("/api/assignments/{assignment_id}/analytics")
+def get_assignment_analytics(assignment_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """生成按 L1/L2/L3 与具体易错题聚合的学情诊断数据及正式签发门禁状态。"""
+    assignment = db.get(Assignment, assignment_id)
+    if assignment is None:
+        raise HTTPException(status_code=404, detail="未找到指定作业任务")
+
+    summary = _serialize_assignment_summary(assignment)
+    confirmed_subs = [s for s in assignment.submissions if s.review_status == ReviewStatus.TEACHER_CONFIRMED.value]
+    avg_confirmed = (
+        round(sum((s.final_total or 0.0) for s in confirmed_subs) / len(confirmed_subs), 1)
+        if confirmed_subs
+        else 0.0
+    )
+
+    question_stats = []
+    for q in assignment.questions:
+        scores = []
+        for s in assignment.submissions:
+            for g in s.question_grades:
+                if g.question_id == q.id:
+                    scores.append(g.final_score if g.final_score is not None else g.ai_draft_score)
+        avg = sum(scores) / len(scores) if scores else 0.0
+        rate = round((avg / q.max_score) * 100.0, 1) if q.max_score > 0 else 0.0
+        question_stats.append(
+            {
+                "question_id": q.id,
+                "question_no": q.question_no,
+                "title": q.title,
+                "capability_tier": q.capability_tier,
+                "max_score": q.max_score,
+                "avg_score": round(avg, 1),
+                "score_rate_pct": rate,
+                "advice": "重点板书" if rate < 70 else ("易错辨析" if rate < 85 else "掌握良好"),
+            }
+        )
+
+    return {
+        "summary": summary,
+        "confirmed_avg_score": avg_confirmed,
+        "question_stats": question_stats,
+        "student_rows": [
+            {
+                "submission_id": s.id,
+                "student_no": s.student_no,
+                "student_name": s.student_name,
+                "ai_draft_total": s.ai_draft_total,
+                "final_total": s.final_total,
+                "review_status": s.review_status,
+            }
+            for s in sorted(assignment.submissions, key=lambda x: x.student_no)
+        ],
+    }
+
+
+@app.get("/api/assignments/{assignment_id}/export")
+def export_gradebook(
+    assignment_id: int,
+    official: bool = Query(default=True, description="True 为正式签发（强制 100% 终审门禁）；False 为草案预览"),
+    db: Session = Depends(get_db),
+) -> Response:
+    """导出双 Sheet Excel 成绩单（正式签发严格校验 100% 人工终审门禁，未全审返回 409）。"""
+    assignment = db.get(Assignment, assignment_id)
+    if assignment is None:
+        raise HTTPException(status_code=404, detail="未找到指定作业任务")
+    try:
+        xlsx_bytes = build_gradebook_xlsx(assignment, official=official)
+    except ReviewGateLockedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    suffix = "official" if official else "draft_preview"
+    filename = f"smartgrader_assignment_{assignment_id}_{suffix}.xlsx"
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# 若前端已构建静态产物，则直接挂载为单端口生产托管
+_FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+if _FRONTEND_DIST.is_dir():
+    app.mount("/", StaticFiles(directory=_FRONTEND_DIST, html=True), name="frontend")
