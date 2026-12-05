@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -45,10 +46,18 @@ from app.services.grading_engine import (
 from app.services.image_pipeline import ingest_image
 from app.verifiers.router import verifier_router
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """应用生命周期管理：启动时初始化数据库与图像存储目录。"""
+    init_db()
+    yield
+
+
 app = FastAPI(
     title="阅卷助手 SmartGrader API",
     version="2.2.0",
     description="面向《计算机组成原理》(408) 的 L1/L2/L3 分级手写批改与 100% 强制人工复核工作台后端",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -58,12 +67,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-@app.on_event("startup")
-def on_startup() -> None:
-    """应用启动时初始化数据库与存储目录。"""
-    init_db()
 
 
 def _load_runtime_settings(db: Session) -> dict[str, Any]:
