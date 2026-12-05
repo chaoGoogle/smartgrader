@@ -1,10 +1,5 @@
 """
-阅卷助手 SmartGrader v2.2 FastAPI 后端主入口（安全与性能加固版）。
-包含：
-- 严格 CORS 白名单 + HTTP 安全响应头（nosniff / DENY / Referrer-Policy）；
-- API 密钥脱敏回传 + 出站 URL SSRF 防护 + 上传分块限流与魔数校验 + 路径穿越校验；
-- SQLAlchemy selectinload 彻底消除 N+1 查询；
-- asyncio.to_thread 非阻塞图像编码 + 有界并发（Semaphore）整班批改提速。
+阅卷助手 SmartGrader v2.2 FastAPI 后端主入口（多教师 JWT 鉴权 + 全链路租户隔离 + 安全性能加固版）。
 """
 
 from __future__ import annotations
@@ -14,13 +9,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
+from app.auth import (
+    SESSION_COOKIE_NAME,
+    create_access_token,
+    get_current_user,
+    hash_password,
+    login_rate_limiter,
+    require_admin_user,
+    verify_password,
+)
 from app.config import settings
 from app.database import get_db, init_db
 from app.models import (
@@ -32,10 +37,13 @@ from app.models import (
     Submission,
     SubmissionQuestionGrade,
     SystemSetting,
+    TeacherUser,
 )
 from app.schemas import (
     AssignmentCreate,
+    LoginRequest,
     QuestionCreate,
+    RegisterRequest,
     SettingsUpdateRequest,
     SubmissionConfirmRequest,
     SubmissionCreate,
@@ -67,8 +75,8 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="阅卷助手 SmartGrader API",
-    version="2.2.1",
-    description="面向《计算机组成原理》(408) 的 L1/L2/L3 分级手写批改与 100% 强制人工复核工作台后端",
+    version="2.3.0",
+    description="面向《计算机组成原理》(408) 的 L1/L2/L3 分级手写批改、多教师隔离与 100% 强制人工复核工作台后端",
     lifespan=lifespan,
 )
 
@@ -89,6 +97,29 @@ async def add_security_headers(request: Request, call_next):
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     return response
+
+
+def _serialize_user(user: TeacherUser) -> dict[str, Any]:
+    """序列化教师用户信息（严禁包含 password_hash）。"""
+    return {
+        "id": user.id,
+        "username": user.username,
+        "display_name": user.display_name,
+        "role": user.role,
+    }
+
+
+def _set_session_cookie(response: Response, token: str) -> None:
+    """下发 HttpOnly + SameSite=Lax 会话 Cookie，兼顾浏览器图片/下载鉴权与防 XSS/CSRF。"""
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=settings.cookie_secure,
+        max_age=settings.jwt_expire_minutes * 60,
+        path="/",
+    )
 
 
 def _load_runtime_settings(db: Session, *, include_secrets: bool = False) -> dict[str, Any]:
@@ -138,6 +169,32 @@ def _load_assignment_eager(db: Session, assignment_id: int) -> Assignment | None
     return db.execute(stmt).scalar_one_or_none()
 
 
+def _require_owned_assignment(db: Session, assignment_id: int, current_user: TeacherUser) -> Assignment:
+    """校验作业存在且归属当前教师（管理员可跨租户管理），越权直接返回 403。"""
+    assignment = _load_assignment_eager(db, assignment_id)
+    if assignment is None:
+        raise HTTPException(status_code=404, detail="未找到指定作业任务")
+    if current_user.role != "admin" and assignment.owner_id != current_user.id:
+        raise HTTPException(status_code=403, detail="无权访问其他教师的作业任务")
+    return assignment
+
+
+def _require_owned_image(
+    db: Session,
+    asset_id: int,
+    current_user: TeacherUser,
+    *,
+    not_found_status: int = 404,
+) -> ImageAsset:
+    """校验图片资产存在且当前教师拥有访问权（管理员可访问全部资产），严防跨租户 IDOR 越权。"""
+    asset = db.get(ImageAsset, asset_id)
+    if asset is None:
+        raise HTTPException(status_code=not_found_status, detail=f"图片资产不存在：{asset_id}")
+    if current_user.role != "admin" and current_user.id not in (asset.allowed_owner_ids_json or []):
+        raise HTTPException(status_code=403, detail="无权访问其他教师上传的图片资产")
+    return asset
+
+
 def _serialize_assignment_summary(assignment: Assignment) -> dict[str, Any]:
     """将作业任务序列化为总览摘要结构。"""
     subs = assignment.submissions
@@ -146,6 +203,7 @@ def _serialize_assignment_summary(assignment: Assignment) -> dict[str, Any]:
     roster_total = len(assignment.roster_json or []) or len(subs)
     return {
         "id": assignment.id,
+        "owner_id": assignment.owner_id,
         "title": assignment.title,
         "course_name": assignment.course_name,
         "total_score": assignment.total_score,
@@ -236,31 +294,115 @@ def _serialize_submission_detail(sub: Submission) -> dict[str, Any]:
     }
 
 
+# =============================================================================
+# 健康检查与多教师身份认证路由
+# =============================================================================
+
+
 @app.get("/api/health")
 def health_check() -> dict[str, Any]:
-    """系统存活健康检查接口。"""
+    """系统存活健康检查接口（公开）。"""
     return {
         "status": "ok",
-        "version": "2.2.1",
+        "version": "2.3.0",
         "mandatory_human_review_locked": settings.mandatory_human_review_locked,
     }
 
 
+@app.post("/api/auth/register")
+def register_teacher(payload: RegisterRequest, response: Response, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """注册教师账号：首位注册者自动成为管理员，后续注册者为教师角色，并自动下发登录态。"""
+    uname = payload.username.strip().lower()
+    exists = db.execute(select(TeacherUser).where(TeacherUser.username == uname)).scalar_one_or_none()
+    if exists is not None:
+        raise HTTPException(status_code=409, detail="该用户名已被注册")
+
+    user_count = db.execute(select(func.count(TeacherUser.id))).scalar_one()
+    role = "admin" if user_count == 0 else "teacher"
+
+    user = TeacherUser(
+        username=uname,
+        display_name=payload.display_name.strip(),
+        password_hash=hash_password(payload.password),
+        role=role,
+        is_active=True,
+    )
+    db.add(user)
+    try:
+        db.commit()
+        db.refresh(user)
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="该用户名已被注册") from exc
+
+    token = create_access_token(user.id, user.username, user.role)
+    _set_session_cookie(response, token)
+    return {"access_token": token, "token_type": "bearer", "user": _serialize_user(user)}
+
+
+@app.post("/api/auth/login")
+def login_teacher(
+    payload: LoginRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """教师账号登录（含防暴力破解滑动窗口限流），成功同时返回 Bearer 令牌与 HttpOnly Cookie。"""
+    uname = payload.username.strip().lower()
+    client_ip = request.client.host if request.client else "unknown"
+    rate_key = f"{client_ip}:{uname}"
+    login_rate_limiter.check_allowed(rate_key)
+
+    user = db.execute(select(TeacherUser).where(TeacherUser.username == uname)).scalar_one_or_none()
+    if user is None or not user.is_active or not verify_password(payload.password, user.password_hash):
+        login_rate_limiter.record_failure(rate_key)
+        raise HTTPException(status_code=401, detail="用户名或密码错误")
+
+    login_rate_limiter.reset(rate_key)
+    token = create_access_token(user.id, user.username, user.role)
+    _set_session_cookie(response, token)
+    return {"access_token": token, "token_type": "bearer", "user": _serialize_user(user)}
+
+
+@app.post("/api/auth/logout")
+def logout_teacher(response: Response) -> dict[str, str]:
+    """退出登录并清除 HttpOnly 会话 Cookie。"""
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return {"status": "logged_out"}
+
+
+@app.get("/api/auth/me")
+def get_current_teacher(current_user: TeacherUser = Depends(get_current_user)) -> dict[str, Any]:
+    """查询当前已登录教师身份信息。"""
+    return _serialize_user(current_user)
+
+
+# =============================================================================
+# 引擎配置路由（普通教师可读脱敏配置，仅管理员可修改或测试连接）
+# =============================================================================
+
+
 @app.get("/api/settings")
-def get_system_settings(db: Session = Depends(get_db)) -> dict[str, Any]:
+def get_system_settings(
+    db: Session = Depends(get_db),
+    _current_user: TeacherUser = Depends(get_current_user),
+) -> dict[str, Any]:
     """读取当前飞桨 PaddleOCR-VL 产线、大模型与图像瘦身配置（密钥字段已脱敏）。"""
     return _load_runtime_settings(db, include_secrets=False)
 
 
 @app.put("/api/settings")
-def update_system_settings(payload: SettingsUpdateRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
-    """保存飞桨产线与大模型接口配置（校验 SSRF、保护已有密钥且强制门禁不可关闭）。"""
+def update_system_settings(
+    payload: SettingsUpdateRequest,
+    db: Session = Depends(get_db),
+    _admin: TeacherUser = Depends(require_admin_user),
+) -> dict[str, Any]:
+    """仅管理员可保存飞桨产线与大模型接口配置（校验 SSRF、保护已有密钥且强制门禁不可关闭）。"""
     validate_outbound_url(payload.paddleocr_vl_base_url, field_name="飞桨 OCR 服务地址")
     validate_outbound_url(payload.llm_api_base_url, field_name="语义大模型接口地址")
 
     current_full = _load_runtime_settings(db, include_secrets=True)
     data = payload.model_dump()
-    # 若前端未修改密钥（传回空或掩码占位符），自动保留原已存密钥
     if is_masked_placeholder(data.get("paddleocr_vl_token", "")):
         data["paddleocr_vl_token"] = current_full.get("paddleocr_vl_token", "")
     if is_masked_placeholder(data.get("llm_api_key", "")):
@@ -277,30 +419,48 @@ def update_system_settings(payload: SettingsUpdateRequest, db: Session = Depends
 
 
 @app.post("/api/settings/test-ocr")
-async def test_ocr_connection(db: Session = Depends(get_db)) -> dict[str, Any]:
-    """测试当前配置的飞桨 PaddleOCR-VL 官方 /layout-parsing 服务连通性（含 SSRF 校验）。"""
+async def test_ocr_connection(
+    db: Session = Depends(get_db),
+    _admin: TeacherUser = Depends(require_admin_user),
+) -> dict[str, Any]:
+    """仅管理员可测试当前配置的飞桨 PaddleOCR-VL 官方 /layout-parsing 服务连通性。"""
     cfg = _load_runtime_settings(db, include_secrets=True)
     validate_outbound_url(str(cfg["paddleocr_vl_base_url"]), field_name="飞桨 OCR 服务地址")
     client = build_ocr_client_from_settings(cfg)
     return await client.health_check()
 
 
+# =============================================================================
+# 作业、逐题标准、图像入库、批改与全量人工复核路由（全部强鉴权 + 多教师租户隔离）
+# =============================================================================
+
+
 @app.get("/api/assignments")
-def list_assignments(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    """查询全部作业批改任务摘要列表（预加载题目与提交避免 N+1 查询）。"""
+def list_assignments(
+    db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
+) -> list[dict[str, Any]]:
+    """查询当前教师名下的作业批改任务摘要列表（管理员可查看全部任务）。"""
     stmt = (
         select(Assignment)
         .options(selectinload(Assignment.questions), selectinload(Assignment.submissions))
         .order_by(Assignment.id.desc())
     )
+    if current_user.role != "admin":
+        stmt = stmt.where(Assignment.owner_id == current_user.id)
     rows = db.execute(stmt).scalars().all()
     return [_serialize_assignment_summary(a) for a in rows]
 
 
 @app.post("/api/assignments")
-def create_assignment(payload: AssignmentCreate, db: Session = Depends(get_db)) -> dict[str, Any]:
-    """新建作业批改任务。"""
+def create_assignment(
+    payload: AssignmentCreate,
+    db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """新建归属当前登录教师的作业批改任务。"""
     assignment = Assignment(
+        owner_id=current_user.id,
         title=payload.title,
         course_name=payload.course_name,
         total_score=payload.total_score,
@@ -314,9 +474,13 @@ def create_assignment(payload: AssignmentCreate, db: Session = Depends(get_db)) 
 
 
 @app.post("/api/assignments/seed-408-demo")
-async def seed_408_demo_assignment(db: Session = Depends(get_db)) -> dict[str, Any]:
-    """一键初始化《计算机组成原理》(408) 完整示例任务（含 L1/L2/L3 四道标准题与演示提交）。"""
+async def seed_408_demo_assignment(
+    db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """一键初始化归属当前教师的《计算机组成原理》(408) 完整示例任务。"""
     assignment = Assignment(
+        owner_id=current_user.id,
         title="计组期中手写大题（第 2–5 章）",
         course_name="计算机组成原理 (408)",
         total_score=100.0,
@@ -368,11 +532,13 @@ async def seed_408_demo_assignment(db: Session = Depends(get_db)) -> dict[str, A
 
 
 @app.get("/api/assignments/{assignment_id}")
-def get_assignment_detail(assignment_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
-    """获取作业详情、逐题评价标准列表及缺交名单。"""
-    assignment = _load_assignment_eager(db, assignment_id)
-    if assignment is None:
-        raise HTTPException(status_code=404, detail="未找到指定作业任务")
+def get_assignment_detail(
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """获取作业详情、逐题评价标准列表及缺交名单（校验归属权限）。"""
+    assignment = _require_owned_assignment(db, assignment_id, current_user)
     submitted_nos = {s.student_no for s in assignment.submissions}
     missing_students = [r for r in (assignment.roster_json or []) if r.get("student_no") not in submitted_nos]
     return {
@@ -383,13 +549,18 @@ def get_assignment_detail(assignment_id: int, db: Session = Depends(get_db)) -> 
 
 
 @app.post("/api/assignments/{assignment_id}/questions")
-def add_question(assignment_id: int, payload: QuestionCreate, db: Session = Depends(get_db)) -> dict[str, Any]:
-    """为指定作业添加一道独立评价标准的题目。"""
-    assignment = db.get(Assignment, assignment_id)
-    if assignment is None:
-        raise HTTPException(status_code=404, detail="未找到指定作业任务")
+def add_question(
+    assignment_id: int,
+    payload: QuestionCreate,
+    db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """为当前教师名下作业添加一道独立评价标准的题目（校验标准图归属权限）。"""
+    _require_owned_assignment(db, assignment_id, current_user)
+    if payload.reference_image_id is not None:
+        _require_owned_image(db, payload.reference_image_id, current_user, not_found_status=400)
     q_data = payload.model_dump()
-    q_data['capability_tier'] = payload.capability_tier.value
+    q_data["capability_tier"] = payload.capability_tier.value
     q = AssignmentQuestion(assignment_id=assignment_id, **q_data)
     db.add(q)
     db.commit()
@@ -398,13 +569,21 @@ def add_question(assignment_id: int, payload: QuestionCreate, db: Session = Depe
 
 
 @app.put("/api/questions/{question_id}")
-def update_question(question_id: int, payload: QuestionCreate, db: Session = Depends(get_db)) -> dict[str, Any]:
-    """更新单题的 L1/L2/L3 评价标准与采分清单。"""
+def update_question(
+    question_id: int,
+    payload: QuestionCreate,
+    db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """更新单题的 L1/L2/L3 评价标准与采分清单（校验归属权限与标准图权限）。"""
     q = db.get(AssignmentQuestion, question_id)
     if q is None:
         raise HTTPException(status_code=404, detail="未找到指定题目")
+    _require_owned_assignment(db, q.assignment_id, current_user)
+    if payload.reference_image_id is not None:
+        _require_owned_image(db, payload.reference_image_id, current_user, not_found_status=400)
     q_data = payload.model_dump()
-    q_data['capability_tier'] = payload.capability_tier.value
+    q_data["capability_tier"] = payload.capability_tier.value
     for k, v in q_data.items():
         setattr(q, k, v)
     db.commit()
@@ -417,13 +596,16 @@ async def reverse_rubric_from_image(
     capability_tier: str = Form(...),
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """上传教材/PPT 标准参考图（安全校验 + 非阻塞瘦身），由飞桨解析并反推核查清单草案。"""
+    """上传教材/PPT 标准参考图，由飞桨解析并反推核查清单草案。"""
     if capability_tier not in {t.value for t in CapabilityTier}:
         raise HTTPException(status_code=400, detail=f"非法能力分级枚举：{capability_tier}")
     raw = await read_validated_upload(file, settings.max_upload_bytes)
     try:
-        ingest = await ingest_image_async(db, raw, file.filename or "reference.webp")
+        ingest = await ingest_image_async(
+            db, raw, file.filename or "reference.webp", owner_id=current_user.id
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -441,11 +623,17 @@ async def reverse_rubric_from_image(
 
 
 @app.post("/api/images/upload")
-async def upload_image_asset(file: UploadFile = File(...), db: Session = Depends(get_db)) -> dict[str, Any]:
-    """上传学生手写照片：分块体积校验 + 魔数校验 + 线程池非阻塞 pyvips 派生与秒传。"""
+async def upload_image_asset(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """上传学生手写照片：分块体积校验 + 魔数校验 + 线程安全 pyvips 四档派生与多租户安全秒传。"""
     raw = await read_validated_upload(file, settings.max_upload_bytes)
     try:
-        res = await ingest_image_async(db, raw, file.filename or "homework.webp")
+        res = await ingest_image_async(
+            db, raw, file.filename or "homework.webp", owner_id=current_user.id
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
@@ -465,11 +653,14 @@ async def upload_image_asset(file: UploadFile = File(...), db: Session = Depends
 
 
 @app.get("/api/images/{asset_id}/{variant}")
-def serve_image_variant(asset_id: int, variant: str, db: Session = Depends(get_db)) -> FileResponse:
-    """分发内容寻址派生图（含路径穿越边界校验 + 永久不可变强缓存）。"""
-    asset = db.get(ImageAsset, asset_id)
-    if asset is None:
-        raise HTTPException(status_code=404, detail="图片资产不存在")
+def serve_image_variant(
+    asset_id: int,
+    variant: str,
+    db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
+) -> FileResponse:
+    """分发已鉴权且归属当前教师的内容寻址派生图（防跨租户 IDOR + 路径穿越边界校验 + 私有强缓存）。"""
+    asset = _require_owned_image(db, asset_id, current_user)
     path_map = {
         "archive": asset.archive_path,
         "ocr": asset.ocr_path,
@@ -484,35 +675,45 @@ def serve_image_variant(asset_id: int, variant: str, db: Session = Depends(get_d
     return FileResponse(
         path=target,
         media_type="image/webp",
-        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        headers={"Cache-Control": "private, max-age=31536000, immutable"},
     )
 
 
 @app.get("/api/grades/{grade_id}/cropped-diagram")
-def serve_cropped_diagram(grade_id: int, db: Session = Depends(get_db)) -> FileResponse:
-    """分发 L3 题自动裁切放大后的学生手绘电路图（含路径穿越边界校验）。"""
+def serve_cropped_diagram(
+    grade_id: int,
+    db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
+) -> FileResponse:
+    """分发 L3 题自动裁切放大后的学生手绘电路图（校验归属权限与路径安全）。"""
     grade = db.get(SubmissionQuestionGrade, grade_id)
     if grade is None or not grade.cropped_diagram_path:
         raise HTTPException(status_code=404, detail="未找到裁切后的手绘图")
+    sub = db.get(Submission, grade.submission_id)
+    if sub is None:
+        raise HTTPException(status_code=404, detail="关联提交记录不存在")
+    _require_owned_assignment(db, sub.assignment_id, current_user)
     target = assert_safe_storage_path(Path(grade.cropped_diagram_path), Path(settings.smartgrader_storage_dir))
     if not target.exists():
         raise HTTPException(status_code=404, detail="裁切图文件缺失")
     return FileResponse(
         path=target,
         media_type="image/webp",
-        headers={"Cache-Control": "public, max-age=86400"},
+        headers={"Cache-Control": "private, max-age=86400"},
     )
 
 
 @app.post("/api/assignments/{assignment_id}/submissions")
-def create_submission(assignment_id: int, payload: SubmissionCreate, db: Session = Depends(get_db)) -> dict[str, Any]:
-    """为学生创建作业提交记录并绑定已上传的图像资产。"""
-    assignment = db.get(Assignment, assignment_id)
-    if assignment is None:
-        raise HTTPException(status_code=404, detail="未找到指定作业任务")
+def create_submission(
+    assignment_id: int,
+    payload: SubmissionCreate,
+    db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """为学生创建作业提交记录并绑定已上传的图像资产（校验作业归属与图片资产归属）。"""
+    _require_owned_assignment(db, assignment_id, current_user)
     for aid in payload.page_image_ids:
-        if db.get(ImageAsset, aid) is None:
-            raise HTTPException(status_code=400, detail=f"关联的图片资产不存在：{aid}")
+        _require_owned_image(db, aid, current_user, not_found_status=400)
     existing = db.execute(
         select(Submission).where(
             Submission.assignment_id == assignment_id,
@@ -541,11 +742,13 @@ def create_submission(assignment_id: int, payload: SubmissionCreate, db: Session
 
 
 @app.post("/api/assignments/{assignment_id}/grade")
-async def run_assignment_grading(assignment_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
-    """触发整班作业的 L1/L2/L3 路由初评（所有结果仅生成 ai_draft 草案，绝不跳过人工复核）。"""
-    assignment = _load_assignment_eager(db, assignment_id)
-    if assignment is None:
-        raise HTTPException(status_code=404, detail="未找到指定作业任务")
+async def run_assignment_grading(
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """触发整班作业的有界并发 L1/L2/L3 路由初评（所有结果仅生成 ai_draft 草案）。"""
+    assignment = _require_owned_assignment(db, assignment_id, current_user)
     if not assignment.questions:
         raise HTTPException(status_code=400, detail="请先配置至少一道题目评价标准")
 
@@ -564,13 +767,16 @@ async def run_assignment_grading(assignment_id: int, db: Session = Depends(get_d
 
 
 @app.get("/api/assignments/{assignment_id}/review-queue")
-def get_review_queue(assignment_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
-    """获取全量人工复核队列（一次预加载杜绝 N+1 查询；待审疑难卷置顶，绝不跳过任何一份）。"""
-    assignment = _load_assignment_eager(db, assignment_id)
-    if assignment is None:
-        raise HTTPException(status_code=404, detail="未找到指定作业任务")
+def get_review_queue(
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """获取全量人工复核队列（一次预加载杜绝 N+1 查询；校验归属权限）。"""
+    assignment = _require_owned_assignment(db, assignment_id, current_user)
 
     def sort_key(s: Submission):
+        """复核队列排序键：未终审优先、疑难高分优先、学号升序。"""
         is_confirmed = 1 if s.review_status == ReviewStatus.TEACHER_CONFIRMED.value else 0
         return (is_confirmed, -s.priority_score, s.student_no)
 
@@ -586,8 +792,9 @@ def confirm_submission_review(
     submission_id: int,
     payload: SubmissionConfirmRequest,
     db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """教师点击确认单份作业终审，落库最终得分、L3 勾选留痕并流转状态为 teacher_confirmed。"""
+    """教师确认单份作业终审（校验归属权限与分数区间 [0, max_score]）。"""
     stmt = (
         select(Submission)
         .where(Submission.id == submission_id)
@@ -596,6 +803,7 @@ def confirm_submission_review(
     sub = db.execute(stmt).scalar_one_or_none()
     if sub is None:
         raise HTTPException(status_code=404, detail="未找到指定学生提交记录")
+    _require_owned_assignment(db, sub.assignment_id, current_user)
 
     grade_map = {g.question_id: g for g in sub.question_grades}
     for item in payload.question_scores:
@@ -629,11 +837,13 @@ def confirm_submission_review(
 
 
 @app.get("/api/assignments/{assignment_id}/analytics")
-def get_assignment_analytics(assignment_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
-    """生成按 L1/L2/L3 与具体易错题聚合的学情诊断数据及正式签发门禁状态。"""
-    assignment = _load_assignment_eager(db, assignment_id)
-    if assignment is None:
-        raise HTTPException(status_code=404, detail="未找到指定作业任务")
+def get_assignment_analytics(
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """生成学情诊断数据及正式签发门禁状态（校验归属权限）。"""
+    assignment = _require_owned_assignment(db, assignment_id, current_user)
 
     summary = _serialize_assignment_summary(assignment)
     confirmed_subs = [s for s in assignment.submissions if s.review_status == ReviewStatus.TEACHER_CONFIRMED.value]
@@ -688,11 +898,10 @@ def export_gradebook(
     assignment_id: int,
     official: bool = Query(default=True, description="True 为正式签发（强制 100% 终审门禁）；False 为草案预览"),
     db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
 ) -> Response:
-    """导出双 Sheet Excel 成绩单（正式签发严格校验 100% 人工终审门禁，未全审返回 409）。"""
-    assignment = _load_assignment_eager(db, assignment_id)
-    if assignment is None:
-        raise HTTPException(status_code=404, detail="未找到指定作业任务")
+    """导出双 Sheet Excel 成绩单（校验归属权限 + 正式签发强制 100% 人工终审门禁）。"""
+    assignment = _require_owned_assignment(db, assignment_id, current_user)
     try:
         xlsx_bytes = build_gradebook_xlsx(assignment, official=official)
     except ReviewGateLockedError as exc:

@@ -3,6 +3,7 @@
 
 安全与并发加固：
 - 防解压炸弹：限制单图最大像素为 settings.max_image_pixels（默认 40MP）；
+- 多租户图片归属隔离：记录上传教师 ID 列表（allowed_owner_ids_json），秒传复用磁盘文件同时隔离未上传该图的租户访问；
 - 线程安全分离：CPU 密集型的 pyvips 四档编码在独立线程池执行（不接触 SQLAlchemy Session），
   数据库查重与写库严格留在请求主线程执行，杜绝并发上传跨线程 Session 竞争。
 """
@@ -65,6 +66,18 @@ def compute_sha256(raw_bytes: bytes) -> str:
     return hashlib.sha256(raw_bytes).hexdigest()
 
 
+def _grant_asset_owner(db: Session, asset: ImageAsset, owner_id: int | None) -> None:
+    """在秒传命中时为当前上传教师追加图片资产访问授权（防跨租户 IDOR）。"""
+    if owner_id is None:
+        return
+    owners = list(asset.allowed_owner_ids_json or [])
+    if owner_id not in owners:
+        owners.append(owner_id)
+        asset.allowed_owner_ids_json = owners
+        db.commit()
+        db.refresh(asset)
+
+
 def _save_variant_pyvips(
     src_bytes: bytes,
     max_edge: int,
@@ -111,7 +124,7 @@ def _save_variant_pillow(
 def encode_four_variants(raw_bytes: bytes, sha: str, storage_root: Path) -> EncodedVariants:
     """
     纯 CPU 与磁盘图像四档派生函数（完全线程安全，可在 asyncio.to_thread 中并发执行）。
-    遇到损坏或截断图像时自动清理临时目录并抛出清晰 ValueError（映射 HTTP 400）。
+    遇到损坏或截断图像时抛出清晰 ValueError（映射 HTTP 400）。
     """
     asset_dir = storage_root / "assets" / sha[:2] / sha
     archive_path = asset_dir / "archive.webp"
@@ -151,8 +164,9 @@ def _commit_encoded_asset(
     raw_size: int,
     original_filename: str,
     encoded: EncodedVariants,
+    owner_id: int | None = None,
 ) -> ImageIngestResult:
-    """在请求主线程将编码后的四档图元数据写入数据库，并发重复提交时自动回查复用。"""
+    """在请求主线程将编码后的四档图元数据写入数据库，并发重复提交时自动回查复用并补充授权。"""
     asset = ImageAsset(
         sha256=sha,
         original_filename=Path(original_filename).name[:255] or "upload.webp",
@@ -164,6 +178,7 @@ def _commit_encoded_asset(
         ocr_path=encoded.ocr_path,
         preview_path=encoded.preview_path,
         thumb_path=encoded.thumb_path,
+        allowed_owner_ids_json=[owner_id] if owner_id is not None else [],
     )
     db.add(asset)
     try:
@@ -172,6 +187,7 @@ def _commit_encoded_asset(
     except IntegrityError:
         db.rollback()
         existing = db.execute(select(ImageAsset).where(ImageAsset.sha256 == sha)).scalar_one()
+        _grant_asset_owner(db, existing, owner_id)
         saved = 1.0 - (existing.archive_size_bytes / max(1, existing.original_size_bytes))
         return ImageIngestResult(
             asset=existing,
@@ -194,11 +210,14 @@ def ingest_image(
     raw_bytes: bytes,
     original_filename: str,
     storage_dir: Optional[Path] = None,
+    *,
+    owner_id: int | None = None,
 ) -> ImageIngestResult:
     """同步版入库接口（供单元测试与脚本调用）。"""
     sha = compute_sha256(raw_bytes)
     existing = db.execute(select(ImageAsset).where(ImageAsset.sha256 == sha)).scalar_one_or_none()
     if existing is not None:
+        _grant_asset_owner(db, existing, owner_id)
         saved = 1.0 - (existing.archive_size_bytes / max(1, existing.original_size_bytes))
         return ImageIngestResult(
             asset=existing,
@@ -209,7 +228,7 @@ def ingest_image(
 
     root = (storage_dir or Path(settings.smartgrader_storage_dir)).resolve()
     encoded = encode_four_variants(raw_bytes, sha, root)
-    return _commit_encoded_asset(db, sha, len(raw_bytes), original_filename, encoded)
+    return _commit_encoded_asset(db, sha, len(raw_bytes), original_filename, encoded, owner_id=owner_id)
 
 
 async def ingest_image_async(
@@ -217,11 +236,14 @@ async def ingest_image_async(
     raw_bytes: bytes,
     original_filename: str,
     storage_dir: Optional[Path] = None,
+    *,
+    owner_id: int | None = None,
 ) -> ImageIngestResult:
     """异步非阻塞入库接口：仅将纯 CPU 图像编码放入线程池，DB 读写严格留在请求主线程。"""
     sha = compute_sha256(raw_bytes)
     existing = db.execute(select(ImageAsset).where(ImageAsset.sha256 == sha)).scalar_one_or_none()
     if existing is not None:
+        _grant_asset_owner(db, existing, owner_id)
         saved = 1.0 - (existing.archive_size_bytes / max(1, existing.original_size_bytes))
         return ImageIngestResult(
             asset=existing,
@@ -232,7 +254,7 @@ async def ingest_image_async(
 
     root = (storage_dir or Path(settings.smartgrader_storage_dir)).resolve()
     encoded = await asyncio.to_thread(encode_four_variants, raw_bytes, sha, root)
-    return _commit_encoded_asset(db, sha, len(raw_bytes), original_filename, encoded)
+    return _commit_encoded_asset(db, sha, len(raw_bytes), original_filename, encoded, owner_id=owner_id)
 
 
 def crop_roi_from_archive(

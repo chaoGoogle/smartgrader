@@ -27,7 +27,7 @@ from app.services.paddleocr_vl_client import DeploymentMode, PaddleOCRVLClient, 
 
 
 def _make_client(tmp_path: Path, monkeypatch):
-    """创建带 WAL 引擎的隔离测试客户端。"""
+    """创建带 WAL 引擎且已注册管理员登录态的隔离测试客户端。"""
     monkeypatch.setattr(settings, "smartgrader_storage_dir", str(tmp_path / "storage"))
     eng = build_engine(f"sqlite:///{tmp_path / 'round4.db'}")
     Base.metadata.create_all(bind=eng)
@@ -41,7 +41,13 @@ def _make_client(tmp_path: Path, monkeypatch):
             db.close()
 
     app.dependency_overrides[get_db] = _override
-    return TestClient(app, raise_server_exceptions=False), Sess
+    client = TestClient(app, raise_server_exceptions=False)
+    reg = client.post(
+        "/api/auth/register",
+        json={"username": "admin_r4", "display_name": "对抗测试管理员", "password": "StrongPassword123"},
+    )
+    assert reg.status_code == 200
+    return client, Sess
 
 
 def test_ipv6_mapped_and_obfuscated_ip_ssrf_blocked(tmp_path: Path, monkeypatch):

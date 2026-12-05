@@ -50,6 +50,7 @@ class PaddleOCRVLError(Exception):
         error_code: Optional[int] = None,
         log_id: Optional[str] = None,
     ) -> None:
+        """初始化飞桨接口异常并记录 HTTP 状态码、错误码与日志 ID。"""
         super().__init__(message)
         self.http_status = http_status
         self.error_code = error_code

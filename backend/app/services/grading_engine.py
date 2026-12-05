@@ -363,6 +363,7 @@ async def grade_assignment_concurrently(
     client = ocr_client or build_ocr_client_from_settings(runtime_cfg)
 
     async def _run_one_ocr(sub: Submission) -> tuple[int, LayoutParsingResponse]:
+        """在信号量限流下并发调用单份作业的飞桨版面解析接口。"""
         async with sem:
             asset = asset_map[sub.id]
             if asset is not None:

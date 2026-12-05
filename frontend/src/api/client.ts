@@ -1,3 +1,10 @@
+export interface TeacherProfile {
+  id: number;
+  username: string;
+  display_name: string;
+  role: 'admin' | 'teacher';
+}
+
 /**
  * SmartGrader v2.2 前端 REST API 客户端封装。
  * 与 FastAPI 后端 /api/* 生产路由一一对应。
@@ -115,7 +122,7 @@ export interface RuntimeSettings {
 
 /** 统一 JSON 请求辅助函数。 */
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(url, init);
+  const resp = await fetch(url, { credentials: 'same-origin', ...init });
   if (!resp.ok) {
     const text = await resp.text();
     throw new Error(text || `HTTP ${resp.status}`);
@@ -252,4 +259,39 @@ export function saveSettings(payload: Partial<RuntimeSettings>): Promise<Runtime
 /** 测试飞桨 PaddleOCR-VL 官方接口连通性。 */
 export function testOcrConnection(): Promise<{ ok: boolean; endpoint: string; detail: string }> {
   return requestJson('/api/settings/test-ocr', { method: 'POST' });
+}
+
+/** 查询当前登录教师身份（未登录时返回 null）。 */
+export async function fetchCurrentUser(): Promise<TeacherProfile | null> {
+  const resp = await fetch('/api/auth/me', { credentials: 'same-origin' });
+  if (resp.status === 401) return null;
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return (await resp.json()) as TeacherProfile;
+}
+
+/** 注册教师账号（首位注册自动成为系统管理员）。 */
+export function registerTeacher(
+  username: string,
+  displayName: string,
+  password: string,
+): Promise<{ user: TeacherProfile }> {
+  return requestJson('/api/auth/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, display_name: displayName, password }),
+  });
+}
+
+/** 教师账号登录。 */
+export function loginTeacher(username: string, password: string): Promise<{ user: TeacherProfile }> {
+  return requestJson('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+}
+
+/** 退出教师登录态。 */
+export function logoutTeacher(): Promise<{ status: string }> {
+  return requestJson('/api/auth/logout', { method: 'POST' });
 }

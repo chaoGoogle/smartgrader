@@ -1,9 +1,5 @@
 """
-SmartGrader v2.2 核心 ORM 数据模型定义。
-严格落实：
-1. 一题一标（AssignmentQuestion，支持 L1/L2/L3 能力分级、标准参考图与细分采分点/核查清单）；
-2. 图像内容去重与多档派生（ImageAsset，记录 SHA-256 与 archive/ocr/preview/thumb 路径）；
-3. 100% 强制人工复核状态机（Submission.review_status: ai_draft -> teacher_confirmed）。
+SmartGrader v2.2 核心 ORM 数据模型定义（支持多教师账号与租户级资源归属隔离）。
 """
 
 from datetime import datetime, timezone
@@ -48,12 +44,27 @@ class ReviewStatus(str, Enum):
     TEACHER_CONFIRMED = "teacher_confirmed"
 
 
+class TeacherUser(Base):
+    """教师账号表（首位注册用户自动成为管理员，后续用户为普通教师角色）。"""
+
+    __tablename__ = "teacher_users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    username: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    display_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(String(20), default="teacher", nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 class Assignment(Base):
-    """作业批改任务表。"""
+    """作业批改任务表（按 owner_id 实施多教师数据隔离）。"""
 
     __tablename__ = "assignments"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[int | None] = mapped_column(ForeignKey("teacher_users.id"), nullable=True, index=True)
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     course_name: Mapped[str] = mapped_column(String(120), default="计算机组成原理 (408)")
     total_score: Mapped[float] = mapped_column(Float, default=100.0)
@@ -96,7 +107,7 @@ class AssignmentQuestion(Base):
 
 
 class ImageAsset(Base):
-    """图像资产表：按 SHA-256 去重秒传，记录多档派生图路径及体积压缩比。"""
+    """图像资产表：按 SHA-256 去重秒传，记录多档派生图路径、体积压缩比及授权教师列表（防 IDOR）。"""
 
     __tablename__ = "image_assets"
 
@@ -111,6 +122,7 @@ class ImageAsset(Base):
     ocr_path: Mapped[str] = mapped_column(String(500), nullable=False)
     preview_path: Mapped[str] = mapped_column(String(500), nullable=False)
     thumb_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    allowed_owner_ids_json: Mapped[list[int]] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 

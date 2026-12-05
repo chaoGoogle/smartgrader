@@ -7,7 +7,7 @@ SmartGrader v2.2 安全加固与高并发性能回归测试套件。
 4. 路径穿越拦截（403）；
 5. Excel 防公式注入转义；
 6. HTTP 安全响应头（X-Content-Type-Options / X-Frame-Options / Referrer-Policy）；
-7. 45 人班级复核队列 SQL 查询数 ≤ 6（彻底根除 N+1 查询）。
+7. 45 人班级复核队列 SQL 查询数 ≤ 7（彻底根除 N+1 查询，含 1 次 JWT 用户查库）。
 """
 
 import io
@@ -15,7 +15,6 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
-from PIL import Image, ImageDraw
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
@@ -26,7 +25,7 @@ from app.models import ImageAsset
 
 
 def _setup_client(tmp_path: Path, monkeypatch):
-    """构造隔离的测试数据库、存储目录与 SQL 计数器。"""
+    """构造隔离的测试数据库、存储目录、已登录管理员客户端与 SQL 计数器。"""
     db_file = tmp_path / "sec_perf.db"
     storage_dir = tmp_path / "storage"
     monkeypatch.setattr(settings, "smartgrader_storage_dir", str(storage_dir))
@@ -48,7 +47,13 @@ def _setup_client(tmp_path: Path, monkeypatch):
             db.close()
 
     app.dependency_overrides[get_db] = _override
-    return TestClient(app), Sess, sql_counter
+    client = TestClient(app)
+    reg = client.post(
+        "/api/auth/register",
+        json={"username": "admin_sec", "display_name": "安全测试管理员", "password": "StrongPassword123"},
+    )
+    assert reg.status_code == 200
+    return client, Sess, sql_counter
 
 
 def test_secret_masking_and_ssrf_protection(tmp_path: Path, monkeypatch):
@@ -150,6 +155,7 @@ def test_upload_magic_bytes_size_limit_and_path_traversal(tmp_path: Path, monkey
                 ocr_path="/etc/passwd",
                 preview_path="/etc/passwd",
                 thumb_path="/etc/passwd",
+                allowed_owner_ids_json=[1],
             )
             db.add(evil)
             db.commit()
@@ -164,7 +170,7 @@ def test_upload_magic_bytes_size_limit_and_path_traversal(tmp_path: Path, monkey
 
 
 def test_excel_formula_injection_neutralized_and_no_n_plus_1(tmp_path: Path, monkeypatch):
-    """验证 Excel 导出防公式注入转义，并验证 45 人复核队列 SQL 查询次数 ≤ 6（消除 N+1）。"""
+    """验证 Excel 导出防公式注入转义，并验证 45 人复核队列 SQL 查询次数 ≤ 7（消除 N+1）。"""
     client, _, sql_counter = _setup_client(tmp_path, monkeypatch)
     try:
         a = client.post("/api/assignments", json={"title": "=CMD|' /C calc'!A0", "total_score": 100}).json()
@@ -182,12 +188,12 @@ def test_excel_formula_injection_neutralized_and_no_n_plus_1(tmp_path: Path, mon
             )
         client.post(f"/api/assignments/{aid}/grade")
 
-        # 1. 验证 45 人复核队列不再发生 N+1 查询（此前为 48 条 SQL，现应 ≤ 6 条）
+        # 1. 验证 45 人复核队列不再发生 N+1 查询（含 1 次 JWT 用户查询，总数应 ≤ 7 条）
         sql_counter["count"] = 0
         rq = client.get(f"/api/assignments/{aid}/review-queue")
         assert rq.status_code == 200
         assert len(rq.json()["items"]) == 45
-        assert sql_counter["count"] <= 6, f"SQL 查询过多，疑似 N+1：{sql_counter['count']}"
+        assert sql_counter["count"] <= 7, f"SQL 查询过多，疑似 N+1：{sql_counter['count']}"
 
         # 2. 验证导出草案表格已对 =SUM(1,1) 加单引号中和
         exp = client.get(f"/api/assignments/{aid}/export?official=false")

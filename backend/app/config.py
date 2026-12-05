@@ -1,12 +1,16 @@
 """
 阅卷助手 SmartGrader 后端全局配置模块。
-统一管理数据库路径、本地图像存储目录、飞桨 PaddleOCR-VL 官方接口参数、
+统一管理数据库路径、本地图像存储目录、JWT 鉴权密钥、飞桨 PaddleOCR-VL 官方接口参数、
 安全防护阈值、并发度控制及 100% 强制人工复核硬约束（系统锁定不可关闭）。
 """
 
+import secrets
 from pathlib import Path
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# 进程级随机兜底密钥（未在环境变量显式配置 JWT 密钥时使用，避免硬编码弱默认密钥）
+_EPHEMERAL_JWT_SECRET = secrets.token_urlsafe(48)
 
 
 class Settings(BaseSettings):
@@ -28,7 +32,13 @@ class Settings(BaseSettings):
         description="作业原图、标准图与派生图存储根目录",
     )
 
-    # 安全与 CORS 配置（禁止 wildcard + credentials）
+    # 身份认证与安全配置
+    jwt_secret_key: str = Field(
+        default="",
+        description="HS256 JWT 签名密钥（生产环境建议设置至少 32 位随机强密钥）",
+    )
+    jwt_expire_minutes: int = Field(default=480, ge=5, le=10080, description="登录令牌有效期（分钟）")
+    cookie_secure: bool = Field(default=False, description="HTTPS 公网部署时设为 True 开启 Secure Cookie")
     cors_allow_origins: str = Field(
         default="http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000",
         description="逗号分隔的允许跨域来源白名单",
@@ -87,6 +97,11 @@ class Settings(BaseSettings):
     image_preview_max_edge: int = Field(default=1280, description="复核台预览图长边上限")
     image_thumb_max_edge: int = Field(default=320, description="列表缩略图长边上限")
     image_webp_quality: int = Field(default=92, description="归档 WebP 视觉无损质量")
+
+    @property
+    def effective_jwt_secret(self) -> str:
+        """返回生效的 JWT 密钥（未显式配置时使用进程随机密钥，杜绝弱默认密码）。"""
+        return self.jwt_secret_key.strip() or _EPHEMERAL_JWT_SECRET
 
     @property
     def cors_origins_list(self) -> list[str]:

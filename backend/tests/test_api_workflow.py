@@ -1,6 +1,6 @@
 """
 SmartGrader v2.2 端到端 API 业务流程集成测试。
-验证：创建任务 -> 逐题标准(L1/L2/L3) -> 大图无损瘦身上传与秒传 -> 飞桨路由初评
+验证：注册管理员登录 -> 创建任务 -> 逐题标准(L1/L2/L3) -> 大图无损瘦身上传与秒传 -> 飞桨路由初评
 -> 疑难优先复核队列 -> 100% 强制人工复核门禁(409 拦截) -> 教师终审解锁正式双 Sheet Excel 签发。
 """
 
@@ -29,7 +29,7 @@ def _make_png_bytes(width: int = 2800, height: int = 2000) -> bytes:
 
 
 def test_end_to_end_grading_and_mandatory_human_review_gate(tmp_path: Path, monkeypatch):
-    """完整端到端流程测试：确保未完成全量人工终审前严禁签发正式成绩单。"""
+    """完整端到端流程测试：确保鉴权生效且未完成全量人工终审前严禁签发正式成绩单。"""
     db_file = tmp_path / "test_e2e.db"
     storage_dir = tmp_path / "storage"
     monkeypatch.setattr(settings, "smartgrader_storage_dir", str(storage_dir))
@@ -48,6 +48,14 @@ def test_end_to_end_grading_and_mandatory_human_review_gate(tmp_path: Path, monk
     app.dependency_overrides[get_db] = override_get_db
     try:
         client = TestClient(app)
+
+        # 0. 注册首位教师管理员账号（自动写入 HttpOnly 会话 Cookie）
+        reg = client.post(
+            "/api/auth/register",
+            json={"username": "admin_e2e", "display_name": "张教授", "password": "StrongPassword123"},
+        )
+        assert reg.status_code == 200
+        assert reg.json()["user"]["role"] == "admin"
 
         # 1. 健康检查与设置接口校验强制门禁锁定
         assert client.get("/api/health").json()["mandatory_human_review_locked"] is True
@@ -101,8 +109,8 @@ def test_end_to_end_grading_and_mandatory_human_review_gate(tmp_path: Path, monk
         assert "immutable" in img_resp.headers.get("cache-control", "")
 
         # 关联两名学生并触发 L1/L2/L3 路由初评
-        s1 = client.post(f"/api/assignments/{aid}/submissions", json={"student_no": "202601", "student_name": "张小明", "page_image_ids": [up1["asset_id"]]}).json()
-        s2 = client.post(f"/api/assignments/{aid}/submissions", json={"student_no": "202629", "student_name": "王雨桐", "page_image_ids": [up1["asset_id"]]}).json()
+        client.post(f"/api/assignments/{aid}/submissions", json={"student_no": "202601", "student_name": "张小明", "page_image_ids": [up1["asset_id"]]})
+        client.post(f"/api/assignments/{aid}/submissions", json={"student_no": "202629", "student_name": "王雨桐", "page_image_ids": [up1["asset_id"]]})
 
         grade_resp = client.post(f"/api/assignments/{aid}/grade")
         assert grade_resp.status_code == 200

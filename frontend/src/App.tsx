@@ -5,13 +5,18 @@ import {
   L3CheckItem,
   RuntimeSettings,
   SubmissionDetail,
+  TeacherProfile,
   confirmSubmission,
   createSubmission,
   fetchAnalytics,
   fetchAssignmentDetail,
   fetchAssignments,
+  fetchCurrentUser,
   fetchReviewQueue,
   fetchSettings,
+  loginTeacher,
+  logoutTeacher,
+  registerTeacher,
   reverseRubricImage,
   saveSettings,
   seed408Demo,
@@ -42,6 +47,13 @@ function renderHighlightedBits(bits: string, mismatchIndices: number[]): React.R
 
 /** SmartGrader v2.2 主工作台应用（严格对齐 6 大页面与 100% 强制人工复核流）。 */
 export default function App(): React.ReactElement {
+  const [authChecked, setAuthChecked] = useState<boolean>(false);
+  const [currentUser, setCurrentUser] = useState<TeacherProfile | null>(null);
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [authUsername, setAuthUsername] = useState<string>('');
+  const [authDisplayName, setAuthDisplayName] = useState<string>('');
+  const [authPassword, setAuthPassword] = useState<string>('');
+  const [authError, setAuthError] = useState<string>('');
   const [page, setPage] = useState<PageId>('overview');
   const [assignments, setAssignments] = useState<AssignmentSummary[]>([]);
   const [activeId, setActiveId] = useState<number | null>(null);
@@ -74,8 +86,12 @@ export default function App(): React.ReactElement {
     setAnalytics(a);
   }, []);
 
-  /** 初始化拉取任务列表与飞桨引擎配置。 */
+  /** 初始化拉取任务列表与飞桨引擎配置（需已登录）。 */
   const bootstrap = useCallback(async () => {
+    const me = await fetchCurrentUser();
+    setCurrentUser(me);
+    setAuthChecked(true);
+    if (!me) return;
     const [list, cfg] = await Promise.all([fetchAssignments(), fetchSettings()]);
     setAssignments(list);
     setRuntimeSettings(cfg);
@@ -87,8 +103,45 @@ export default function App(): React.ReactElement {
   }, [activeId, refreshActiveAssignment]);
 
   useEffect(() => {
-    bootstrap().catch((err) => setStatusMsg(`加载失败：${err.message}`));
+    bootstrap().catch((err) => {
+      setAuthChecked(true);
+      setStatusMsg(`加载失败：${err.message}`);
+    });
   }, [bootstrap]);
+
+  /** 提交教师登录或注册表单。 */
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    setBusy(true);
+    try {
+      const res =
+        authMode === 'register'
+          ? await registerTeacher(authUsername, authDisplayName || authUsername, authPassword)
+          : await loginTeacher(authUsername, authPassword);
+      setCurrentUser(res.user);
+      setAuthPassword('');
+      await bootstrap();
+    } catch (err) {
+      setAuthError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** 退出登录并清空内存状态。 */
+  const handleLogout = async () => {
+    await logoutTeacher();
+    setCurrentUser(null);
+    setAssignments([]);
+    setActiveId(null);
+    setDetail(null);
+    setReviewQueue([]);
+    setAnalytics(null);
+    setRuntimeSettings(null);
+    setNewOcrToken('');
+    setStatusMsg('');
+  };
 
   const currentSub = reviewQueue[reviewIdx] ?? null;
 
@@ -240,6 +293,85 @@ export default function App(): React.ReactElement {
   const activeQuestion = detail?.questions[selectedQuestionIdx] ?? null;
   const l3Grade = currentSub?.question_grades.find((g) => g.capability_tier === 'L3_CIRCUIT_DRAWING') ?? null;
 
+  if (!authChecked) {
+    return <div className="grid min-h-screen place-items-center bg-slate-100 text-sm text-slate-500">正在校验教师登录状态…</div>;
+  }
+
+  if (!currentUser) {
+    return (
+      <div className="grid min-h-screen place-items-center bg-slate-900 p-4">
+        <div className="w-full max-w-md rounded-2xl bg-white p-7 shadow-xl">
+          <div className="mb-5 flex items-center gap-3">
+            <div className="grid h-10 w-10 place-items-center rounded-xl bg-blue-600 text-lg font-extrabold text-white">阅</div>
+            <div>
+              <h1 className="text-base font-bold text-slate-900">阅卷助手 SmartGrader v2.3</h1>
+              <p className="text-xs text-slate-500">多教师租户隔离 · 飞桨 PaddleOCR-VL · 100% 强制人工复核</p>
+            </div>
+          </div>
+          <div className="mb-4 flex gap-2 rounded-lg bg-slate-100 p-1 text-xs font-semibold">
+            <button
+              type="button"
+              onClick={() => { setAuthMode('login'); setAuthError(''); }}
+              className={`flex-1 rounded-md py-1.5 ${authMode === 'login' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600'}`}
+            >
+              教师登录
+            </button>
+            <button
+              type="button"
+              onClick={() => { setAuthMode('register'); setAuthError(''); }}
+              className={`flex-1 rounded-md py-1.5 ${authMode === 'register' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600'}`}
+            >
+              注册账号（首位为管理员）
+            </button>
+          </div>
+          <form onSubmit={handleAuthSubmit} className="space-y-3 text-xs">
+            <div>
+              <label className="mb-1 block font-semibold text-slate-700">用户名（字母/数字/下划线）</label>
+              <input
+                required
+                value={authUsername}
+                onChange={(e) => setAuthUsername(e.target.value)}
+                placeholder="例如：teacher_li"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2"
+              />
+            </div>
+            {authMode === 'register' && (
+              <div>
+                <label className="mb-1 block font-semibold text-slate-700">教师姓名</label>
+                <input
+                  required
+                  value={authDisplayName}
+                  onChange={(e) => setAuthDisplayName(e.target.value)}
+                  placeholder="例如：李老师"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2"
+                />
+              </div>
+            )}
+            <div>
+              <label className="mb-1 block font-semibold text-slate-700">密码（至少 8 位）</label>
+              <input
+                required
+                type="password"
+                minLength={8}
+                value={authPassword}
+                onChange={(e) => setAuthPassword(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2"
+              />
+            </div>
+            {authError && <div className="rounded-lg bg-red-50 px-3 py-2 text-red-700">{authError}</div>}
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full rounded-lg bg-blue-600 py-2.5 text-sm font-bold text-white hover:bg-blue-700 disabled:opacity-50"
+            >
+              {authMode === 'register' ? '注册并进入工作台' : '登录工作台'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="grid min-h-screen grid-cols-[248px_1fr] bg-slate-100 text-slate-900">
       {/* 左侧导航栏 */}
@@ -279,7 +411,16 @@ export default function App(): React.ReactElement {
           </button>
         ))}
 
-        <div className="mt-auto rounded-xl border border-blue-500/30 bg-slate-800/90 p-3 text-xs leading-relaxed text-slate-300">
+        <div className="mt-auto mb-2 flex items-center justify-between rounded-xl border border-slate-700 bg-slate-800/80 px-3 py-2 text-xs">
+          <div>
+            <div className="font-bold text-white">{currentUser.display_name}</div>
+            <div className="text-[11px] text-slate-400">{currentUser.role === 'admin' ? '系统管理员' : '授课教师'}</div>
+          </div>
+          <button onClick={handleLogout} className="rounded bg-slate-700 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-600">
+            退出
+          </button>
+        </div>
+        <div className="rounded-xl border border-blue-500/30 bg-slate-800/90 p-3 text-xs leading-relaxed text-slate-300">
           <div className="mb-1 font-bold text-blue-300">v2.2 诚实边界与硬约束</div>
           <div>• L1 简答/图框：AI 高可靠初评</div>
           <div>• L2 竖式：代码确定性逐位验算</div>
@@ -873,6 +1014,11 @@ export default function App(): React.ReactElement {
 
               <div className="rounded-xl border border-slate-200 bg-white p-5">
                 <h2 className="mb-3 text-sm font-bold">飞桨 PaddleOCR-VL 官方接口与合规门禁</h2>
+                {currentUser.role !== 'admin' && (
+                  <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                    当前为普通教师只读视图：仅系统管理员可修改全局飞桨产线与大模型引擎配置。
+                  </div>
+                )}
                 <div className="space-y-3 text-xs">
                   <div>
                     <label className="mb-1 block font-semibold text-slate-600">
@@ -921,22 +1067,32 @@ export default function App(): React.ReactElement {
                   </div>
                   <div className="flex gap-2 pt-1">
                     <button
+                      disabled={currentUser.role !== 'admin' || busy}
                       onClick={async () => {
-                        const saved = await saveSettings({ ...runtimeSettings, paddleocr_vl_token: newOcrToken });
-                        setRuntimeSettings(saved);
-                        setNewOcrToken('');
-                        setStatusMsg('已保存飞桨 PaddleOCR-VL 与模型配置。');
+                        try {
+                          const saved = await saveSettings({ ...runtimeSettings, paddleocr_vl_token: newOcrToken });
+                          setRuntimeSettings(saved);
+                          setNewOcrToken('');
+                          setStatusMsg('已保存飞桨 PaddleOCR-VL 与模型配置。');
+                        } catch (err) {
+                          setStatusMsg(`保存配置失败：${(err as Error).message}`);
+                        }
                       }}
-                      className="rounded-lg bg-blue-600 px-4 py-1.5 font-semibold text-white"
+                      className="rounded-lg bg-blue-600 px-4 py-1.5 font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       保存配置
                     </button>
                     <button
+                      disabled={currentUser.role !== 'admin' || busy}
                       onClick={async () => {
-                        const probe = await testOcrConnection();
-                        setStatusMsg(`连通性探测：${probe.detail}（${probe.endpoint}）`);
+                        try {
+                          const probe = await testOcrConnection();
+                          setStatusMsg(`连通性探测：${probe.detail}（${probe.endpoint}）`);
+                        } catch (err) {
+                          setStatusMsg(`连通性探测失败：${(err as Error).message}`);
+                        }
                       }}
-                      className="rounded-lg border border-slate-300 px-4 py-1.5 font-semibold text-slate-700"
+                      className="rounded-lg border border-slate-300 px-4 py-1.5 font-semibold text-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       测试飞桨连通性
                     </button>

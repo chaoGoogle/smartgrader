@@ -1,5 +1,5 @@
 """
-SmartGrader v2.2 FastAPI 请求与响应 Pydantic v2 模型定义（强枚举与边界校验）。
+SmartGrader v2.2 FastAPI 请求与响应 Pydantic v2 模型定义（含教师注册/登录与强枚举校验）。
 """
 
 from __future__ import annotations
@@ -8,6 +8,21 @@ from typing import Any, Optional
 from pydantic import BaseModel, Field
 
 from app.models import CapabilityTier
+
+
+class RegisterRequest(BaseModel):
+    """教师账号注册请求体（用户名 3~32 位字母数字下划线，密码至少 8 位）。"""
+
+    username: str = Field(..., min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_]+$")
+    display_name: str = Field(..., min_length=1, max_length=100)
+    password: str = Field(..., min_length=8, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    """教师账号登录请求体。"""
+
+    username: str = Field(..., min_length=1, max_length=64)
+    password: str = Field(..., min_length=1, max_length=128)
 
 
 class RosterStudent(BaseModel):
