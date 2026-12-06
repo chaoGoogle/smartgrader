@@ -4,7 +4,8 @@
 - 主存地址 32 位，按字节编址，块大小 4×32 位 = 16B，Cache 数据容量 4K 字，回写法；
 - 三格结构框：主存字块标记 18 位 | Cache 字块标记 10 位 | 字块内地址 4 位；
 - 每行标记项 = 18(Tag) + 1(有效位) + 1(回写脏位) = 20 位；总容量 = 128K + 20K = 148K 位（18.5KB）；
-- 支持「三格结构框是否独立计分」开关、英文 Tag/Index/Offset 等价、以及「漏加回写脏位（19位/行→147K位）」连带容错。
+- 支持「三格结构框是否独立计分」开关、英文 Tag/Index/Offset 等价、以及「漏加回写脏位（19位/行→147K位）」连带容错；
+- 可选 student_address 字段:主存地址越界核对与 Tag/行索引/块内偏移真值分解（未提供不扣分）。
 """
 
 from __future__ import annotations
@@ -49,6 +50,10 @@ class CacheDirectMapRequest(BaseModel):
     student_offset_bits: Optional[int] = Field(default=None, description="学生推导的块内地址位数")
     student_tag_entry_bits: Optional[int] = Field(default=None, description="学生计算的每行标记项位宽")
     student_total_capacity: Optional[str | int] = Field(default=None, description="学生计算的总容量（如 '148K位' 或 '18.5KB'）")
+    student_address: Optional[int] = Field(
+        default=None,
+        description="学生抄录/推导的主存地址（可选,经 verifier_params_json 或 API 载荷传入）:越界与分解一致性核对",
+    )
 
 
 class CacheDirectMapReport(VerificationReport):
@@ -311,6 +316,40 @@ class CacheDirectMapVerifier:
                         actual=str(req.student_total_capacity),
                         deducted=True,
                         message=f"总容量错误（应为 {exp_kbits_label}）",
+                    )
+                )
+
+        # 采分点 5：主存地址分解与越界核对（可选字段,未提供不扣分）
+        if req.student_address is not None:
+            addr = req.student_address
+            upper = 1 << req.main_mem_addr_bits
+            if addr < 0 or addr >= upper:
+                independent_errors += 1
+                deduction += 4.0
+                checks.append(
+                    FieldCheckResult(
+                        field_name="address_decomposition",
+                        status=FieldStatus.INDEPENDENT_ERROR,
+                        expected_standard=f"0 ~ {upper - 1}",
+                        actual=str(addr),
+                        deducted=True,
+                        message=f"主存地址 {addr} 越界（{req.main_mem_addr_bits} 位地址应落在 0 ~ {upper - 1}）",
+                    )
+                )
+            else:
+                # 真值分解:块内偏移 = addr & (块字节-1);行索引 = (addr >> 偏移位) & (行数-1);
+                # 标记 = addr >> (偏移位 + 索引位),越界时 tag 溢出 exp_tag 位,故先做范围核对
+                off_val = addr & (block_bytes - 1)
+                idx_val = (addr >> exp_offset) & (cache_lines - 1)
+                tag_val = addr >> (exp_offset + exp_index)
+                checks.append(
+                    FieldCheckResult(
+                        field_name="address_decomposition",
+                        status=FieldStatus.EXACT_MATCH,
+                        expected_standard=f"Tag={tag_val}, Index={idx_val}, Offset={off_val}",
+                        actual=f"Tag={tag_val}, Index={idx_val}, Offset={off_val}",
+                        deducted=False,
+                        message=f"地址 {addr} 分解：Tag={tag_val}、行索引={idx_val}、块内偏移={off_val}",
                     )
                 )
 

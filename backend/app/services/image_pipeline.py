@@ -73,6 +73,10 @@ def _grant_asset_owner(db: Session, asset: ImageAsset, owner_id: int | None) -> 
     """在秒传命中时为当前上传教师追加图片资产访问授权（防跨租户 IDOR）。"""
     if owner_id is None:
         return
+    # 已授权快速路径：授权列表只增不减，内存值含本人即可信，
+    # 免去 BEGIN IMMEDIATE/refresh/commit 的额外事务开销（教师重传自己的图走此路）
+    if owner_id in (asset.allowed_owner_ids_json or []):
+        return
     # 先结束秒传命中 SELECT 的陈旧读事务：WAL 快照隔离可能把读快照定格在并发提交之前，
     # 直接拿旧列表追加会 last-writer-wins 丢掉其他教师的授权；
     # 新事务内重读再追加，SQLite 下用 BEGIN IMMEDIATE 持写锁使读-改-写完全收敛，

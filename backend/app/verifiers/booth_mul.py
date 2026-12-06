@@ -49,6 +49,7 @@ class BoothStepDiff(BaseModel):
     expected_p: str
     expected_q: str
     student_p: str = ""
+    student_q: str = ""
     status: FieldStatus
     mismatch_indices: list[int] = Field(default_factory=list)
     note: str = ""
@@ -148,11 +149,16 @@ class BoothMulVerifier:
                 stu_p = normalize_bits(stu.after_step_p)
                 diff_std = diff_bits(std_next_p, stu_p)
                 diff_co = diff_bits(co_next_p, stu_p)
-                if diff_std.is_exact_match:
+                # 右栏低位(after_step_q)接入逐轮核对:仅当学生抄写时参与判定,
+                # 标准路径比 std、连带路径比 co(与原码乘丢失位同模式)
+                stu_q_raw = normalize_bits(stu.after_step_q) if stu.after_step_q else None
+                q_std_ok = stu_q_raw is None or stu_q_raw == std_next_q
+                q_co_ok = stu_q_raw is None or stu_q_raw == co_next_q
+                if diff_std.is_exact_match and q_std_ok:
                     status = FieldStatus.EXACT_MATCH
                     mismatches: list[int] = []
                     note = "末步不移位精确匹配" if is_final else "算术右移精确匹配"
-                elif req.allow_carry_over_tolerance and co_next_p != std_next_p and diff_co.is_exact_match:
+                elif req.allow_carry_over_tolerance and co_next_p != std_next_p and diff_co.is_exact_match and q_co_ok:
                     status = FieldStatus.CARRY_OVER_EXEMPT
                     carry_exemptions += 1
                     mismatches = []
@@ -161,7 +167,10 @@ class BoothMulVerifier:
                     status = FieldStatus.INDEPENDENT_ERROR
                     independent_errors += 1
                     mismatches = diff_std.mismatch_indices
-                    note = f"第 {step_idx} 步错位（期望 {std_next_p}，实填 {stu_p}）"
+                    if diff_std.is_exact_match and not q_std_ok:
+                        note = f"第 {step_idx} 步右栏低位与标准不符（期望 {std_next_q}，实填 {stu_q_raw}）"
+                    else:
+                        note = f"第 {step_idx} 步错位（期望 {std_next_p}，实填 {stu_p}）"
 
                 step_diffs.append(
                     BoothStepDiff(
@@ -172,6 +181,7 @@ class BoothMulVerifier:
                         expected_p=std_next_p,
                         expected_q=std_next_q,
                         student_p=stu_p,
+                        student_q=stu_q_raw or "",
                         status=status,
                         mismatch_indices=mismatches,
                         note=note,
@@ -179,8 +189,7 @@ class BoothMulVerifier:
                 )
                 co_p = stu_p if len(stu_p) == p_width else co_next_p
                 # 连带乘数栏同样要求 n+1 位宽,非法位宽退回标准连带路径(与原码乘一致)
-                stu_q = normalize_bits(stu.after_step_q) if stu.after_step_q else co_next_q
-                co_q = stu_q if len(stu_q) == n + 1 else co_next_q
+                co_q = stu_q_raw if stu_q_raw is not None and len(stu_q_raw) == n + 1 else co_next_q
                 co_y_extra = co_next_extra
 
             std_p, std_q, std_y_extra = std_next_p, std_next_q, std_next_extra

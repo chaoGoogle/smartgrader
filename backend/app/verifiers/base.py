@@ -72,7 +72,13 @@ class VerificationReport(BaseModel):
 
 
 def normalize_bits(raw: str) -> str:
-    """去除二进制字符串中的空格、小数点与分隔符，并校验仅包含 0/1。"""
+    """去除二进制字符串中的空格、小数点与分隔符，并校验仅包含 0/1。
+
+    契约：点号/逗号/下划线/空格一律视为记号噪声（'0.1101' 与 '01101' 等价），
+    因为本函数位宽无关、无法判断点号位置；整数/小数错位不会因此被掩盖——
+    操作数真值由 parse_pure_fraction 守卫，学生位串字段由调用方的位宽校验
+    （len == p_width / n 等）与 diff_bits 的长度差比对兜底。
+    """
     cleaned = re.sub(r"[\s._,]", "", raw.strip())
     if not cleaned or any(ch not in ("0", "1") for ch in cleaned):
         raise ValueError(f"非法二进制字符串：{raw!r}")

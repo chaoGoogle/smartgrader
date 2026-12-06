@@ -181,8 +181,9 @@ def _grade_l1_text(question: AssignmentQuestion, text: str) -> dict[str, Any]:
     # 命中 3/4 维度（恰漏一维）按 17/20 比例从宽（对齐原型示例：单边访存微扣 / 漏维度容错）
     if len(matched) == len(dimensions) - 1:
         score = question.max_score * 17.0 / 20.0
-    # 舍入守卫：等比缩放后可能产生分数点位，统一封顶满分并四舍五入到 1 位小数
-    score = round(min(question.max_score, score), 1)
+    # 舍入守卫：等比缩放后可能产生分数点位，先四舍五入到 1 位小数、再封顶满分。
+    # min 必须置于 round 之后：否则 max_score 百分位进位时 round 会反超满分（如 999.99→1000.0）。
+    score = min(question.max_score, round(score, 1))
 
     fb = f"相关性通过 · 命中 {len(matched)}/{len(dimensions)} 维度"
     if typo_notes:

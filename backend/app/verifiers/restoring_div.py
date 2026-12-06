@@ -13,6 +13,7 @@ from app.verifiers.base import (
     FieldStatus,
     VerificationReport,
     diff_bits,
+    int_to_twos,
     normalize_bits,
     parse_pure_fraction,
     parse_signed_fraction,
@@ -24,7 +25,13 @@ class DivStepInput(BaseModel):
 
     step: int = Field(..., ge=0, description="步号（0 为初试商，1~n 为各小数位商）")
     quotient_bit: str = Field(..., description="本轮商位（'0' 或 '1'）")
-    remainder: Optional[str] = Field(default=None, description="本轮余数位串")
+    remainder: Optional[str] = Field(
+        default=None,
+        description=(
+            "本轮余数:真值 rem/2^scale 写成 (scale+1) 位补码位串（含符号位,"
+            "scale = max(X 小数位, Y 小数位)）;仅当填写时参与核对"
+        ),
+    )
 
 
 class RestoringDivRequest(BaseModel):
@@ -46,6 +53,8 @@ class DivStepDiff(BaseModel):
     step: int
     expected_q_bit: str
     student_q_bit: str = ""
+    expected_remainder: str = ""
+    student_remainder: str = ""
     status: FieldStatus
     note: str = ""
 
@@ -79,9 +88,10 @@ class RestoringDivVerifier:
         if abs_x >= abs_y:
             raise ValueError("定点小数原码除法要求 |X| < |Y| 才不溢出")
 
-        # 计算第 0 步初试商 + 1~n 位小数商
+        # 计算第 0 步初试商 + 1~n 位小数商(余数同步按 (scale+1) 位补码留档,供学生抄录核对)
         rem = abs_x - abs_y  # 第 0 步：|X| - |Y| < 0 -> q0 = 0
         expected_q_bits: list[str] = ["0"]
+        expected_rems: list[str] = [int_to_twos(rem, scale + 1)]
         if req.mode == "restoring":
             rem += abs_y  # 恢复余数
             for _ in range(n):
@@ -91,6 +101,7 @@ class RestoringDivVerifier:
                 else:
                     expected_q_bits.append("0")
                     rem += abs_y
+                expected_rems.append(int_to_twos(rem, scale + 1))
         else:
             # 加减交替法：余数 < 0 时左移一位 + |Y|；余数 >= 0 时左移一位 - |Y|
             for _ in range(n):
@@ -99,12 +110,14 @@ class RestoringDivVerifier:
                 else:
                     rem = (rem << 1) - abs_y
                 expected_q_bits.append("1" if rem >= 0 else "0")
+                expected_rems.append(int_to_twos(rem, scale + 1))
 
         step_map = {s.step: s for s in req.steps}
         step_diffs: list[DivStepDiff] = []
         independent_errors = 0
 
         for idx, exp_q in enumerate(expected_q_bits):
+            exp_r = expected_rems[idx]
             stu = step_map.get(idx)
             if stu is None:
                 # 仅在学生提供了部分步骤时对缺失步计错
@@ -114,31 +127,46 @@ class RestoringDivVerifier:
                         DivStepDiff(
                             step=idx,
                             expected_q_bit=exp_q,
+                            expected_remainder=exp_r,
                             status=FieldStatus.MISSING,
                             note=f"第 {idx} 轮商位缺失（应为 {exp_q}）",
                         )
                     )
                 continue
             stu_q = normalize_bits(stu.quotient_bit)
-            if stu_q == exp_q:
+            # 余数核对:仅当学生实际抄写本轮余数时参与判定(与原码乘丢失位同模式)
+            rem_ok = True
+            stu_r = ""
+            if stu.remainder:
+                stu_r = normalize_bits(stu.remainder)
+                rem_ok = stu_r == exp_r
+            if stu_q == exp_q and rem_ok:
                 step_diffs.append(
                     DivStepDiff(
                         step=idx,
                         expected_q_bit=exp_q,
                         student_q_bit=stu_q,
+                        expected_remainder=exp_r,
+                        student_remainder=stu_r,
                         status=FieldStatus.EXACT_MATCH,
-                        note="商位正确",
+                        note="商位正确" if not stu.remainder else "商位与余数均正确",
                     )
                 )
             else:
                 independent_errors += 1
+                if stu_q == exp_q:
+                    note = f"第 {idx} 轮余数错（应为 {exp_r}，实填 {stu_r}）"
+                else:
+                    note = f"第 {idx} 轮商位错（应为 {exp_q}，实填 {stu_q}）"
                 step_diffs.append(
                     DivStepDiff(
                         step=idx,
                         expected_q_bit=exp_q,
                         student_q_bit=stu_q,
+                        expected_remainder=exp_r,
+                        student_remainder=stu_r,
                         status=FieldStatus.INDEPENDENT_ERROR,
-                        note=f"第 {idx} 轮商位错（应为 {exp_q}，实填 {stu_q}）",
+                        note=note,
                     )
                 )
 
