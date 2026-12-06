@@ -150,9 +150,17 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return resp.json() as Promise<T>;
 }
 
+/**
+ * AbortController 取舍说明（逐端点评估）：
+ * - 仅刷新批量的 4 个 GET（任务列表/详情/复核队列/学情）接受 signal：App 内 refreshActiveAssignment
+ *   与终审刷新共享一个控制器，新请求发起时 abort 旧在途，节省带宽（正确性仍由 seq 守卫兜底）。
+ * - POST/变更端点不加：busy 标志已禁用重复提交，seq 守卫已防过期覆盖，abort 无收益。
+ * - fetchCurrentUser 启动单次、fetchSettings 单飞，无并发在途场景。
+ */
+
 /** 获取全部作业任务摘要列表。 */
-export function fetchAssignments(): Promise<AssignmentSummary[]> {
-  return requestJson('/api/assignments');
+export function fetchAssignments(signal?: AbortSignal): Promise<AssignmentSummary[]> {
+  return requestJson('/api/assignments', { signal });
 }
 
 /** 一键创建《计算机组成原理》(408) 示例任务并完成 L1/L2/L3 初评。 */
@@ -161,15 +169,16 @@ export function seed408Demo(): Promise<AssignmentSummary> {
 }
 
 /** 获取作业详情与逐题标准。 */
-export function fetchAssignmentDetail(id: number): Promise<AssignmentDetail> {
-  return requestJson(`/api/assignments/${id}`);
+export function fetchAssignmentDetail(id: number, signal?: AbortSignal): Promise<AssignmentDetail> {
+  return requestJson(`/api/assignments/${id}`, { signal });
 }
 
 /** 获取按疑难优先级排序的全量人工复核队列。 */
 export function fetchReviewQueue(
   id: number,
+  signal?: AbortSignal,
 ): Promise<{ summary: AssignmentSummary; items: SubmissionDetail[] }> {
-  return requestJson(`/api/assignments/${id}/review-queue`);
+  return requestJson(`/api/assignments/${id}/review-queue`, { signal });
 }
 
 /** 上传已瘦身的学生手写照片（服务端执行 SHA-256 去重与 pyvips 三档派生）。 */
@@ -270,7 +279,7 @@ export function updateQuestion(
 }
 
 /** 获取学情诊断数据与签发门禁状态。 */
-export function fetchAnalytics(assignmentId: number): Promise<{
+export function fetchAnalytics(assignmentId: number, signal?: AbortSignal): Promise<{
   summary: AssignmentSummary;
   confirmed_avg_score: number;
   question_stats: Array<{
@@ -292,7 +301,7 @@ export function fetchAnalytics(assignmentId: number): Promise<{
     review_status: string;
   }>;
 }> {
-  return requestJson(`/api/assignments/${assignmentId}/analytics`);
+  return requestJson(`/api/assignments/${assignmentId}/analytics`, { signal });
 }
 
 /** 读取与更新飞桨 PaddleOCR-VL 产线及大模型设置。 */

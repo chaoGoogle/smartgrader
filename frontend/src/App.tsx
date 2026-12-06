@@ -47,6 +47,9 @@ function renderHighlightedBits(bits: string, mismatchIndices: number[]): React.R
   );
 }
 
+/** 上传日志自增 id:前插日志行以稳定 id 作 key,避免 index key 复用错位。 */
+let uploadLogSeq = 0;
+
 /** SmartGrader v2.3 主工作台应用（严格对齐 6 大页面与 100% 强制人工复核流）。 */
 export default function App(): React.ReactElement {
   const [authChecked, setAuthChecked] = useState<boolean>(false);
@@ -64,13 +67,15 @@ export default function App(): React.ReactElement {
   const [reviewIdx, setReviewIdx] = useState<number>(0);
   const [reviewMode, setReviewMode] = useState<ReviewMode>('paper');
   const [scoreEdits, setScoreEdits] = useState<Record<number, number>>({});
+  /** 分数输入字符串草稿：承载 number 框原始输入（允许空串/「1.」等中间态），与数值态 scoreEdits 解耦，杜绝清空即显 0 的拼接错位。 */
+  const [scoreDrafts, setScoreDrafts] = useState<Record<number, string>>({});
   const [checklistEdits, setChecklistEdits] = useState<Record<number, L3CheckItem[]>>({});
   const [teacherComment, setTeacherComment] = useState<string>('');
   const [selectedQuestionIdx, setSelectedQuestionIdx] = useState<number>(0);
   const [analytics, setAnalytics] = useState<Awaited<ReturnType<typeof fetchAnalytics>> | null>(null);
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null);
   const [newOcrToken, setNewOcrToken] = useState<string>('');
-  const [uploadLogs, setUploadLogs] = useState<Array<{ name: string; info: string }>>([]);
+  const [uploadLogs, setUploadLogs] = useState<Array<{ id: number; name: string; info: string }>>([]);
   const [studentNoInput, setStudentNoInput] = useState<string>('202614');
   const [studentNameInput, setStudentNameInput] = useState<string>('李思远');
   const [statusMsg, setStatusMsg] = useState<string>('');
@@ -78,19 +83,29 @@ export default function App(): React.ReactElement {
 
   /** 刷新序号：多次刷新并发在途时（如连点「进入复核」），仅最新一次响应允许落地 state，防后发先至覆盖。 */
   const refreshSeqRef = useRef(0);
+  /** 在途刷新 AbortController：刷新批量共享，新请求发起时 abort 旧在途（正确性仍由 seq 守卫兜底）。 */
+  const inflightAbortRef = useRef<AbortController | null>(null);
 
   /** 加载当前任务的完整详情、复核队列与学情统计。 */
   const refreshActiveAssignment = useCallback(async (aid: number) => {
     const seq = ++refreshSeqRef.current;
-    const [d, q, a] = await Promise.all([
-      fetchAssignmentDetail(aid),
-      fetchReviewQueue(aid),
-      fetchAnalytics(aid),
-    ]);
-    if (seq !== refreshSeqRef.current) return; // 过期响应：已有更新的刷新发起，丢弃避免覆盖
-    setDetail(d);
-    setReviewQueue(q.items);
-    setAnalytics(a);
+    inflightAbortRef.current?.abort();
+    const controller = new AbortController();
+    inflightAbortRef.current = controller;
+    try {
+      const [d, q, a] = await Promise.all([
+        fetchAssignmentDetail(aid, controller.signal),
+        fetchReviewQueue(aid, controller.signal),
+        fetchAnalytics(aid, controller.signal),
+      ]);
+      if (seq !== refreshSeqRef.current) return; // 过期响应：已有更新的刷新发起，丢弃避免覆盖
+      setDetail(d);
+      setReviewQueue(q.items);
+      setAnalytics(a);
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') return; // 被更新刷新中止，非错误
+      throw err;
+    }
   }, []);
 
   /** 初始化拉取任务列表与飞桨引擎配置（需已登录）。 */
@@ -155,6 +170,7 @@ export default function App(): React.ReactElement {
       return;
     }
     clearPrefetchCache();
+    inflightAbortRef.current?.abort(); // 中止旧会话在途刷新，避免落地到重登录后的状态
     setCurrentUser(null);
     setPage('overview');
     setAssignments([]);
@@ -164,6 +180,7 @@ export default function App(): React.ReactElement {
     setReviewIdx(0);
     setReviewMode('paper');
     setScoreEdits({});
+    setScoreDrafts({});
     setChecklistEdits({});
     setTeacherComment('');
     setSelectedQuestionIdx(0);
@@ -180,14 +197,17 @@ export default function App(): React.ReactElement {
   useEffect(() => {
     if (!currentSub) return;
     const nextScores: Record<number, number> = {};
+    const nextDrafts: Record<number, string> = {};
     const nextChecks: Record<number, L3CheckItem[]> = {};
     for (const g of currentSub.question_grades) {
       nextScores[g.question_id] = g.final_score;
+      nextDrafts[g.question_id] = String(g.final_score);
       if (g.checklist_state_json?.length) {
         nextChecks[g.question_id] = g.checklist_state_json;
       }
     }
     setScoreEdits(nextScores);
+    setScoreDrafts(nextDrafts);
     setChecklistEdits(nextChecks);
     setTeacherComment(currentSub.teacher_comment || '');
   }, [currentSub]);
@@ -211,11 +231,14 @@ export default function App(): React.ReactElement {
       }));
       await confirmSubmission(currentSub.id, payload, teacherComment);
       const seq = ++refreshSeqRef.current;
+      inflightAbortRef.current?.abort();
+      const controller = new AbortController();
+      inflightAbortRef.current = controller;
       const [d, q, a, list] = await Promise.all([
-        fetchAssignmentDetail(activeId),
-        fetchReviewQueue(activeId),
-        fetchAnalytics(activeId),
-        fetchAssignments(),
+        fetchAssignmentDetail(activeId, controller.signal),
+        fetchReviewQueue(activeId, controller.signal),
+        fetchAnalytics(activeId, controller.signal),
+        fetchAssignments(controller.signal),
       ]);
       if (seq === refreshSeqRef.current) {
         // 仅最新一次刷新落地，防止并发在途的旧响应覆盖新数据
@@ -229,6 +252,7 @@ export default function App(): React.ReactElement {
       }
       setStatusMsg(`已完成 ${currentSub.student_name}（${currentSub.student_no}）的人工终审确认。`);
     } catch (err) {
+      if ((err as Error).name === 'AbortError') return; // 被更新刷新中止，非错误
       setStatusMsg(`终审提交失败：${(err as Error).message}`);
     } finally {
       setBusy(false);
@@ -274,7 +298,7 @@ export default function App(): React.ReactElement {
     setBusy(true);
     try {
       const assetIds: number[] = [];
-      const newLogs: Array<{ name: string; info: string }> = [];
+      const newLogs: Array<{ id: number; name: string; info: string }> = [];
       for (const f of files) {
         const slim: SlimmedImageResult = await slimImageBeforeUpload(f, 2560);
         const uploaded = await uploadHomeworkImage(slim.file);
@@ -282,6 +306,7 @@ export default function App(): React.ReactElement {
         const origMb = (slim.originalSize / 1024 / 1024).toFixed(2);
         const slimKb = (slim.slimmedSize / 1024).toFixed(0);
         newLogs.push({
+          id: ++uploadLogSeq,
           name: f.name,
           info: `${origMb}MB → ${slimKb}KB (${slim.mimeType}, 节省 ${slim.savedPercent})${uploaded.deduplicated ? ' · SHA-256 秒传' : ''}`,
         });
@@ -341,10 +366,13 @@ export default function App(): React.ReactElement {
     const sum = Math.min(maxScore, Number(rawSum.toFixed(1)));
     setChecklistEdits((prev) => ({ ...prev, [questionId]: list }));
     setScoreEdits((s) => ({ ...s, [questionId]: sum }));
+    setScoreDrafts((s) => ({ ...s, [questionId]: String(sum) }));
   };
 
   const pendingCount = detail?.pending_review_count ?? 0;
-  const activeQuestion = detail?.questions[selectedQuestionIdx] ?? detail?.questions[0] ?? null;
+  /** 选中题索引 clamp：题目数收缩（切任务/刷新）时回退末题，消除高亮与 activeQuestion 的错位窗口。 */
+  const safeQuestionIdx = detail ? Math.min(selectedQuestionIdx, Math.max(0, detail.questions.length - 1)) : 0;
+  const activeQuestion = detail ? (detail.questions[safeQuestionIdx] ?? null) : null;
   const l3Grade = currentSub?.question_grades.find((g) => g.capability_tier === 'L3_CIRCUIT_DRAWING') ?? null;
 
   if (!authChecked) {
@@ -627,7 +655,7 @@ export default function App(): React.ReactElement {
                       key={q.id}
                       onClick={() => setSelectedQuestionIdx(idx)}
                       className={`w-full rounded-lg border p-3 text-left text-xs transition ${
-                        idx === selectedQuestionIdx
+                        idx === safeQuestionIdx
                           ? 'border-blue-600 bg-blue-50'
                           : 'border-slate-200 hover:bg-slate-50'
                       }`}
@@ -739,8 +767,8 @@ export default function App(): React.ReactElement {
                 <div className="rounded-xl border border-slate-200 bg-white p-4">
                   <h3 className="mb-2 text-sm font-bold">最新上传瘦身与秒传记录</h3>
                   <div className="space-y-1.5 text-xs">
-                    {uploadLogs.map((log, i) => (
-                      <div key={i} className="flex justify-between rounded bg-slate-50 px-3 py-1.5">
+                    {uploadLogs.map((log) => (
+                      <div key={log.id} className="flex justify-between rounded bg-slate-50 px-3 py-1.5">
                         <span className="font-semibold">{log.name}</span>
                         <span className="font-mono text-green-700">{log.info}</span>
                       </div>
@@ -863,14 +891,13 @@ export default function App(): React.ReactElement {
                                 min={0}
                                 max={g.max_score}
                                 step="0.5"
-                                value={scoreEdits[g.question_id] ?? g.final_score}
+                                value={scoreDrafts[g.question_id] ?? String(g.final_score)}
                                 onChange={(e) => {
-                                  const raw = Number(e.target.value);
-                                  const clamped = Number.isFinite(raw) ? Math.min(g.max_score, Math.max(0, raw)) : 0;
-                                  setScoreEdits((prev) => ({
-                                    ...prev,
-                                    [g.question_id]: clamped,
-                                  }));
+                                  const draft = e.target.value; // 原始串允许为空/「1.」等中间态
+                                  setScoreDrafts((prev) => ({ ...prev, [g.question_id]: draft }));
+                                  const raw = Number(draft);
+                                  const clamped = draft !== '' && Number.isFinite(raw) ? Math.min(g.max_score, Math.max(0, raw)) : 0;
+                                  setScoreEdits((prev) => ({ ...prev, [g.question_id]: clamped }));
                                 }}
                                 className="w-14 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-center"
                               />
