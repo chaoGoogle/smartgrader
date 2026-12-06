@@ -47,7 +47,7 @@ function renderHighlightedBits(bits: string, mismatchIndices: number[]): React.R
   );
 }
 
-/** SmartGrader v2.2 主工作台应用（严格对齐 6 大页面与 100% 强制人工复核流）。 */
+/** SmartGrader v2.3 主工作台应用（严格对齐 6 大页面与 100% 强制人工复核流）。 */
 export default function App(): React.ReactElement {
   const [authChecked, setAuthChecked] = useState<boolean>(false);
   const [currentUser, setCurrentUser] = useState<TeacherProfile | null>(null);
@@ -422,7 +422,7 @@ export default function App(): React.ReactElement {
           </div>
           <div>
             <div className="text-sm font-bold text-white">阅卷助手 SmartGrader</div>
-            <div className="text-[11px] text-slate-400">v2.2 · L1/L2/L3 分级批改</div>
+            <div className="text-[11px] text-slate-400">v2.3 · L1/L2/L3 分级批改</div>
           </div>
         </div>
 
@@ -461,7 +461,7 @@ export default function App(): React.ReactElement {
           </button>
         </div>
         <div className="rounded-xl border border-blue-500/30 bg-slate-800/90 p-3 text-xs leading-relaxed text-slate-300">
-          <div className="mb-1 font-bold text-blue-300">v2.2 诚实边界与硬约束</div>
+          <div className="mb-1 font-bold text-blue-300">v2.3 诚实边界与硬约束</div>
           <div>• L1 简答/图框：AI 高可靠初评</div>
           <div>• L2 竖式：代码确定性逐位验算</div>
           <div>• L3 电路画图：双图并排+清单快批</div>

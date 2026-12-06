@@ -1,5 +1,5 @@
 """
-SmartGrader v2.2 FastAPI 请求与响应 Pydantic v2 模型定义（含强非空、长度上限与非有限浮点防护）。
+SmartGrader v2.3 FastAPI 请求与响应 Pydantic v2 模型定义（含强非空、长度上限与非有限浮点防护）。
 """
 
 from __future__ import annotations

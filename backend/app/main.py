@@ -1,5 +1,5 @@
 """
-阅卷助手 SmartGrader v2.2 FastAPI 后端主入口（多教师 JWT 鉴权 + 全链路租户隔离 + 安全性能加固版）。
+阅卷助手 SmartGrader v2.3 FastAPI 后端主入口（多教师 JWT 鉴权 + 全链路租户隔离 + 安全性能加固版）。
 """
 
 from __future__ import annotations

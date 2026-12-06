@@ -1,5 +1,5 @@
 """
-SmartGrader v2.2 教师账号认证、PBKDF2-SHA256 密码哈希、HS256 JWT 与暴力破解限流模块。
+SmartGrader v2.3 教师账号认证、PBKDF2-SHA256 密码哈希、HS256 JWT 与暴力破解限流模块。
 采用纯 Python 标准库密码学原语实现，零第三方过期加密库 CVE 风险：
 - 密码哈希：PBKDF2-HMAC-SHA256（600,000 次迭代 + 128-bit 随机盐 + 常量时间比对）；
 - JWT 签发与验签：严格校验 HS256 算法（杜绝 alg:none 绕过）、签名与过期时间；

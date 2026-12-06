@@ -1,5 +1,5 @@
 """
-SmartGrader v2.2 核心 ORM 数据模型定义（支持多教师账号与租户级资源归属隔离）。
+SmartGrader v2.3 核心 ORM 数据模型定义（支持多教师账号与租户级资源归属隔离）。
 """
 
 from datetime import datetime, timezone

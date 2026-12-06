@@ -1,5 +1,5 @@
 """
-SmartGrader v2.2 408 确定性验算引擎 —— 公共数据模型与纯二进制数学工具集。
+SmartGrader v2.3 408 确定性验算引擎 —— 公共数据模型与纯二进制数学工具集。
 """
 
 from __future__ import annotations
