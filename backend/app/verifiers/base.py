@@ -140,10 +140,12 @@ def parse_pure_fraction(raw: str) -> tuple[int, str]:
     return sign_bit, frac_part
 
 
-def format_kbits_label(total_bits: int) -> str:
-    """总容量中文标签:恰为 1024 整数倍时用 K位,否则回退原始位数,防止整除截断误导。"""
-    if total_bits % 1024 == 0:
-        return f"{total_bits // 1024}K位"
+def format_capacity_label(total_bits: int) -> str:
+    """总容量中文标签:恰被 1024 的整数次幂整除时才进位为 G/M/K位,
+    否则回退原始位数,防止整除截断误导(如 17 位标成 0K位、1M位标成 1024K位)。"""
+    for unit, divisor in (("G", 1024**3), ("M", 1024**2), ("K", 1024)):
+        if total_bits % divisor == 0:
+            return f"{total_bits // divisor}{unit}位"
     return f"{total_bits}位"
 
 

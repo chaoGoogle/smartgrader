@@ -11,7 +11,7 @@ SmartGrader 第九轮(验算器组)深度审计回归测试套件。
 
 import pytest
 
-from app.verifiers.base import FieldStatus, format_kbits_label, parse_pure_fraction
+from app.verifiers.base import FieldStatus, format_capacity_label, parse_pure_fraction
 from app.verifiers.router import verifier_router
 
 
@@ -22,8 +22,8 @@ def test_parse_pure_fraction_and_kbits_label_helpers():
     assert parse_pure_fraction("＋0.0110") == (0, "0110")  # 全角加号归一化
     with pytest.raises(ValueError):
         parse_pure_fraction("1.101")  # 整数部分非 0
-    assert format_kbits_label(151552) == "148K位"  # 整除 1024
-    assert format_kbits_label(17) == "17位"  # 不整除回退原始位数,不截断成 0K位
+    assert format_capacity_label(151552) == "148K位"  # 整除 1024
+    assert format_capacity_label(17) == "17位"  # 不整除回退原始位数,不截断成 0K位
 
 
 # --------------------------------------------- bug① 除法位宽不一致的公共刻度

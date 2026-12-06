@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Optional
 
 from PIL import Image, ImageOps
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -73,12 +73,24 @@ def _grant_asset_owner(db: Session, asset: ImageAsset, owner_id: int | None) -> 
     """在秒传命中时为当前上传教师追加图片资产访问授权（防跨租户 IDOR）。"""
     if owner_id is None:
         return
-    owners = list(asset.allowed_owner_ids_json or [])
-    if owner_id not in owners:
+    # 先结束秒传命中 SELECT 的陈旧读事务：WAL 快照隔离可能把读快照定格在并发提交之前，
+    # 直接拿旧列表追加会 last-writer-wins 丢掉其他教师的授权；
+    # 新事务内重读再追加，SQLite 下用 BEGIN IMMEDIATE 持写锁使读-改-写完全收敛，
+    # 若仍被并发提交覆盖则下一轮有界重试补写。
+    db.commit()
+    for _attempt in range(3):
+        if db.get_bind().dialect.name == "sqlite":
+            db.execute(text("BEGIN IMMEDIATE"))
+        db.refresh(asset)
+        owners = list(asset.allowed_owner_ids_json or [])
+        if owner_id in owners:
+            # 命中即返回：须提交释放 BEGIN IMMEDIATE 持有的写锁，否则阻塞后续会话
+            db.commit()
+            return
         owners.append(owner_id)
         asset.allowed_owner_ids_json = owners
         db.commit()
-        db.refresh(asset)
+    db.refresh(asset)
 
 
 def _read_bytes_retry(path: Path, attempts: int = 8) -> bytes:

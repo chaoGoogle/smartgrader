@@ -62,11 +62,12 @@ def build_gradebook_xlsx(assignment: Assignment, *, official: bool = True) -> by
         row = [sanitize_excel_cell(sub.student_no), sanitize_excel_cell(sub.student_name)]
         for q in questions:
             g = grade_map.get(q.id)
-            score_val = (
-                g.final_score
-                if (g and g.final_score is not None)
-                else (g.ai_draft_score if g else 0.0)
-            )
+            if g is None:
+                # 该提交未覆盖此题（如 pending_ocr 尚未初评）：单元格记 0 占位，
+                # 但不计入班级均分分子/分母（与 analytics 端「仅已有分参与平均」口径一致）
+                row.append(0.0)
+                continue
+            score_val = g.final_score if g.final_score is not None else g.ai_draft_score
             row.append(round(score_val, 1))
             q_sum_map[q.id] += score_val
             q_cnt_map[q.id] += 1

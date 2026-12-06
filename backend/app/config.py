@@ -44,7 +44,7 @@ class Settings(BaseSettings):
         description="逗号分隔的允许跨域来源白名单",
     )
     max_upload_mb: int = Field(default=25, ge=1, le=100, description="单张上传图片体积上限（MB）")
-    max_image_pixels: int = Field(default=40_000_000, description="单图最大像素上限（防解压炸弹）")
+    max_image_pixels: int = Field(default=40_000_000, ge=1, description="单图最大像素上限（防解压炸弹）")
     grading_concurrency: int = Field(default=4, ge=1, le=16, description="整班并发初评最大并发数")
 
     # 飞桨 PaddleOCR-VL 官方服务配置（POST /layout-parsing）
@@ -91,12 +91,12 @@ class Settings(BaseSettings):
         description="是否启用语义判分离线 Mock 模式",
     )
 
-    # 大图视觉无损瘦身与三档派生参数
-    image_archive_max_edge: int = Field(default=2560, description="归档底图长边上限")
-    image_ocr_max_edge: int = Field(default=2048, description="OCR 推理图长边上限")
-    image_preview_max_edge: int = Field(default=1280, description="复核台预览图长边上限")
-    image_thumb_max_edge: int = Field(default=320, description="列表缩略图长边上限")
-    image_webp_quality: int = Field(default=92, description="归档 WebP 视觉无损质量")
+    # 大图视觉无损瘦身与三档派生参数（ge/le 约束让负值/零值/越界在启动期即失败，快于上传期 400）
+    image_archive_max_edge: int = Field(default=2560, ge=16, description="归档底图长边上限")
+    image_ocr_max_edge: int = Field(default=2048, ge=16, description="OCR 推理图长边上限")
+    image_preview_max_edge: int = Field(default=1280, ge=16, description="复核台预览图长边上限")
+    image_thumb_max_edge: int = Field(default=320, ge=16, description="列表缩略图长边上限")
+    image_webp_quality: int = Field(default=92, ge=1, le=100, description="归档 WebP 视觉无损质量")
 
     @property
     def effective_jwt_secret(self) -> str:

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import hashlib
 import math
 from datetime import datetime, timezone
 from pathlib import Path
@@ -373,6 +374,20 @@ def register_teacher(
         db.rollback()
         raise HTTPException(status_code=409, detail="该用户名已被注册") from exc
 
+    # 并发注册竞态兜底：两个请求可能同时看到 user_count==0 而都成为管理员，
+    # 保留最早注册者为管理员、其余降级为教师，确保令牌与响应携带最终角色
+    if role == "admin":
+        first_admin_id = db.execute(
+            select(TeacherUser.id)
+            .where(TeacherUser.role == "admin")
+            .order_by(TeacherUser.id)
+            .limit(1)
+        ).scalar_one()
+        if user.id != first_admin_id:
+            user.role = "teacher"
+            db.commit()
+            db.refresh(user)
+
     token = create_access_token(user.id, user.username, user.role)
     _set_session_cookie(response, token)
     return {"access_token": token, "token_type": "bearer", "user": _serialize_user(user)}
@@ -731,9 +746,10 @@ def serve_image_variant(
 @app.get("/api/grades/{grade_id}/cropped-diagram")
 def serve_cropped_diagram(
     grade_id: int,
+    request: Request,
     db: Session = Depends(get_db),
     current_user: TeacherUser = Depends(get_current_user),
-) -> FileResponse:
+) -> Response:
     """分发 L3 题自动裁切放大后的学生手绘电路图（校验归属权限与路径安全）。"""
     grade = db.get(SubmissionQuestionGrade, grade_id)
     if grade is None or not grade.cropped_diagram_path:
@@ -745,10 +761,19 @@ def serve_cropped_diagram(
     target = assert_safe_storage_path(Path(grade.cropped_diagram_path), Path(settings.smartgrader_storage_dir))
     if not target.exists():
         raise HTTPException(status_code=404, detail="裁切图文件缺失")
+
+    # 裁切图路径在重评时按 (submission, question) 复用覆写：改用 ETag 协商缓存 + 304，
+    # 杜绝旧 max-age 长缓存读到过期裁切图，命中时零正文传输（ETag 算法与 FileResponse 对齐）
+    stat_result = target.stat()
+    etag_base = str(stat_result.st_mtime) + "-" + str(stat_result.st_size)
+    etag = f'"{hashlib.md5(etag_base.encode(), usedforsecurity=False).hexdigest()}"'
+    cache_headers = {"Cache-Control": "private, max-age=0, must-revalidate", "ETag": etag}
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=cache_headers)
     return FileResponse(
         path=target,
         media_type="image/webp",
-        headers={"Cache-Control": "private, max-age=86400"},
+        headers=cache_headers,
     )
 
 
@@ -778,11 +803,22 @@ def create_submission(
         existing.final_total = None
         existing.confirmed_at = None
         existing.teacher_comment = ""
+        existing.ai_draft_total = 0.0
         existing.priority_score = 0.0
         existing.priority_tags_json = []
         for g in existing.question_grades:
+            # AI 草案字段一并复位：学生重传照片后旧草案已不对应新图，
+            # 与 final_* 复位对齐，待重新初评时由批改引擎整体重算
             g.final_score = None
             g.teacher_adjusted = False
+            g.ai_draft_score = 0.0
+            g.needs_attention = False
+            g.attention_reason = ""
+            g.feedback = ""
+            g.checklist_state_json = []
+            g.extracted_content_json = {}
+            g.verifier_diff_json = {}
+            g.cropped_diagram_path = None
         db.commit()
         db.refresh(existing)
         return _serialize_submission_detail(existing)

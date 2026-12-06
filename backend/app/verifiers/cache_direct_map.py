@@ -18,7 +18,7 @@ from app.verifiers.base import (
     FieldCheckResult,
     FieldStatus,
     VerificationReport,
-    format_kbits_label,
+    format_capacity_label,
     parse_capacity_to_bits,
 )
 
@@ -185,7 +185,12 @@ class CacheDirectMapVerifier:
 
         # 采分点 3：每行标记项位宽（含回写脏位检查）
         missed_dirty_bit = False
-        if req.student_tag_entry_bits is None:
+        # 负/零位宽视同未给出:防止负值经 `or` 漏进连带容量推演,
+        # 也防止误报「位宽错误」而应为 MISSING
+        stu_entry_bits = req.student_tag_entry_bits
+        if stu_entry_bits is not None and stu_entry_bits <= 0:
+            stu_entry_bits = None
+        if stu_entry_bits is None:
             independent_errors += 1
             deduction += 6.0
             checks.append(
@@ -197,18 +202,18 @@ class CacheDirectMapVerifier:
                     message=f"未给出每行标记项位宽（应为 {exp_entry_bits} 位/行）",
                 )
             )
-        elif req.student_tag_entry_bits == exp_entry_bits:
+        elif stu_entry_bits == exp_entry_bits:
             checks.append(
                 FieldCheckResult(
                     field_name="tag_entry_bits",
                     status=FieldStatus.EXACT_MATCH,
                     expected_standard=str(exp_entry_bits),
-                    actual=str(req.student_tag_entry_bits),
+                    actual=str(stu_entry_bits),
                     deducted=False,
                     message=f"每行标记项 {exp_entry_bits} 位（含有效位与回写脏位）正确",
                 )
             )
-        elif req.write_back and req.student_tag_entry_bits == exp_entry_bits - 1:
+        elif req.write_back and stu_entry_bits == exp_entry_bits - 1:
             missed_dirty_bit = True
             independent_errors += 1
             deduction += 4.0
@@ -217,9 +222,9 @@ class CacheDirectMapVerifier:
                     field_name="tag_entry_bits",
                     status=FieldStatus.INDEPENDENT_ERROR,
                     expected_standard=str(exp_entry_bits),
-                    actual=str(req.student_tag_entry_bits),
+                    actual=str(stu_entry_bits),
                     deducted=True,
-                    message=f"漏加回写脏位（实算 {req.student_tag_entry_bits} 位/行，应为 {exp_entry_bits} 位/行）",
+                    message=f"漏加回写脏位（实算 {stu_entry_bits} 位/行，应为 {exp_entry_bits} 位/行）",
                 )
             )
         else:
@@ -230,15 +235,15 @@ class CacheDirectMapVerifier:
                     field_name="tag_entry_bits",
                     status=FieldStatus.INDEPENDENT_ERROR,
                     expected_standard=str(exp_entry_bits),
-                    actual=str(req.student_tag_entry_bits),
+                    actual=str(stu_entry_bits),
                     deducted=True,
                     message=f"每行标记项位宽错误（应为 {exp_entry_bits} 位/行）",
                 )
             )
 
         # 采分点 4：总容量核算（支持 148K位 / 18.5KB 等价与漏加脏位 147K位 连带容错）
-        exp_kbits_label = format_kbits_label(exp_total_bits)
-        carry_total_bits = data_bits + cache_lines * (req.student_tag_entry_bits or exp_entry_bits)
+        exp_kbits_label = format_capacity_label(exp_total_bits)
+        carry_total_bits = data_bits + cache_lines * (stu_entry_bits or exp_entry_bits)
 
         if req.student_total_capacity is None:
             independent_errors += 1
@@ -289,7 +294,7 @@ class CacheDirectMapVerifier:
                         field_name="total_capacity",
                         status=FieldStatus.CARRY_OVER_EXEMPT,
                         expected_standard=exp_kbits_label,
-                        expected_carry_over=format_kbits_label(carry_total_bits),
+                        expected_carry_over=format_capacity_label(carry_total_bits),
                         actual=str(req.student_total_capacity),
                         deducted=False,
                         message="受漏加脏位连带影响算得 147K 位，总容量公式正确，触发连带容错保留步骤分",

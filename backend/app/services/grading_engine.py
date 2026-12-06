@@ -32,6 +32,7 @@ from app.services.paddleocr_vl_client import (
     DeploymentMode,
     LayoutParsingOptions,
     LayoutParsingResponse,
+    PaddleOCRVLError,
     PaddleOCRVLClient,
     PaddleOCRVLConfig,
 )
@@ -59,6 +60,30 @@ def build_ocr_client_from_settings(runtime_cfg: dict[str, Any] | None = None) ->
             api_token=token,
             timeout_seconds=settings.paddleocr_vl_timeout_seconds,
         )
+    )
+
+
+async def _parse_submission_page_image(
+    client: PaddleOCRVLClient,
+    asset: ImageAsset | None,
+    opts: LayoutParsingOptions,
+    *,
+    student_no: str,
+) -> LayoutParsingResponse:
+    """解析单份作业的页图并返回版面结果。
+
+    语义收敛（不再向真实服务发送 b"mock" 垃圾字节）：
+    - 有 OCR 派生图 → 走文件解析；
+    - 无图/派生图未落盘且为 Mock 模式 → 回离线罐头响应（便于无 GPU 联调）；
+    - 无图且为真实模式 → 抛清晰 PaddleOCRVLError，由调用方按份隔离（该生保持待初评）。
+    """
+    if asset is not None and Path(asset.ocr_path).exists():
+        return await client.parse_image_file(asset.ocr_path, options=opts, hint_student_no=student_no)
+    if client.config.mode == DeploymentMode.MOCK:
+        return await client.parse_image_bytes(b"mock", options=opts, hint_student_no=student_no)
+    raise PaddleOCRVLError(
+        f"学号 {student_no} 无可扫描页图（图像资产缺失或 OCR 派生图未落盘），无法执行版面解析",
+        http_status=422,
     )
 
 
@@ -131,30 +156,33 @@ def _grade_l1_text(question: AssignmentQuestion, text: str) -> dict[str, Any]:
         }
 
     dimensions = [
-        ("指令长度", ["变长", "定长", "精简", "复杂"], 5.0),
-        ("控制器", ["微程序", "硬布线", "硬步线"], 5.0),
-        ("访存方式", ["load", "store", "访存"], 5.0),
-        ("寄存器", ["寄存器"], 5.0),
+        ("指令长度", ["变长", "定长", "精简", "复杂"]),
+        ("控制器", ["微程序", "硬布线", "硬步线"]),
+        ("访存方式", ["load", "store", "访存"]),
+        ("寄存器", ["寄存器"]),
     ]
     matched: list[str] = []
     missed: list[str] = []
     score = 0.0
-    for dim_name, keywords, pts in dimensions:
+    # 每维度采分 = 题目满分按维度数等比均分（20 分题仍为 5 分/维，其余 max_score 等比自适应，
+    # 与 L1 图框 / L2 验算器「以 max_score 为基准」的采分口径保持一致，避免满分题拿不满分）
+    dim_points = question.max_score / len(dimensions)
+    for dim_name, keywords in dimensions:
         if any(k in lower for k in keywords):
             matched.append(dim_name)
-            score += pts
+            score += dim_points
         else:
             missed.append(dim_name)
 
-    # 若命中 3/4 维度按 17/20（对齐原型示例：含单边访存微扣或漏维度）
     typo_notes = []
     if "硬步线" in text:
         typo_notes.append("检测到错别字“硬步线”，已按专业容错免扣")
 
-    # 按满分区间等比缩放
-    if score == 15.0 and len(matched) == 3 and question.max_score == 20.0:
-        score = 17.0
-    score = min(question.max_score, score)
+    # 命中 3/4 维度（恰漏一维）按 17/20 比例从宽（对齐原型示例：单边访存微扣 / 漏维度容错）
+    if len(matched) == len(dimensions) - 1:
+        score = question.max_score * 17.0 / 20.0
+    # 舍入守卫：等比缩放后可能产生分数点位，统一封顶满分并四舍五入到 1 位小数
+    score = round(min(question.max_score, score), 1)
 
     fb = f"相关性通过 · 命中 {len(matched)}/{len(dimensions)} 维度"
     if typo_notes:
@@ -399,10 +427,9 @@ async def grade_assignment_concurrently(
     async def _run_one_ocr(sub: Submission) -> LayoutParsingResponse:
         """在信号量限流下并发调用单份作业的飞桨版面解析接口。"""
         async with sem:
-            asset = asset_map[sub.id]
-            if asset is not None and Path(asset.ocr_path).exists():
-                return await client.parse_image_file(asset.ocr_path, options=opts, hint_student_no=sub.student_no)
-            return await client.parse_image_bytes(b'mock', options=opts, hint_student_no=sub.student_no)
+            return await _parse_submission_page_image(
+                client, asset_map[sub.id], opts, student_no=sub.student_no
+            )
 
     ocr_tasks = (_run_one_ocr(s) for s in pending_subs)
     if ocr_client is None:
@@ -437,6 +464,9 @@ async def _apply_ocr_result_to_submission(
     ocr_resp: LayoutParsingResponse,
 ) -> Submission:
     """将飞桨 OCR 解析结果按题型分发至 L1/L2/L3 引擎并落库为 ai_draft 草案。"""
+    # 设计意图（只批首页）：一份答卷按首页单图批改——前端复核台同样仅渲染 pages[0]，
+    # 多页 page_image_ids 中只有首页资产参与 OCR；题目↔block 按 idx 映射，
+    # block 数不足时该题回落 full_text（下方循环），idx 映射不会越界崩溃。
     blocks = ocr_resp.pages[0].parsing_res_list if ocr_resp.pages else []
     page_dims = (ocr_resp.pages[0].width, ocr_resp.pages[0].height) if ocr_resp.pages else (0, 0)
     full_text = '\n'.join(b.block_content for b in blocks)
@@ -518,13 +548,8 @@ async def grade_submission_pipeline(
         visualize=False,
     )
 
-    if first_asset is not None and Path(first_asset.ocr_path).exists():
-        ocr_resp: LayoutParsingResponse = await ocr_client.parse_image_file(
-            first_asset.ocr_path,
-            options=opts,
-            hint_student_no=submission.student_no,
-        )
-    else:
-        ocr_resp = await ocr_client.parse_image_bytes(b"mock", options=opts, hint_student_no=submission.student_no)
+    ocr_resp = await _parse_submission_page_image(
+        ocr_client, first_asset, opts, student_no=submission.student_no
+    )
 
     return await _apply_ocr_result_to_submission(db, submission, questions, first_asset, ocr_resp)
