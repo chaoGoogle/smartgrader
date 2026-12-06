@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AssignmentDetail,
   AssignmentSummary,
@@ -76,13 +76,18 @@ export default function App(): React.ReactElement {
   const [statusMsg, setStatusMsg] = useState<string>('');
   const [busy, setBusy] = useState<boolean>(false);
 
+  /** 刷新序号：多次刷新并发在途时（如连点「进入复核」），仅最新一次响应允许落地 state，防后发先至覆盖。 */
+  const refreshSeqRef = useRef(0);
+
   /** 加载当前任务的完整详情、复核队列与学情统计。 */
   const refreshActiveAssignment = useCallback(async (aid: number) => {
+    const seq = ++refreshSeqRef.current;
     const [d, q, a] = await Promise.all([
       fetchAssignmentDetail(aid),
       fetchReviewQueue(aid),
       fetchAnalytics(aid),
     ]);
+    if (seq !== refreshSeqRef.current) return; // 过期响应：已有更新的刷新发起，丢弃避免覆盖
     setDetail(d);
     setReviewQueue(q.items);
     setAnalytics(a);
@@ -142,7 +147,13 @@ export default function App(): React.ReactElement {
 
   /** 退出登录并清空内存状态。 */
   const handleLogout = async () => {
-    await logoutTeacher();
+    try {
+      await logoutTeacher();
+    } catch (err) {
+      // 网络异常时保留登录态并提示，避免未处理的 Promise rejection
+      setStatusMsg(`退出登录失败：${(err as Error).message}`);
+      return;
+    }
     clearPrefetchCache();
     setCurrentUser(null);
     setPage('overview');
@@ -199,26 +210,30 @@ export default function App(): React.ReactElement {
         checklist_state_json: checklistEdits[g.question_id],
       }));
       await confirmSubmission(currentSub.id, payload, teacherComment);
+      const seq = ++refreshSeqRef.current;
       const [d, q, a, list] = await Promise.all([
         fetchAssignmentDetail(activeId),
         fetchReviewQueue(activeId),
         fetchAnalytics(activeId),
         fetchAssignments(),
       ]);
-      setDetail(d);
-      setReviewQueue(q.items);
-      setAnalytics(a);
-      setAssignments(list);
-      // 终审后队列会自动将待审卷置顶，精准切到第一份未终审答卷，杜绝漏审下一名学生
-      const nextPendingIdx = q.items.findIndex((item) => item.review_status !== 'teacher_confirmed');
-      setReviewIdx(nextPendingIdx >= 0 ? nextPendingIdx : 0);
+      if (seq === refreshSeqRef.current) {
+        // 仅最新一次刷新落地，防止并发在途的旧响应覆盖新数据
+        setDetail(d);
+        setReviewQueue(q.items);
+        setAnalytics(a);
+        setAssignments(list);
+        // 终审后队列会自动将待审卷置顶，精准切到第一份未终审答卷，杜绝漏审下一名学生
+        const nextPendingIdx = q.items.findIndex((item) => item.review_status !== 'teacher_confirmed');
+        setReviewIdx(nextPendingIdx >= 0 ? nextPendingIdx : 0);
+      }
       setStatusMsg(`已完成 ${currentSub.student_name}（${currentSub.student_no}）的人工终审确认。`);
     } catch (err) {
       setStatusMsg(`终审提交失败：${(err as Error).message}`);
     } finally {
       setBusy(false);
     }
-  }, [activeId, checklistEdits, currentSub, refreshActiveAssignment, reviewIdx, reviewQueue.length, scoreEdits, teacherComment]);
+  }, [activeId, checklistEdits, currentSub, scoreEdits, teacherComment]);
 
   // 复核台快捷键：Enter 确认终审并下一份（输入框聚焦时不拦截）
   useEffect(() => {
@@ -254,13 +269,13 @@ export default function App(): React.ReactElement {
   };
 
   /** 浏览器端视觉无损瘦身后批量上传并绑定学生提交。 */
-  const handleUploadHomework = async (files: FileList | null) => {
-    if (!files || files.length === 0 || !activeId) return;
+  const handleUploadHomework = async (files: File[]) => {
+    if (files.length === 0 || !activeId) return;
     setBusy(true);
     try {
       const assetIds: number[] = [];
       const newLogs: Array<{ name: string; info: string }> = [];
-      for (const f of Array.from(files)) {
+      for (const f of files) {
         const slim: SlimmedImageResult = await slimImageBeforeUpload(f, 2560);
         const uploaded = await uploadHomeworkImage(slim.file);
         assetIds.push(uploaded.asset_id);
@@ -318,15 +333,14 @@ export default function App(): React.ReactElement {
 
   /** 切换 L3 核查清单勾选并实时重算本题终审分值。 */
   const toggleL3Check = (questionId: number, itemId: string, maxScore: number) => {
-    setChecklistEdits((prev) => {
-      const list = (prev[questionId] || []).map((item) =>
-        item.id === itemId ? { ...item, checked: !item.checked } : item,
-      );
-      const rawSum = list.reduce((acc, it) => acc + (it.checked ? it.points : 0), 0);
-      const sum = Math.min(maxScore, Number(rawSum.toFixed(1)));
-      setScoreEdits((s) => ({ ...s, [questionId]: sum }));
-      return { ...prev, [questionId]: list };
-    });
+    // 先基于当前渲染快照算好新清单与总分，再分别提交两个 setState（保持 updater 纯净）
+    const list = (checklistEdits[questionId] || []).map((item) =>
+      item.id === itemId ? { ...item, checked: !item.checked } : item,
+    );
+    const rawSum = list.reduce((acc, it) => acc + (it.checked ? it.points : 0), 0);
+    const sum = Math.min(maxScore, Number(rawSum.toFixed(1)));
+    setChecklistEdits((prev) => ({ ...prev, [questionId]: list }));
+    setScoreEdits((s) => ({ ...s, [questionId]: sum }));
   };
 
   const pendingCount = detail?.pending_review_count ?? 0;
@@ -646,7 +660,12 @@ export default function App(): React.ReactElement {
                         type="file"
                         accept="image/*"
                         className="hidden"
-                        onChange={(e) => handleReverseRubric(e.target.files?.[0] ?? null, activeQuestion.capability_tier)}
+                        onChange={(e) => {
+                          // 同步取出所选文件并重置 value，保证重复选择同一文件仍能触发 change
+                          const picked = e.target.files?.[0] ?? null;
+                          e.target.value = '';
+                          void handleReverseRubric(picked, activeQuestion.capability_tier);
+                        }}
                       />
                     </label>
                   </div>
@@ -705,7 +724,12 @@ export default function App(): React.ReactElement {
                       accept="image/*"
                       multiple
                       className="hidden"
-                      onChange={(e) => handleUploadHomework(e.target.files)}
+                      onChange={(e) => {
+                        // 同步取出所选文件并重置 value，保证重复选择同一文件仍能触发 change
+                        const picked = Array.from(e.target.files ?? []);
+                        e.target.value = '';
+                        void handleUploadHomework(picked);
+                      }}
                     />
                   </label>
                 </div>
