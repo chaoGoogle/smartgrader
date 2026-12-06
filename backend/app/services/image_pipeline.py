@@ -13,6 +13,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import os
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -78,6 +81,30 @@ def _grant_asset_owner(db: Session, asset: ImageAsset, owner_id: int | None) -> 
         db.refresh(asset)
 
 
+def _read_bytes_retry(path: Path, attempts: int = 8) -> bytes:
+    """读取派生图字节；Windows 下文件处于 replace 删除挂起态（Errno 13）时短暂退避重试。"""
+    for attempt in range(attempts):
+        try:
+            return path.read_bytes()
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.003 * (attempt + 1))
+    raise RuntimeError("unreachable")
+
+
+def _atomic_replace(tmp_path: Path, dest_path: Path) -> None:
+    """os.replace 原子落盘；Windows 下目标文件被并发读句柄占用（WinError 5）时短暂退避重试。"""
+    for attempt in range(6):
+        try:
+            os.replace(tmp_path, dest_path)
+            return
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.004 * (attempt + 1))
+
+
 def _save_variant_pyvips(
     src_bytes: bytes,
     max_edge: int,
@@ -94,7 +121,14 @@ def _save_variant_pyvips(
         scale = max_edge / float(long_edge)
         img = img.resize(scale, kernel="lanczos3")
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    img.write_to_file(f"{dest_path}[Q={quality},effort=3,strip=true]")
+    # 同 sha 并发上传会写同一目录：先写唯一临时文件再原子 replace，杜绝 read_bytes 读到半截 WebP
+    tmp_path = dest_path.with_name(f"{dest_path.stem}.{uuid.uuid4().hex}.webp")
+    try:
+        img.write_to_file(f"{tmp_path}[Q={quality},effort=3,strip=true]")
+        _atomic_replace(tmp_path, dest_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return int(img.width), int(img.height)
 
 
@@ -117,8 +151,29 @@ def _save_variant_pillow(
             new_size = (max(1, round(im.width * scale)), max(1, round(im.height * scale)))
             im = im.resize(new_size, Image.Resampling.LANCZOS)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
-        im.save(dest_path, format="WEBP", quality=quality, method=3)
+        tmp_path = dest_path.with_name(f"{dest_path.stem}.{uuid.uuid4().hex}.webp")
+        try:
+            im.save(tmp_path, format="WEBP", quality=quality, method=3)
+            _atomic_replace(tmp_path, dest_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
         return int(im.width), int(im.height)
+
+
+def _save_variant_auto(
+    src_bytes: bytes,
+    max_edge: int,
+    quality: int,
+    dest_path: Path,
+) -> tuple[int, int]:
+    """pyvips 优先；libvips 不识别的格式（如 BMP，缺 ImageMagick 时）逐图降级 Pillow 兜底。"""
+    if HAS_PYVIPS:
+        try:
+            return _save_variant_pyvips(src_bytes, max_edge, quality, dest_path)
+        except pyvips.error.Error:
+            pass
+    return _save_variant_pillow(src_bytes, max_edge, quality, dest_path)
 
 
 def encode_four_variants(raw_bytes: bytes, sha: str, storage_root: Path) -> EncodedVariants:
@@ -132,12 +187,12 @@ def encode_four_variants(raw_bytes: bytes, sha: str, storage_root: Path) -> Enco
     preview_path = asset_dir / "preview.webp"
     thumb_path = asset_dir / "thumb.webp"
 
-    save_fn = _save_variant_pyvips if HAS_PYVIPS else _save_variant_pillow
+    save_fn = _save_variant_auto
     engine_name = "pyvips" if HAS_PYVIPS else "pillow"
 
     try:
         width, height = save_fn(raw_bytes, settings.image_archive_max_edge, settings.image_webp_quality, archive_path)
-        archive_bytes = archive_path.read_bytes()
+        archive_bytes = _read_bytes_retry(archive_path)
         save_fn(archive_bytes, settings.image_ocr_max_edge, 90, ocr_path)
         save_fn(archive_bytes, settings.image_preview_max_edge, 86, preview_path)
         save_fn(archive_bytes, settings.image_thumb_max_edge, 82, thumb_path)

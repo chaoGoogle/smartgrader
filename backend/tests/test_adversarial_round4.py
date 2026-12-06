@@ -132,7 +132,8 @@ def test_concurrent_image_uploads_thread_safe_and_deduped(tmp_path: Path, monkey
                 "/api/images/upload",
                 files={"file": (f"p_{idx}.png", imgs[idx % 3], "image/png")},
             )
-            return r.status_code, (r.json().get("asset_id") if r.status_code == 200 else None)
+            body = r.json()
+            return r.status_code, (body.get("asset_id") if r.status_code == 200 else body.get("detail"))
 
         with ThreadPoolExecutor(max_workers=12) as pool:
             results = list(pool.map(_upload, range(12)))
