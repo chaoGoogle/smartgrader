@@ -24,7 +24,9 @@ py -m venv .venv
 # 前端（frontend/ 下；本 clone 已 npm install，重新 clone 后需先装）
 npm install
 npm run dev      # 5173 端口，/api 代理到 127.0.0.1:8000
-npm run build    # = tsc && vite build，tsc 即类型门禁；无 lint/format 配置、无测试脚本
+npm run test     # Vitest 单元/组件测试（jsdom，src/**/*.test.{ts,tsx}）
+npm run test:e2e # Playwright 全栈 E2E（webServer 自动拉起 uvicorn + vite，e2e/NN-名称.spec.ts）
+npm run build    # = tsc && vite build，tsc 即类型门禁；无 lint/format 配置
 
 # Docker：单容器承载 FastAPI + 预构建前端，数据卷 ./data
 docker compose up --build -d
@@ -52,6 +54,6 @@ docker compose --profile paddle-gpu up -d   # 可选：飞桨 OCR GPU 容器（�
 ## 约定
 
 - 注释、docstring、提交信息均为中文；commit 格式 `feat|fix(scope): 中文描述`（scope 如 verifiers/security/frontend/api/auth）。
-- 测试文件按加固轮次命名（`test_round4/6/7/8_*`）；`conftest.py` 有 autouse fixture 每用例重置限流器，测试顺序无关。
+- 测试文件按加固轮次命名（`test_round4/6/7/8/9/10/11_*`）；前端单测 `src/**/*.test.{ts,tsx}`（Vitest + RTL + jsdom，`src/test/setup.ts` 有 canvas 桩）、E2E `e2e/NN-名称.spec.ts`（Playwright，`e2e/helpers.ts` 有登录/导航助手，fixtures 用 `make-sample-png.mjs` 生成）；`conftest.py` 有 autouse fixture 每用例重置限流器，测试顺序无关。
 - git：origin = `https://github.com/chaoGoogle/smartgrader.git`，主分支 `main`；本仓库由 `smartgrader_v2_2_git.bundle` 克隆而来（bundle 不在机器上时克隆会失败）。
-- CI：`.github/workflows/ci.yml` 在 push/PR 到 main 时自动跑后端 pytest（ubuntu + libvips42 + Python 3.12）与前端 `npm ci && npm run build`（tsc 门禁）；推送后 CI 红即有问题。
+- CI：`.github/workflows/ci.yml` 在 push/PR 到 main 时自动跑后端 pytest（ubuntu + libvips42 + Python 3.12）、前端 `npm ci && npm run test && npm run build`（Vitest + tsc 门禁）与独立 e2e job（Playwright chromium + 系统 python3 起全栈）；推送后 CI 红即有问题。

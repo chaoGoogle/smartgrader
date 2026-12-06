@@ -52,7 +52,7 @@ async function computeSha256Hex(buffer: ArrayBuffer): Promise<string> {
  * 解析 JPEG APP1 段中的 EXIF Orientation（tag 0x0112）。
  * 非 JPEG（无 SOI）/ 无 APP1 / 解析失败均返回 1（正常方向），仅在 HTMLImageElement 回退路径调用。
  */
-async function readExifOrientation(file: File): Promise<number> {
+export async function readExifOrientation(file: File): Promise<number> {
   try {
     const buf = await file.slice(0, 128 * 1024).arrayBuffer();
     const view = new DataView(buf);

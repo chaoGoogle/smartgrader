@@ -36,11 +36,13 @@ python -m venv .venv
 python -m pip install -r requirements.txt
 python -m uvicorn app.main:app --reload --port 8000
 
-# 2. 运行全套后端单元测试（backend/ 下，34 个用例约 25s）
+# 2. 运行全套后端单元测试（backend/ 下，94 个用例约 30s）
 python -m pytest -q
 
-# 3. 前端启动（frontend/ 下）
+# 3. 前端测试与启动（frontend/ 下）
 npm install
+npm run test                           # Vitest 单元/组件测试（jsdom，44 个用例）
+npm run test:e2e                       # Playwright 全栈 E2E（7 个 spec，自动拉起 uvicorn + vite）
 npm run dev                            # http://localhost:5173，/api 代理到 127.0.0.1:8000
 ```
 

@@ -12,10 +12,17 @@ frontend/node_modules/
 frontend/dist/
 *.log
 
+# UI 测试产物（Vitest / Playwright）
+test-results/
+playwright-report/
+blob-report/
+
 # Storage & Env
 .env
 data/storage/
 data/*.db
 data/*.db-wal
 data/*.db-shm
+# 后端运行态数据（含 e2e 独立库/存储，均相对 backend/ CWD）
+backend/data/
 .DS_Store
