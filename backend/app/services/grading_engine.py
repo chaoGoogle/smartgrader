@@ -10,7 +10,7 @@ L1 / L2 / L3 分级路由批改与标准图反推核心服务。
 from __future__ import annotations
 
 import asyncio
-
+import logging
 import math
 import re
 from pathlib import Path
@@ -37,6 +37,8 @@ from app.services.paddleocr_vl_client import (
     PaddleOCRVLConfig,
 )
 from app.verifiers.router import verifier_router
+
+logger = logging.getLogger(__name__)
 
 
 def build_ocr_client_from_settings(runtime_cfg: dict[str, Any] | None = None) -> PaddleOCRVLClient:
@@ -449,11 +451,17 @@ async def grade_assignment_concurrently(
             graded += 1
         except Exception:
             db.rollback()  # 回滚该答卷半成品草案，保留其余学生已提交结果
+            logger.exception(
+                "答卷 %s（学号 %s）草案落库失败，保持待初评", sub.id, sub.student_no
+            )
 
     if graded == 0:
         errors = [r for r in ocr_raw if isinstance(r, BaseException)]
         if errors:
             raise errors[0]
+        logger.warning(
+            "全班初评 %d 份全部落库失败（OCR 无异常），processed_count=0", len(pending_subs)
+        )
     return graded
 
 

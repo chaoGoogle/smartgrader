@@ -109,14 +109,14 @@ def _read_bytes_retry(path: Path, attempts: int = 8) -> bytes:
     raise RuntimeError("unreachable")
 
 
-def _atomic_replace(tmp_path: Path, dest_path: Path) -> None:
+def _atomic_replace(tmp_path: Path, dest_path: Path, attempts: int = 6) -> None:
     """os.replace 原子落盘；Windows 下目标文件被并发读句柄占用（WinError 5）时短暂退避重试。"""
-    for attempt in range(6):
+    for attempt in range(attempts):
         try:
             os.replace(tmp_path, dest_path)
             return
         except PermissionError:
-            if attempt == 5:
+            if attempt == attempts - 1:
                 raise
             time.sleep(0.004 * (attempt + 1))
 
