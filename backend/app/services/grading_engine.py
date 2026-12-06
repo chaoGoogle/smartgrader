@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -318,7 +319,14 @@ def _grade_l3_circuit_drawing(
     draft_score = 0.0
     for idx, item in enumerate(checklist_template):
         mode = item.get("mode", "human_visual")
-        pts = float(item.get("points", 5))
+        # 清单 points 来自前端任意 JSON（可能为字符串/None/列表/NaN），
+        # 非法值降级为默认 5 分而非让整个批改流水线 500 崩溃
+        try:
+            pts = float(item.get("points", 5))
+        except (TypeError, ValueError):
+            pts = 5.0
+        if not math.isfinite(pts):
+            pts = 5.0
         if idx == 0 and mode == "ai_precheck":
             checked = has_8_chips
             reason = "AI 已检出 8 片 16K×4 标注" if has_8_chips else "未检出完整 8 片芯片标注，请目视核查"
@@ -388,25 +396,37 @@ async def grade_assignment_concurrently(
     sem = asyncio.Semaphore(settings.grading_concurrency)
     client = ocr_client or build_ocr_client_from_settings(runtime_cfg)
 
-    async def _run_one_ocr(sub: Submission) -> tuple[int, LayoutParsingResponse]:
+    async def _run_one_ocr(sub: Submission) -> LayoutParsingResponse:
         """在信号量限流下并发调用单份作业的飞桨版面解析接口。"""
         async with sem:
             asset = asset_map[sub.id]
             if asset is not None and Path(asset.ocr_path).exists():
-                resp = await client.parse_image_file(asset.ocr_path, options=opts, hint_student_no=sub.student_no)
-            else:
-                resp = await client.parse_image_bytes(b'mock', options=opts, hint_student_no=sub.student_no)
-            return sub.id, resp
+                return await client.parse_image_file(asset.ocr_path, options=opts, hint_student_no=sub.student_no)
+            return await client.parse_image_bytes(b'mock', options=opts, hint_student_no=sub.student_no)
 
+    ocr_tasks = (_run_one_ocr(s) for s in pending_subs)
     if ocr_client is None:
         async with client:
-            ocr_results = dict(await asyncio.gather(*(_run_one_ocr(s) for s in pending_subs)))
+            ocr_raw = await asyncio.gather(*ocr_tasks, return_exceptions=True)
     else:
-        ocr_results = dict(await asyncio.gather(*(_run_one_ocr(s) for s in pending_subs)))
+        ocr_raw = await asyncio.gather(*ocr_tasks, return_exceptions=True)
 
-    for sub in pending_subs:
-        await _apply_ocr_result_to_submission(db, sub, questions, asset_map[sub.id], ocr_results[sub.id])
-    return len(pending_subs)
+    # 异常隔离：单份作业的 OCR/落库失败只影响该答卷（保持待初评状态），不拖垮全班已出分结果
+    graded = 0
+    for sub, ocr_result in zip(pending_subs, ocr_raw):
+        if isinstance(ocr_result, BaseException):
+            continue
+        try:
+            await _apply_ocr_result_to_submission(db, sub, questions, asset_map[sub.id], ocr_result)
+            graded += 1
+        except Exception:
+            db.rollback()  # 回滚该答卷半成品草案，保留其余学生已提交结果
+
+    if graded == 0:
+        errors = [r for r in ocr_raw if isinstance(r, BaseException)]
+        if errors:
+            raise errors[0]
+    return graded
 
 
 async def _apply_ocr_result_to_submission(

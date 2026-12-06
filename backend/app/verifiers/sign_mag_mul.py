@@ -16,6 +16,7 @@ from app.verifiers.base import (
     add_binary_mod,
     diff_bits,
     normalize_bits,
+    parse_pure_fraction,
     parse_signed_fraction,
 )
 
@@ -108,8 +109,8 @@ class SignMagMulVerifier:
 
     def verify(self, req: SignMagMulRequest) -> SignMagMulReport:
         """逐轮生成标准精确值，并与学生抄录逐位比对（支持连带容错）。"""
-        sx, _, x_frac = parse_signed_fraction(req.x)
-        sy, _, y_frac = parse_signed_fraction(req.y)
+        sx, x_frac = parse_pure_fraction(req.x)
+        sy, y_frac = parse_pure_fraction(req.y)
         n = len(y_frac)
         p_width = req.guard_bits + len(x_frac)
         abs_x = ("0" * req.guard_bits) + x_frac
@@ -170,16 +171,28 @@ class SignMagMulVerifier:
             diff_std_p = diff_bits(std_next_p, stu_p_norm)
             diff_co_p = diff_bits(co_next_p, stu_p_norm)
 
+            # 加后部分积 / 丢失位核对(仅当学生实际抄写对应字段时参与判定,双路径各比各的标准)
+            aux_std_ok = True
+            aux_co_ok = True
+            if stu.sum_after_add:
+                stu_sum = normalize_bits(stu.sum_after_add)
+                aux_std_ok = stu_sum == std_sum
+                aux_co_ok = stu_sum == co_sum
+            if stu.dropped_bit:
+                stu_drop = normalize_bits(stu.dropped_bit)
+                aux_std_ok = aux_std_ok and stu_drop == std_drop
+                aux_co_ok = aux_co_ok and stu_drop == co_q[-1]
+
             q_matches_std = stu_q_norm == std_next_q
             q_matches_co = stu_q_norm == co_next_q
             op_ok = (not stu.operation) or (_norm_op(stu.operation) == std_op)
 
-            if diff_std_p.is_exact_match and q_matches_std and op_ok:
+            if diff_std_p.is_exact_match and q_matches_std and op_ok and aux_std_ok:
                 status = FieldStatus.EXACT_MATCH
                 deduct = 0.0
                 mismatches: list[int] = []
                 note = "本轮加法与右移完全准确"
-            elif req.allow_carry_over_tolerance and co_next_p != std_next_p and diff_co_p.is_exact_match and q_matches_co and op_ok:
+            elif req.allow_carry_over_tolerance and co_next_p != std_next_p and diff_co_p.is_exact_match and q_matches_co and op_ok and aux_co_ok:
                 status = FieldStatus.CARRY_OVER_EXEMPT
                 carry_exemptions += 1
                 deduct = 0.0
@@ -190,8 +203,11 @@ class SignMagMulVerifier:
                 independent_errors += 1
                 deduct = per_step_deduct
                 mismatches = diff_std_p.mismatch_indices
-                pos_text = "、".join(f"第{i + 1}位" for i in mismatches) if mismatches else "低位/操作"
-                note = f"第 {step_idx} 轮右移部分积错位（{pos_text}），标准值 {std_next_p}"
+                if diff_std_p.is_exact_match and q_matches_std and op_ok:
+                    note = f"第 {step_idx} 轮加后部分积/丢失位与标准不符（应为 {std_sum} / {std_drop}）"
+                else:
+                    pos_text = "、".join(f"第{i + 1}位" for i in mismatches) if mismatches else "低位/操作"
+                    note = f"第 {step_idx} 轮右移部分积错位（{pos_text}），标准值 {std_next_p}"
 
             step_diffs.append(
                 SignMagMulStepDiff(

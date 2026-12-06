@@ -122,9 +122,16 @@ class Settings(BaseSettings):
         """确保本地存储与数据库父目录存在并返回存储根路径。"""
         storage = Path(self.smartgrader_storage_dir).resolve()
         storage.mkdir(parents=True, exist_ok=True)
-        if self.smartgrader_database_url.startswith("sqlite:///"):
-            db_rel = self.smartgrader_database_url.replace("sqlite:///", "", 1)
-            if db_rel != ":memory:":
+        url = self.smartgrader_database_url
+        if url.startswith("sqlite"):
+            # 兼容 sqlite:/// 与 sqlite+pysqlite:/// 两种连接串写法，均剥出库文件路径；
+            # 旧实现只认 sqlite:/// 前缀，pysqlite 显式写法会漏建数据库父目录导致 create_engine 失败
+            db_rel = (
+                url[len("sqlite+pysqlite:///"):]
+                if url.startswith("sqlite+pysqlite:///")
+                else url[len("sqlite:///"):]
+            )
+            if db_rel and db_rel != ":memory:":
                 Path(db_rel).resolve().parent.mkdir(parents=True, exist_ok=True)
         return storage
 

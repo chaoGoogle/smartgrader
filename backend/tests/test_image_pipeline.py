@@ -10,7 +10,11 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
-from app.services.image_pipeline import HAS_PYVIPS, crop_roi_from_archive, ingest_image
+from app.services.image_pipeline import (
+    _save_variant_pyvips,
+    crop_roi_from_archive,
+    ingest_image,
+)
 
 
 def _make_db():
@@ -41,7 +45,13 @@ def test_large_image_slimmed_and_derived_into_four_tiers(tmp_path: Path):
         res = ingest_image(db, raw, "exam_4000x3000.bmp", storage_dir=tmp_path)
 
         assert res.deduplicated is False
-        assert res.engine == ("pyvips" if HAS_PYVIPS else "pillow")
+        # engine 标签必须反映真正解码归档底图的引擎：pyvips 不识别 BMP 时降级 Pillow，不得误报 pyvips
+        try:
+            _save_variant_pyvips(raw, 320, 90, tmp_path / "engine_probe.webp")
+            can_pyvips_load_bmp = True
+        except Exception:
+            can_pyvips_load_bmp = False
+        assert res.engine == ("pyvips" if can_pyvips_load_bmp else "pillow")
         assert res.asset.width == 2560
         assert res.asset.height == 1920
         assert res.saved_ratio > 0.90

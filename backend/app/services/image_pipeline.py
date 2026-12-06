@@ -166,14 +166,20 @@ def _save_variant_auto(
     max_edge: int,
     quality: int,
     dest_path: Path,
-) -> tuple[int, int]:
-    """pyvips 优先；libvips 不识别的格式（如 BMP，缺 ImageMagick 时）逐图降级 Pillow 兜底。"""
+) -> tuple[int, int, str]:
+    """pyvips 优先；libvips 不识别的格式（如 BMP，缺 ImageMagick 时）逐图降级 Pillow 兜底。
+
+    返回 (宽, 高, 实际编码引擎名)——引擎名必须反映真正完成解码的引擎，
+    否则 BMP 降级 Pillow 时资产元数据会误报 "pyvips"。
+    """
     if HAS_PYVIPS:
         try:
-            return _save_variant_pyvips(src_bytes, max_edge, quality, dest_path)
+            w, h = _save_variant_pyvips(src_bytes, max_edge, quality, dest_path)
+            return w, h, "pyvips"
         except pyvips.error.Error:
             pass
-    return _save_variant_pillow(src_bytes, max_edge, quality, dest_path)
+    w, h = _save_variant_pillow(src_bytes, max_edge, quality, dest_path)
+    return w, h, "pillow"
 
 
 def encode_four_variants(raw_bytes: bytes, sha: str, storage_root: Path) -> EncodedVariants:
@@ -188,10 +194,12 @@ def encode_four_variants(raw_bytes: bytes, sha: str, storage_root: Path) -> Enco
     thumb_path = asset_dir / "thumb.webp"
 
     save_fn = _save_variant_auto
-    engine_name = "pyvips" if HAS_PYVIPS else "pillow"
 
     try:
-        width, height = save_fn(raw_bytes, settings.image_archive_max_edge, settings.image_webp_quality, archive_path)
+        # 引擎名取自真正解码归档底图的那一次调用（pyvips 不识别格式降级 Pillow 时不再误报）
+        width, height, engine_name = save_fn(
+            raw_bytes, settings.image_archive_max_edge, settings.image_webp_quality, archive_path
+        )
         archive_bytes = _read_bytes_retry(archive_path)
         save_fn(archive_bytes, settings.image_ocr_max_edge, 90, ocr_path)
         save_fn(archive_bytes, settings.image_preview_max_edge, 86, preview_path)
@@ -343,7 +351,15 @@ def crop_roi_from_archive(
             x1, y1, x2, y2 = 0, 0, aw, ah
 
         cropped = im.crop(x1, y1, x2 - x1, y2 - y1)
-        cropped.write_to_file(f"{dest}[Q=92,effort=2,strip=true]")
+        # 与四档派生图同一不变量：先写唯一 tmp 再 os.replace 原子落盘，
+        # 杜绝重评覆写时复核台 FileResponse 读到半截 WebP。
+        tmp_path = dest.with_name(f"{dest.stem}.{uuid.uuid4().hex}.webp")
+        try:
+            cropped.write_to_file(f"{tmp_path}[Q=92,effort=2,strip=true]")
+            _atomic_replace(tmp_path, dest)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
         return dest
 
     with Image.open(src) as im:
@@ -359,5 +375,11 @@ def crop_roi_from_archive(
             x1, y1, x2, y2 = 0, 0, aw, ah
 
         cropped = im.crop((x1, y1, x2, y2))
-        cropped.save(dest, format="WEBP", quality=92, method=3)
+        tmp_path = dest.with_name(f"{dest.stem}.{uuid.uuid4().hex}.webp")
+        try:
+            cropped.save(tmp_path, format="WEBP", quality=92, method=3)
+            _atomic_replace(tmp_path, dest)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
     return dest

@@ -439,11 +439,16 @@ def update_system_settings(
     _admin: TeacherUser = Depends(require_admin_user),
 ) -> dict[str, Any]:
     """仅管理员可保存飞桨产线与大模型接口配置（校验 SSRF、保护已有密钥且强制门禁不可关闭）。"""
-    validate_outbound_url(payload.paddleocr_vl_base_url, field_name="飞桨 OCR 服务地址")
-    validate_outbound_url(payload.llm_api_base_url, field_name="语义大模型接口地址")
-
     current_full = _load_runtime_settings(db, include_secrets=True)
     data = payload.model_dump()
+    # 校验 SSRF 并把去空白后的规范地址写回 data：带首尾空格的 URL 若原样持久化，
+    # httpx 解析时会抛出 InvalidURL，导致测连通与整班批改全部失败
+    data["paddleocr_vl_base_url"] = validate_outbound_url(
+        data["paddleocr_vl_base_url"], field_name="飞桨 OCR 服务地址"
+    )
+    data["llm_api_base_url"] = validate_outbound_url(
+        data["llm_api_base_url"], field_name="语义大模型接口地址"
+    )
     if is_masked_placeholder(data.get("paddleocr_vl_token", "")):
         data["paddleocr_vl_token"] = current_full.get("paddleocr_vl_token", "")
     if is_masked_placeholder(data.get("llm_api_key", "")):
@@ -875,8 +880,9 @@ def confirm_submission_review(
                 status_code=400,
                 detail=f"题目 {grade.question.question_no if grade.question else grade.question_id} 终审得分 {item.final_score} 超出合法区间 [0, {max_s}]",
             )
-        if abs(item.final_score - grade.ai_draft_score) > 1e-6:
-            grade.teacher_adjusted = True
+        # 终审分与 AI 草案一致时应复位 teacher_adjusted（此前只置 True 不复位，
+        # 教师再次终审把分数改回草案值后会残留"已调整"标记）
+        grade.teacher_adjusted = abs(item.final_score - grade.ai_draft_score) > 1e-6
         grade.final_score = item.final_score
         if item.checklist_state_json is not None:
             grade.checklist_state_json = item.checklist_state_json

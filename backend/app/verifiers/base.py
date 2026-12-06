@@ -128,6 +128,25 @@ def parse_signed_fraction(raw: str) -> tuple[int, str, str]:
     return sign_bit, int_part, frac_part
 
 
+def parse_pure_fraction(raw: str) -> tuple[int, str]:
+    """解析纯定点小数(|真值| < 1)验算入参,返回 (符号位, 小数位串)。
+
+    原码乘 / Booth 乘 / 原码除的竖式与乘积、商表示均假定操作数为纯小数;
+    整数部分非 0 时数值位会漏算或结果表示溢出,直接报错交由上层优雅降级。
+    """
+    sign_bit, int_part, frac_part = parse_signed_fraction(raw)
+    if int_part != "0":
+        raise ValueError(f"定点小数验算要求整数部分为 0（|真值| < 1）：{raw!r}")
+    return sign_bit, frac_part
+
+
+def format_kbits_label(total_bits: int) -> str:
+    """总容量中文标签:恰为 1024 整数倍时用 K位,否则回退原始位数,防止整除截断误导。"""
+    if total_bits % 1024 == 0:
+        return f"{total_bits // 1024}K位"
+    return f"{total_bits}位"
+
+
 def add_binary_mod(a_bits: str, b_bits: str, width: int) -> str:
     """指定位宽模加，返回 width 位二进制字符串。"""
     mask = (1 << width) - 1

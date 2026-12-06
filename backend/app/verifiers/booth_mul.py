@@ -17,7 +17,7 @@ from app.verifiers.base import (
     diff_bits,
     int_to_twos,
     normalize_bits,
-    parse_signed_fraction,
+    parse_pure_fraction,
 )
 
 
@@ -72,13 +72,13 @@ class BoothMulVerifier:
 
     def verify(self, req: BoothMulRequest) -> BoothMulReport:
         """精确推演 Booth 算法全过程（n 步移位 + 第 n+1 步不移位）并逐位比对。"""
-        sx, xi, x_frac = parse_signed_fraction(req.x)
-        sy, yi, y_frac = parse_signed_fraction(req.y)
+        sx, x_frac = parse_pure_fraction(req.x)
+        sy, y_frac = parse_pure_fraction(req.y)
         n = len(y_frac)
         p_width = len(x_frac) + 2  # 双符号位 + 尾数位
 
-        x_int = int(xi + x_frac, 2) * (-1 if sx else 1)
-        y_int = int(yi + y_frac, 2) * (-1 if sy else 1)
+        x_int = int(x_frac, 2) * (-1 if sx else 1)
+        y_int = int(y_frac, 2) * (-1 if sy else 1)
 
         x_twos = int_to_twos(x_int, p_width)
         neg_x_twos = int_to_twos(-x_int, p_width)
@@ -178,7 +178,9 @@ class BoothMulVerifier:
                     )
                 )
                 co_p = stu_p if len(stu_p) == p_width else co_next_p
-                co_q = normalize_bits(stu.after_step_q) if stu.after_step_q else co_next_q
+                # 连带乘数栏同样要求 n+1 位宽,非法位宽退回标准连带路径(与原码乘一致)
+                stu_q = normalize_bits(stu.after_step_q) if stu.after_step_q else co_next_q
+                co_q = stu_q if len(stu_q) == n + 1 else co_next_q
                 co_y_extra = co_next_extra
 
             std_p, std_q, std_y_extra = std_next_p, std_next_q, std_next_extra

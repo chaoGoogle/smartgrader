@@ -14,6 +14,7 @@ from app.verifiers.base import (
     VerificationReport,
     diff_bits,
     normalize_bits,
+    parse_pure_fraction,
     parse_signed_fraction,
 )
 
@@ -65,11 +66,14 @@ class RestoringDivVerifier:
 
     def verify(self, req: RestoringDivRequest) -> RestoringDivReport:
         """精确模拟定点小数原码除法并逐轮核对商位与最终商。"""
-        sx, _, x_frac = parse_signed_fraction(req.x)
-        sy, _, y_frac = parse_signed_fraction(req.y)
+        sx, x_frac = parse_pure_fraction(req.x)
+        sy, y_frac = parse_pure_fraction(req.y)
         n = len(x_frac)
-        abs_x = int(x_frac, 2)
-        abs_y = int(y_frac, 2)
+        # 被除数/除数小数位宽可能不一致:统一左移到 max(a, b) 位公共刻度,
+        # 否则整数刻度的 |X|<|Y| 判断与商截断会随位宽差发生偏移(如 x=+0.0001、y=+0.1)。
+        scale = max(len(x_frac), len(y_frac))
+        abs_x = int(x_frac, 2) << (scale - len(x_frac))
+        abs_y = int(y_frac, 2) << (scale - len(y_frac))
         if abs_y == 0:
             raise ValueError("除数不能为 0")
         if abs_x >= abs_y:

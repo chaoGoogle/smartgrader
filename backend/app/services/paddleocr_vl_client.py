@@ -23,6 +23,8 @@ from typing import Any, Optional
 import httpx
 from pydantic import BaseModel, Field
 
+from app.services.image_pipeline import _read_bytes_retry
+
 
 class DeploymentMode(str, Enum):
     """飞桨 PaddleOCR-VL 接入模式。"""
@@ -37,6 +39,31 @@ class FileType(int, Enum):
 
     PDF = 0
     IMAGE = 1
+
+
+def _safe_int(value: Any, default: int) -> int:
+    """防御性转 int：None / 非数值回落默认值，避免单个脏字段炸整页解析（500 → 502 优雅降级）。"""
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(value: Any, default: float) -> float:
+    """防御性转 float：None / 非数值回落默认值。"""
+    if value is None:
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    """取值并强制为 dict：None / 非对象回落空字典，防脏类型字段炸整页解析。"""
+    return value if isinstance(value, dict) else {}
 
 
 class PaddleOCRVLError(Exception):
@@ -156,7 +183,8 @@ class PaddleOCRVLConfig:
 
     def endpoint_url(self) -> str:
         """构造规范化的 POST /layout-parsing 完整地址。"""
-        base = self.base_url.rstrip("/")
+        # strip 防御：历史配置行可能持久化了带首尾空格的地址，httpx 会解析出 %20 前缀
+        base = self.base_url.strip().rstrip("/")
         if base.endswith("/layout-parsing"):
             return base
         return f"{base}/layout-parsing"
@@ -229,7 +257,8 @@ class PaddleOCRVLClient:
         hint_student_no: str = "",
     ) -> LayoutParsingResponse:
         """读取本地图片文件并调用 PaddleOCR-VL 解析接口。"""
-        raw_bytes = Path(image_path).read_bytes()
+        # 复用派生图读取重试：同 sha 并发上传 os.replace 派生图时 Windows 瞬时 Errno 13 / WinError 5
+        raw_bytes = _read_bytes_retry(Path(image_path))
         return await self.parse_image_bytes(raw_bytes, options=options, hint_student_no=hint_student_no)
 
     async def parse_url(
@@ -296,8 +325,16 @@ class PaddleOCRVLClient:
                         response = await client.post(url, json=payload, headers=headers)
 
                 if response.status_code == 200:
-                    data = response.json()
-                    error_code = int(data.get("errorCode", 0))
+                    try:
+                        data = response.json()
+                    except ValueError as exc:  # JSONDecodeError 为 ValueError 子类：网关返回 HTML 错误页等
+                        raise PaddleOCRVLError(
+                            f"飞桨返回非 JSON 响应体：{response.text[:120]}",
+                            http_status=200,
+                            error_code=200,
+                        ) from exc
+                    data = _as_dict(data)
+                    error_code = _safe_int(data.get("errorCode"), 0)
                     if error_code != 0:
                         self._raise_for_status(
                             error_code,
@@ -370,32 +407,35 @@ class PaddleOCRVLClient:
 
     @staticmethod
     def _parse_official_response(data: dict[str, Any]) -> LayoutParsingResponse:
-        """将官方 JSON 响应反序列化为强类型 LayoutParsingResponse。"""
-        result_obj = data.get("result") or {}
+        """将官方 JSON 响应反序列化为强类型 LayoutParsingResponse（脏字段逐个兜底，不整页崩溃）。"""
+        result_obj = _as_dict(data.get("result"))
         raw_pages = result_obj.get("layoutParsingResults") or []
         pages: list[LayoutParsingPage] = []
 
         for page_item in raw_pages:
-            pruned = page_item.get("prunedResult") or {}
-            preproc = pruned.get("doc_preprocessor_res") or {}
+            page_item = _as_dict(page_item)
+            pruned = _as_dict(page_item.get("prunedResult"))
+            preproc = _as_dict(pruned.get("doc_preprocessor_res"))
             blocks: list[ParsingBlock] = []
             for raw_block in pruned.get("parsing_res_list") or []:
+                raw_block = _as_dict(raw_block)
+                block_order = raw_block.get("block_order")
                 blocks.append(
                     ParsingBlock(
                         block_label=str(raw_block.get("block_label", "text")),
                         block_content=str(raw_block.get("block_content", "")),
-                        block_bbox=[float(x) for x in (raw_block.get("block_bbox") or [])],
-                        block_id=int(raw_block.get("block_id", len(blocks))),
-                        block_order=raw_block.get("block_order"),
+                        block_bbox=[_safe_float(x, 0.0) for x in (raw_block.get("block_bbox") or [])],
+                        block_id=_safe_int(raw_block.get("block_id"), len(blocks)),
+                        block_order=None if block_order is None else _safe_int(block_order, 0),
                     )
                 )
 
-            markdown_obj = page_item.get("markdown") or {}
+            markdown_obj = _as_dict(page_item.get("markdown"))
             pages.append(
                 LayoutParsingPage(
-                    width=int(pruned.get("width", 0) or 0),
-                    height=int(pruned.get("height", 0) or 0),
-                    angle=int(preproc.get("angle", 0) or 0),
+                    width=_safe_int(pruned.get("width"), 0),
+                    height=_safe_int(pruned.get("height"), 0),
+                    angle=_safe_int(preproc.get("angle"), 0),
                     parsing_res_list=blocks,
                     markdown_text=str(markdown_obj.get("text", "")),
                     raw_pruned_result=pruned,
@@ -404,10 +444,10 @@ class PaddleOCRVLClient:
 
         return LayoutParsingResponse(
             log_id=str(data.get("logId", "")),
-            error_code=int(data.get("errorCode", 0)),
+            error_code=_safe_int(data.get("errorCode"), 0),
             error_msg=str(data.get("errorMsg", "Success")),
             pages=pages,
-            data_info=result_obj.get("dataInfo") or {},
+            data_info=_as_dict(result_obj.get("dataInfo")),
         )
 
     @staticmethod
