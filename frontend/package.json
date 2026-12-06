@@ -10,7 +10,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
-    "test:e2e:ui": "playwright test --ui"
+    "test:e2e:ui": "playwright test --ui",
+    "shoot:ui": "node e2e/shoot-ui.mjs"
   },
   "dependencies": {
     "react": "^18.3.1",
