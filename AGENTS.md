@@ -1,0 +1,55 @@
+# AGENTS.md — SmartGrader 阅卷助手
+
+面向《计算机组成原理》(408) 手写主观题 AI 辅助批改 + 100% 强制人工复核工作台。
+双包仓库：`backend/`（FastAPI）+ `frontend/`（React 18 + TS + Vite 6 + Tailwind 3）。
+
+## 常用命令（Windows / PowerShell 实测）
+
+> 本机没有 `python`/`python3`，只有 `py`（Python 3.12）；PowerShell 不支持 `&&`，用 `;` 分隔。
+
+```bash
+# 后端环境（backend/ 下）
+py -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+
+# 启动后端（backend/ 下，读 CWD 的 .env）
+.venv\Scripts\python -m uvicorn app.main:app --reload --port 8000
+
+# 测试（必须在 backend/ 下，且必须用 python -m pytest）
+.venv\Scripts\python -m pytest -q                    # 全套 34 个，约 25s
+.venv\Scripts\python -m pytest tests/test_verifiers.py -q   # 单文件
+.venv\Scripts\python -m pytest -k round8            # 按关键字
+# 裸跑 pytest 会报 ModuleNotFoundError: No module named 'app'（README 的 "pytest -v" 不可用）
+
+# 前端（frontend/ 下；node_modules 未预装，先 npm install）
+npm install
+npm run dev      # 5173 端口，/api 代理到 127.0.0.1:8000
+npm run build    # = tsc && vite build，tsc 即类型门禁；无 lint/format 配置、无测试脚本
+
+# Docker：单容器承载 FastAPI + 预构建前端，数据卷 ./data
+docker compose up --build -d
+docker compose --profile paddle-gpu up -d   # 可选：飞桨 OCR GPU 容器（需 NVIDIA）
+```
+
+## 配置与环境坑
+
+- `app/config.py` 用 pydantic-settings，`env_file=".env"` 按**进程 CWD** 解析：从 `backend/` 启动读 `backend/.env`，模板在仓库根 `.env.example`（根目录没有 .env，需自建或复制）。
+- `PADDLEOCR_VL_MOCK_MODE` / `LLM_MOCK_MODE` 默认 `true`：无 GPU、无 LLM key 也能离线跑通全流程与测试。
+- 默认 SQLite `./data/smartgrader.db` + 存储 `./data/storage`（均 gitignore，相对 CWD）；生产用 `SMARTGRADER_DATABASE_URL` 切 PostgreSQL。
+- `pyvips` 需要系统 `libvips-42.dll`；缺失时 `image_pipeline.py` 自动降级 Pillow（`HAS_PYVIPS` 标志），测试照常通过——本机即此状态。
+- `JWT_SECRET_KEY` 留空时每次进程生成随机密钥（重启即全体掉登录）；持久会话必须显式配置。
+- 100% 人工复核是**硬约束**：`settings.mandatory_human_review_locked` 恒为 True，没有开关，别去找配置项。
+
+## 架构要点
+
+- `backend/app/main.py` 是单体入口（981 行）：全部路由、中间件、422 序列化清洗、静态挂载都在此文件，改 API 先读它；生产模式下它把 `frontend/dist` 挂在 `/`（`StaticFiles(html=True)`），前后端同进程。
+- `backend/app/services/`：`grading_engine`（整班并发初评 + 标准图 LLM 反推）、`image_pipeline`（上传 EXIF 旋正 → WebP 瘦身 → archive/ocr/preview/thumb 四级派生图，长边 2560/2048/1280/320）、`paddleocr_vl_client`（飞桨 `POST /layout-parsing` 协议）、`excel_exporter`（成绩册 xlsx，未终审全确认时抛 `ReviewGateLockedError`）。
+- `backend/app/verifiers/`：确定性二进制验算插件（原码一位乘 / Booth 补码乘 / 恢复余数除 / Cache 直接映射），经 `router.py` 按题目 `verifier_plugin` 字段分发——L2 验算不走大模型心算。
+- 能力分级 L1/L2/L3 对应简答图文 / 二进制竖式 / 手绘电路题，见 `models.py` 的 `CapabilityTier`。
+- 前端无路由库、无组件目录：整个工作台是单个 `src/App.tsx`（~60KB），`src/api/client.ts` 封装全部 REST 调用；`utils/imageSlimmer.ts` 在浏览器端做上传前 WebP 瘦身。
+
+## 约定
+
+- 注释、docstring、提交信息均为中文；commit 格式 `feat|fix(scope): 中文描述`（scope 如 verifiers/security/frontend/api/auth）。
+- 测试文件按加固轮次命名（`test_round4/6/7/8_*`）；`conftest.py` 有 autouse fixture 每用例重置限流器，测试顺序无关。
+- git：origin = `https://github.com/chaoGoogle/smartgrader.git`，主分支 `main`；本仓库由 `smartgrader_v2_2_git.bundle` 克隆而来（bundle 不在机器上时克隆会失败）。
