@@ -22,19 +22,26 @@
 
 ## 快速启动
 
+> **Windows 备注**：若 `python` 不在 PATH 请用 `py`；测试必须写 `python -m pytest`（裸跑 `pytest` 会因找不到 `app` 包而失败）；`pyvips` 需要系统 `libvips-42.dll`，缺失时自动降级 Pillow 路径，功能不受影响（仅派生图速度较慢）。
+
 ```bash
-# 1. 后端启动
-cd backend
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-uvicorn app.main:app --reload --port 8000
+# 0. 可选：复制配置模板（不建 .env 则全用默认值，OCR/LLM 走 Mock 模式离线可跑）
+#    本地 uvicorn 从 backend/ 启动时读 backend/.env；docker compose 读仓库根 .env
+Copy-Item .env.example backend\.env    # PowerShell
+# cp .env.example backend/.env          # Linux / macOS / Git Bash
 
-# 2. 运行全套后端单元测试
-pytest -v
+# 1. 后端启动（backend/ 下）
+python -m venv .venv
+.venv\Scripts\Activate.ps1             # PowerShell；Linux/macOS/Git Bash 用 source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m uvicorn app.main:app --reload --port 8000
 
-# 3. 前端启动
-cd frontend
-npm install && npm run dev
+# 2. 运行全套后端单元测试（backend/ 下，34 个用例约 25s）
+python -m pytest -q
+
+# 3. 前端启动（frontend/ 下）
+npm install
+npm run dev                            # http://localhost:5173，/api 代理到 127.0.0.1:8000
 ```
 
 ## 开源协议
