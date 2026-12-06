@@ -68,15 +68,30 @@ await page.getByText('Cache 直接映射三格框与总容量').click();
 await page.waitForTimeout(400);
 await shoot('02a_逐题标准_L1_Cache图框与文字.png');
 
+// 02b 逐题标准:Q3(原码一位乘双栏竖式,L2 竖式态)
+await page.getByText('原码一位乘双栏竖式').click();
+await page.waitForTimeout(400);
+await shoot('02b_逐题标准_L2_原码一位乘竖式.png');
+
+// 02c 逐题标准:Q4(字位同时扩展及 CPU 连接图,L3 反推清单态)
+await page.getByText('字位同时扩展及 CPU 连接图').click();
+await page.waitForTimeout(400);
+await shoot('02c_逐题标准_L3_图3.13标准图反推清单.png');
+
 // 03 批量收图与多引擎队列
 await nav(/批量收图与初评/).click();
 await page.waitForTimeout(400);
 await shoot('03_批量收图与多引擎队列.png');
 
-// 04a 全量人工复核台(首份待审答卷)
+// 04a 全量人工复核台(首份待审答卷,视图 A 整卷+L2 逐位验算)
 await nav(/全量人工复核台/).click();
 await page.waitForTimeout(400);
 await shoot('04a_全量人工复核台_L2竖式逐位验算.png');
+
+// 04b 复核台视图 B:L3 画图题双图对照清单快批
+await page.getByRole('button', { name: 'L3 画图题：双图对照清单快批' }).click();
+await page.waitForTimeout(400);
+await shoot('04b_全量人工复核台_L3画图双图对照快批.png');
 
 // 05 学情诊断与成绩签发
 await nav(/学情与成绩签发/).click();
@@ -89,4 +104,4 @@ await page.waitForTimeout(400);
 await shoot('06_L1-L3引擎与合规设置.png');
 
 await browser.close();
-console.log('全部 6 张截图完成 →', OUT);
+console.log('全部 9 张截图完成 →', OUT);
