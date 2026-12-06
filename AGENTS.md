@@ -19,9 +19,9 @@ py -m venv .venv
 .venv\Scripts\python -m pytest -q                    # 全套 34 个，约 25s
 .venv\Scripts\python -m pytest tests/test_verifiers.py -q   # 单文件
 .venv\Scripts\python -m pytest -k round8            # 按关键字
-# 裸跑 pytest 会报 ModuleNotFoundError: No module named 'app'（README 的 "pytest -v" 不可用）
+# 裸跑 pytest 会报 ModuleNotFoundError: No module named 'app'（README 已修正为 python -m pytest）
 
-# 前端（frontend/ 下；node_modules 未预装，先 npm install）
+# 前端（frontend/ 下；本 clone 已 npm install，重新 clone 后需先装）
 npm install
 npm run dev      # 5173 端口，/api 代理到 127.0.0.1:8000
 npm run build    # = tsc && vite build，tsc 即类型门禁；无 lint/format 配置、无测试脚本
@@ -36,7 +36,7 @@ docker compose --profile paddle-gpu up -d   # 可选：飞桨 OCR GPU 容器（�
 - `app/config.py` 用 pydantic-settings，`env_file=".env"` 按**进程 CWD** 解析：从 `backend/` 启动读 `backend/.env`，模板在仓库根 `.env.example`（根目录没有 .env，需自建或复制）。
 - `PADDLEOCR_VL_MOCK_MODE` / `LLM_MOCK_MODE` 默认 `true`：无 GPU、无 LLM key 也能离线跑通全流程与测试。
 - 默认 SQLite `./data/smartgrader.db` + 存储 `./data/storage`（均 gitignore，相对 CWD）；生产用 `SMARTGRADER_DATABASE_URL` 切 PostgreSQL。
-- `pyvips` 需要系统 `libvips-42.dll`；缺失时 `image_pipeline.py` 自动降级 Pillow（`HAS_PYVIPS` 标志），测试照常通过——本机即此状态。
+- `pyvips`：Windows 由 `pyvips-binary`（requirements 平台标记）提供，本机 `HAS_PYVIPS=True`；libvips 不识别的格式（如 BMP，缺 ImageMagick）经 `_save_variant_auto` 逐图降级 Pillow，测试两引擎下都须通过。
 - `JWT_SECRET_KEY` 留空时每次进程生成随机密钥（重启即全体掉登录）；持久会话必须显式配置。
 - 100% 人工复核是**硬约束**：`settings.mandatory_human_review_locked` 恒为 True，没有开关，别去找配置项。
 
@@ -47,9 +47,11 @@ docker compose --profile paddle-gpu up -d   # 可选：飞桨 OCR GPU 容器（�
 - `backend/app/verifiers/`：确定性二进制验算插件（原码一位乘 / Booth 补码乘 / 恢复余数除 / Cache 直接映射），经 `router.py` 按题目 `verifier_plugin` 字段分发——L2 验算不走大模型心算。
 - 能力分级 L1/L2/L3 对应简答图文 / 二进制竖式 / 手绘电路题，见 `models.py` 的 `CapabilityTier`。
 - 前端无路由库、无组件目录：整个工作台是单个 `src/App.tsx`（~60KB），`src/api/client.ts` 封装全部 REST 调用；`utils/imageSlimmer.ts` 在浏览器端做上传前 WebP 瘦身。
+- `image_pipeline` 并发不变量：同 sha 上传写同一 `assets/<sha>/` 目录，派生图必须唯一 tmp 名 + `os.replace` 原子落盘（`_atomic_replace`），读 archive 带句柄竞争重试（`_read_bytes_retry`）——Windows 并发 replace/open 会瞬时 Errno 13 / WinError 5，重试勿删。
 
 ## 约定
 
 - 注释、docstring、提交信息均为中文；commit 格式 `feat|fix(scope): 中文描述`（scope 如 verifiers/security/frontend/api/auth）。
 - 测试文件按加固轮次命名（`test_round4/6/7/8_*`）；`conftest.py` 有 autouse fixture 每用例重置限流器，测试顺序无关。
 - git：origin = `https://github.com/chaoGoogle/smartgrader.git`，主分支 `main`；本仓库由 `smartgrader_v2_2_git.bundle` 克隆而来（bundle 不在机器上时克隆会失败）。
+- CI：`.github/workflows/ci.yml` 在 push/PR 到 main 时自动跑后端 pytest（ubuntu + libvips42 + Python 3.12）与前端 `npm ci && npm run build`（tsc 门禁）；推送后 CI 红即有问题。
