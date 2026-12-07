@@ -5,6 +5,13 @@ pytest 全局测试夹具：每个用例前后自动重置内存限流器，保�
 import pytest
 
 from app.auth import ip_login_rate_limiter, login_rate_limiter, register_rate_limiter
+from app.config import settings
+
+
+@pytest.fixture(autouse=True)
+def _pin_llm_mock_mode(monkeypatch):
+    """全用例默认钉死语义大模型 Mock：套件离线且顺序无关（实接路径由 test_llm_client 注入客户端覆盖）。"""
+    monkeypatch.setattr(settings, "llm_mock_mode", True)
 
 
 @pytest.fixture(autouse=True)
