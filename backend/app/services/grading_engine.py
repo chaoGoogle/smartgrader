@@ -28,6 +28,12 @@ from app.models import (
     SubmissionQuestionGrade,
 )
 from app.services.image_pipeline import crop_roi_from_archive
+from app.services.llm_client import (
+    LLMClient,
+    LLMDeploymentMode,
+    LLMError,
+    build_llm_client_from_settings,
+)
 from app.services.paddleocr_vl_client import (
     DeploymentMode,
     LayoutParsingOptions,
@@ -205,6 +211,70 @@ def _grade_l1_text(question: AssignmentQuestion, text: str) -> dict[str, Any]:
             "typo_notes": typo_notes,
         },
     }
+
+
+_L1_REFINE_SYSTEM_PROMPT = (
+    "你是高校《计算机组成原理》课程的 L1 语义初评助手。根据题目、满分值、采分维度与"
+    "学生作答文本做语义判分：逐维度判断作答是否命中采分点（语义命中即可，不要求逐字关键词），"
+    "给出 0 到满分的总分与供教师复核的中文反馈。"
+    '只输出一个 JSON 对象：{"score": 数值, "feedback": 字符串, "matched_dimensions": [字符串], '
+    '"missed_dimensions": [字符串], "uncertain": 布尔}。'
+)
+
+
+async def _refine_l1_text_with_llm(
+    client: LLMClient,
+    question: AssignmentQuestion,
+    q_text: str,
+    baseline: dict[str, Any],
+) -> dict[str, Any]:
+    """L1 简答语义精修：关键词矩阵给出结构性基准，大模型给出语义逐维判分草案。
+
+    - Mock 模式原样返回基准（零网络，CI 安全）；
+    - LLMError 时优雅降级为基准结果并置顶人工复核，绝不拖垮整班初评；
+    - 精修分数封顶满分，基准分与模型信息写入 diff.llm 供教师核对。
+    """
+    if client.config.mode == LLMDeploymentMode.MOCK:
+        return baseline
+    dimensions = [
+        str(item.get("label", ""))
+        for item in (question.checklist_items_json or [])
+        if isinstance(item, dict) and item.get("label")
+    ] or ["指令长度与字长", "控制器实现方式", "访存方式", "寄存器数量"]
+    user_prompt = (
+        f"题目：{question.title}\n满分：{question.max_score}\n"
+        f"采分维度：{'、'.join(dimensions)}\n学生作答：\n{q_text[:2000]}"
+    )
+    try:
+        data = await client.chat_json(_L1_REFINE_SYSTEM_PROMPT, user_prompt)
+    except LLMError as exc:
+        degraded = dict(baseline)
+        degraded["feedback"] = f"{baseline.get('feedback', '')}；LLM 语义精修不可用（{exc}），保留基准"
+        degraded["needs_attention"] = True
+        degraded["attention_reason"] = "语义大模型精修失败，待人工核验"
+        return degraded
+    raw_score = float(data.get("score", baseline["score"]))
+    score = min(float(question.max_score), max(0.0, round(raw_score, 1)))
+    matched = [str(x) for x in data.get("matched_dimensions", []) if isinstance(x, str)]
+    missed = [str(x) for x in data.get("missed_dimensions", []) if isinstance(x, str)]
+    uncertain = bool(data.get("uncertain", False))
+    refined = dict(baseline)
+    refined["score"] = score
+    refined["feedback"] = str(data.get("feedback", "")) or baseline.get("feedback", "")
+    refined["needs_attention"] = bool(baseline.get("needs_attention")) or uncertain or bool(missed)
+    if refined["needs_attention"] and not baseline.get("needs_attention"):
+        refined["attention_reason"] = "LLM 语义精修提示维度缺失或存疑"
+    diff = dict(baseline.get("diff", {}))
+    diff["llm"] = {
+        "model": client.config.model_name,
+        "temperature": client.config.temperature,
+        "matched_dimensions": matched,
+        "missed_dimensions": missed,
+        "uncertain": uncertain,
+        "baseline_score": baseline.get("score"),
+    }
+    refined["diff"] = diff
+    return refined
 
 
 def _grade_l1_diagram_calc(question: AssignmentQuestion, text: str) -> dict[str, Any]:
@@ -426,6 +496,7 @@ async def grade_assignment_concurrently(
     )
     sem = asyncio.Semaphore(settings.grading_concurrency)
     client = ocr_client or build_ocr_client_from_settings(runtime_cfg)
+    llm_client = build_llm_client_from_settings(runtime_cfg)
 
     async def _run_one_ocr(sub: Submission) -> LayoutParsingResponse:
         """在信号量限流下并发调用单份作业的飞桨版面解析接口。"""
@@ -447,7 +518,9 @@ async def grade_assignment_concurrently(
         if isinstance(ocr_result, BaseException):
             continue
         try:
-            await _apply_ocr_result_to_submission(db, sub, questions, asset_map[sub.id], ocr_result)
+            await _apply_ocr_result_to_submission(
+                db, sub, questions, asset_map[sub.id], ocr_result, llm_client=llm_client
+            )
             graded += 1
         except Exception:
             db.rollback()  # 回滚该答卷半成品草案，保留其余学生已提交结果
@@ -471,6 +544,7 @@ async def _apply_ocr_result_to_submission(
     questions: list[AssignmentQuestion],
     first_asset: ImageAsset | None,
     ocr_resp: LayoutParsingResponse,
+    llm_client: LLMClient | None = None,
 ) -> Submission:
     """将飞桨 OCR 解析结果按题型分发至 L1/L2/L3 引擎并落库为 ai_draft 草案。"""
     # 设计意图（只批首页）：一份答卷按首页单图批改——前端复核台同样仅渲染 pages[0]，
@@ -496,6 +570,8 @@ async def _apply_ocr_result_to_submission(
 
         if q.capability_tier == CapabilityTier.L1_TEXT.value:
             res = _grade_l1_text(q, q_text)
+            if llm_client is not None:
+                res = await _refine_l1_text_with_llm(llm_client, q, q_text, res)
         elif q.capability_tier == CapabilityTier.L1_DIAGRAM_CALC.value:
             res = _grade_l1_diagram_calc(q, q_text)
         elif q.capability_tier == CapabilityTier.L2_BINARY_VERTICAL.value:
@@ -546,6 +622,7 @@ async def grade_submission_pipeline(
     3. 强制置状态为 ai_draft（绝不自动签发），计算疑难置顶优先级分。
     """
     ocr_client = build_ocr_client_from_settings(runtime_cfg)
+    llm_client = build_llm_client_from_settings(runtime_cfg)
     first_asset: ImageAsset | None = None
     if submission.page_image_ids_json:
         first_asset = db.get(ImageAsset, int(submission.page_image_ids_json[0]))
@@ -561,4 +638,6 @@ async def grade_submission_pipeline(
         ocr_client, first_asset, opts, student_no=submission.student_no
     )
 
-    return await _apply_ocr_result_to_submission(db, submission, questions, first_asset, ocr_resp)
+    return await _apply_ocr_result_to_submission(
+        db, submission, questions, first_asset, ocr_resp, llm_client=llm_client
+    )
