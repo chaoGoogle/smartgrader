@@ -37,6 +37,7 @@ docker compose --profile paddle-gpu up -d   # 可选：飞桨 OCR GPU 容器（�
 
 - `app/config.py` 用 pydantic-settings，`env_file=".env"` 按**进程 CWD** 解析：从 `backend/` 启动读 `backend/.env`，模板在仓库根 `.env.example`（根目录没有 .env，需自建或复制）。
 - `PADDLEOCR_VL_MOCK_MODE` / `LLM_MOCK_MODE` 默认 `true`：无 GPU、无 LLM key 也能离线跑通全流程与测试。
+- 语义大模型默认本地 LM Studio：`http://localhost:1234/v1` + 模型键 `mmpro`（config.py 默认值）；实接在 `backend/.env` 设 `LLM_MOCK_MODE=false`；`POST /api/settings/test-llm` 探测连通；运行时改动经 `PUT /api/settings` 持久化到 SystemSetting。
 - 默认 SQLite `./data/smartgrader.db` + 存储 `./data/storage`（均 gitignore，相对 CWD）；生产用 `SMARTGRADER_DATABASE_URL` 切 PostgreSQL。
 - `pyvips`：Windows 由 `pyvips-binary`（requirements 平台标记）提供，本机 `HAS_PYVIPS=True`；libvips 不识别的格式（如 BMP，缺 ImageMagick）经 `_save_variant_auto` 逐图降级 Pillow，测试两引擎下都须通过。
 - `JWT_SECRET_KEY` 留空时每次进程生成随机密钥（重启即全体掉登录）；持久会话必须显式配置。
@@ -50,6 +51,7 @@ docker compose --profile paddle-gpu up -d   # 可选：飞桨 OCR GPU 容器（�
 - 能力分级 L1/L2/L3 对应简答图文 / 二进制竖式 / 手绘电路题，见 `models.py` 的 `CapabilityTier`。
 - 前端无路由库、无组件目录：整个工作台是单个 `src/App.tsx`（~60KB），`src/api/client.ts` 封装全部 REST 调用；`utils/imageSlimmer.ts` 在浏览器端做上传前 WebP 瘦身。
 - `image_pipeline` 并发不变量：同 sha 上传写同一 `assets/<sha>/` 目录，派生图必须唯一 tmp 名 + `os.replace` 原子落盘（`_atomic_replace`），读 archive 带句柄竞争重试（`_read_bytes_retry`）——Windows 并发 replace/open 会瞬时 Errno 13 / WinError 5，重试勿删。
+- `services/llm_client.py`：OpenAI 兼容语义客户端（MOCK/LOCAL 双模式，镜像 Paddle 客户端的注入形态与 health_check）；`_refine_l1_text_with_llm` 对 L1_TEXT 基准做语义精修，`LLMError` 降级为基准 + 置顶复核——仅 L1 简答分支消费；conftest autouse 把 `llm_mock_mode` 钉 True，全套测试离线。
 
 ## 约定
 

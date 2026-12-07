@@ -18,11 +18,13 @@
 - **前端**：React 18/19 + TypeScript + Vite + Tailwind CSS
 - **后端**：Python 3.11+ + FastAPI + Pydantic v2 + SQLAlchemy 2.0 + SQLite/PostgreSQL + `pyvips` + `openpyxl`
 - **OCR 产线**：百度飞桨 `PaddleOCR-VL-1.6`（`POST /layout-parsing`）
-- **语义判分大模型**：OpenAI 兼容协议（DeepSeek-Reasoner / Qwen-Max / 本地 Ollama / vLLM）
+- **语义判分大模型**：OpenAI 兼容协议（默认本地 LM Studio `mmpro`；亦支持 DeepSeek / Qwen / Ollama / vLLM）
 
 ## 快速启动
 
 > **Windows 备注**：若 `python` 不在 PATH 请用 `py`；测试必须写 `python -m pytest`（裸跑 `pytest` 会因找不到 `app` 包而失败）；`pyvips` 需要系统 `libvips-42.dll`，缺失时自动降级 Pillow 路径，功能不受影响（仅派生图速度较慢）。
+>
+> **语义大模型**：默认离线 Mock；实接本地 LM Studio 时在 `backend/.env` 设 `LLM_MOCK_MODE=false`（接口 `http://localhost:1234/v1`、模型键 `mmpro`），可用 `POST /api/settings/test-llm` 探测连通性。
 
 ```bash
 # 0. 可选：复制配置模板（不建 .env 则全用默认值，OCR/LLM 走 Mock 模式离线可跑）
