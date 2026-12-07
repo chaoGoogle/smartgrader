@@ -38,7 +38,7 @@ python -m venv .venv
 python -m pip install -r requirements.txt
 python -m uvicorn app.main:app --reload --port 8000
 
-# 2. 运行全套后端单元测试（backend/ 下，94 个用例约 30s）
+# 2. 运行全套后端单元测试（backend/ 下，105 个用例约 35s）
 python -m pytest -q
 
 # 3. 前端测试与启动（frontend/ 下）

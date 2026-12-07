@@ -16,7 +16,7 @@ py -m venv .venv
 .venv\Scripts\python -m uvicorn app.main:app --reload --port 8000
 
 # 测试（必须在 backend/ 下，且必须用 python -m pytest）
-.venv\Scripts\python -m pytest -q                    # 全套 34 个，约 25s
+.venv\Scripts\python -m pytest -q                    # 全套 105 个，约 35s
 .venv\Scripts\python -m pytest tests/test_verifiers.py -q   # 单文件
 .venv\Scripts\python -m pytest -k round8            # 按关键字
 # 裸跑 pytest 会报 ModuleNotFoundError: No module named 'app'（README 已修正为 python -m pytest）
