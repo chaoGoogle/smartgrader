@@ -62,6 +62,7 @@ from app.security import (
 )
 from app.services.excel_exporter import ReviewGateLockedError, build_gradebook_xlsx
 from app.services.grading_engine import (
+    build_llm_client_from_settings,
     build_ocr_client_from_settings,
     grade_assignment_concurrently,
     grade_submission_pipeline,
@@ -488,6 +489,18 @@ async def test_ocr_connection(
     cfg = _load_runtime_settings(db, include_secrets=True)
     validate_outbound_url(str(cfg["paddleocr_vl_base_url"]), field_name="飞桨 OCR 服务地址")
     client = build_ocr_client_from_settings(cfg)
+    return await client.health_check()
+
+
+@app.post("/api/settings/test-llm")
+async def test_llm_connection(
+    db: Session = Depends(get_db),
+    _admin: TeacherUser = Depends(require_admin_user),
+) -> dict[str, Any]:
+    """仅管理员可测试当前配置的语义大模型（OpenAI 兼容 /chat/completions）连通性。"""
+    cfg = _load_runtime_settings(db, include_secrets=True)
+    validate_outbound_url(str(cfg["llm_api_base_url"]), field_name="语义大模型接口地址")
+    client = build_llm_client_from_settings(cfg)
     return await client.health_check()
 
 
