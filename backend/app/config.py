@@ -75,20 +75,24 @@ class Settings(BaseSettings):
 
     # L1 语义初评大模型配置（OpenAI 协议兼容）
     llm_api_base_url: str = Field(
-        default="https://api.deepseek.com/v1",
-        description="OpenAI 协议兼容接口地址",
+        default="http://localhost:1234/v1",
+        description="OpenAI 协议兼容接口地址（默认本地 LM Studio；亦支持 DeepSeek / Qwen / vLLM / Ollama）",
     )
     llm_api_key: str = Field(
         default="",
         description="语义大模型 API Key",
     )
     llm_model_name: str = Field(
-        default="deepseek-reasoner",
-        description="L1 简答题初评与标准图反推模型名",
+        default="mmpro",
+        description="L1 简答题初评与标准图反推模型名（LM Studio 模型键）",
     )
     llm_mock_mode: bool = Field(
         default=True,
         description="是否启用语义判分离线 Mock 模式",
+    )
+    llm_timeout_seconds: float = Field(
+        default=120.0,
+        description="语义大模型调用超时秒数",
     )
 
     # 大图视觉无损瘦身与三档派生参数（ge/le 约束让负值/零值/越界在启动期即失败，快于上传期 400）
