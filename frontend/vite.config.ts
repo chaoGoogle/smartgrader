@@ -6,9 +6,8 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        // antd 与 React 拆成独立 vendor chunk：业务页面按路由懒加载，缓存更稳定
+        // antd 拆成独立 vendor chunk：业务页面按路由懒加载，缓存更稳定
         manualChunks: {
-          react: ['react', 'react-dom'],
           antd: ['antd', '@ant-design/icons'],
         },
       },

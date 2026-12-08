@@ -17,6 +17,9 @@ const (
 	StatusCarryOverExempt  FieldStatus = "carry_over_exempt"
 	StatusIndependentError FieldStatus = "independent_error"
 	StatusMissing          FieldStatus = "missing"
+	// StatusOCRUncertain 表示该行/字段 OCR 未识别到，无法判断是学生漏写还是转写丢失：
+	// 不扣分，但必须转人工确认。
+	StatusOCRUncertain FieldStatus = "ocr_uncertain"
 )
 
 // BitMismatchDetail records a single 0-based bit mismatch.

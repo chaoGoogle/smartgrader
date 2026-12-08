@@ -43,6 +43,7 @@ type SubmissionQuestionGradeItem struct {
 	AttentionReason      string                `json:"attention_reason"`
 	Feedback             string                `json:"feedback"`
 	TeacherAdjusted      bool                  `json:"teacher_adjusted"`
+	QuestionPageIndex    *int                  `json:"question_page_index"`
 }
 
 // SubmissionDetail matches frontend SubmissionDetail.
@@ -416,6 +417,10 @@ func (s *Server) handleGradeAssignment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, msg)
 		return
 	}
+	if service.IsGrading(assignmentID) {
+		writeError(w, http.StatusConflict, "该任务正在批量初评中，请稍候查看进度")
+		return
+	}
 
 	rt := s.loadRuntimeSettings(true)
 	processed, err := service.GradeAssignmentConcurrently(
@@ -440,6 +445,63 @@ func (s *Server) handleGradeAssignment(w http.ResponseWriter, r *http.Request) {
 		"processed_count": processed,
 		"summary":         sum,
 	})
+}
+
+type regradeAllResponse struct {
+	RegradedCount int                `json:"regraded_count"`
+	Summary       *AssignmentSummary `json:"summary"`
+}
+
+func (s *Server) handleRegradeAll(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	assignmentID, err := parsePathID(r, "assignment_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, status, msg := s.loadOwnedAssignment(assignmentID, user.ID); status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+	if service.IsGrading(assignmentID) {
+		writeError(w, http.StatusConflict, "该任务正在批量初评中，请稍候查看进度")
+		return
+	}
+
+	rt := s.loadRuntimeSettings(true)
+	regraded, err := service.RegradeAllAssignments(
+		r.Context(), s.db, s.cfg, s.storageDir, assignmentID, &rt,
+	)
+	if err != nil {
+		var ocrErr *service.OCRError
+		if errors.As(err, &ocrErr) && ocrErr.HTTPStatus >= 400 && ocrErr.HTTPStatus < 600 {
+			writeError(w, ocrErr.HTTPStatus, ocrErr.Message)
+			return
+		}
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	sum, err := s.buildAssignmentSummary(assignmentID)
+	if err != nil || sum == nil {
+		writeError(w, http.StatusInternalServerError, "读取作业摘要失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, regradeAllResponse{RegradedCount: regraded, Summary: sum})
+}
+
+func (s *Server) handleGradeProgress(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	assignmentID, err := parsePathID(r, "assignment_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, status, msg := s.loadOwnedAssignment(assignmentID, user.ID); status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, service.GetGradeProgress(assignmentID))
 }
 
 func (s *Server) handleReviewQueue(w http.ResponseWriter, r *http.Request) {
@@ -684,6 +746,90 @@ func (s *Server) handleConfirmSubmission(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+type regradeGradeRequest struct {
+	PageIndex int `json:"page_index"`
+}
+
+func (s *Server) handleRegradeGrade(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	subID, err := parsePathID(r, "submission_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	gid, err := parsePathID(r, "grade_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var ownerID int64
+	err = s.db.QueryRow(
+		`SELECT a.owner_id FROM submissions sub JOIN assignments a ON a.id = sub.assignment_id WHERE sub.id = ?`,
+		subID,
+	).Scan(&ownerID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "未找到提交记录")
+		return
+	}
+	if ownerID != user.ID && user.Role != "admin" {
+		writeError(w, http.StatusForbidden, "无权改判该学生的提交")
+		return
+	}
+	var req regradeGradeRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var sub model.Submission
+	err = s.db.QueryRow(
+		`SELECT id, assignment_id, student_no FROM submissions WHERE id = ?`, subID,
+	).Scan(&sub.ID, &sub.AssignmentID, &sub.StudentNo)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "未找到提交记录")
+		return
+	}
+	if err := service.RegradeGradePage(r.Context(), s.db, s.cfg, sub, gid, req.PageIndex); err != nil {
+		writeError(w, http.StatusInternalServerError, "改判失败："+err.Error())
+		return
+	}
+	detail, err := s.buildSubmissionDetail(subID)
+	if err != nil || detail == nil {
+		writeError(w, http.StatusInternalServerError, "读取提交详情失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+// handleRegradeSubmission 一键 AI 复测（单份）：按最新题目要求重判当前提交全部题目。
+func (s *Server) handleRegradeSubmission(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	subID, err := parsePathID(r, "submission_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, status, msg := s.findSubmissionParentAssignment(subID, user.ID); status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+	rt := s.loadRuntimeSettings(true)
+	if err := service.RegradeSubmission(r.Context(), s.db, s.cfg, s.storageDir, subID, &rt); err != nil {
+		var ocrErr *service.OCRError
+		if errors.As(err, &ocrErr) && ocrErr.HTTPStatus >= 400 && ocrErr.HTTPStatus < 600 {
+			writeError(w, ocrErr.HTTPStatus, ocrErr.Message)
+			return
+		}
+		writeError(w, http.StatusBadGateway, "复测失败："+err.Error())
+		return
+	}
+	detail, err := s.buildSubmissionDetail(subID)
+	if err != nil || detail == nil {
+		writeError(w, http.StatusInternalServerError, "读取提交详情失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
 func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	assignmentID, err := parsePathID(r, "assignment_id")
@@ -921,7 +1067,7 @@ func (s *Server) buildSubmissionDetail(subID int64) (*SubmissionDetail, error) {
 		        q.max_score, q.reference_image_id, g.extracted_content_json,
 		        g.verifier_diff_json, g.checklist_state_json, g.cropped_diagram_path,
 		        g.ai_draft_score, g.final_score, g.needs_attention,
-		        g.attention_reason, g.feedback, g.teacher_adjusted
+		        g.attention_reason, g.feedback, g.teacher_adjusted, g.question_page_index
 		   FROM submission_question_grades g
 		   JOIN assignment_questions q ON q.id = g.question_id
 		  WHERE g.submission_id = ?
@@ -941,11 +1087,12 @@ func (s *Server) buildSubmissionDetail(subID int64) (*SubmissionDetail, error) {
 		var croppedPath sql.NullString
 		var finalScore sql.NullFloat64
 		var needsAttnInt, adjustedInt int
+		var pageIdx sql.NullInt64
 		if err := rows.Scan(
 			&g.ID, &g.QuestionID, &g.QuestionNo, &g.QuestionTitle, &g.CapabilityTier,
 			&g.MaxScore, &refID, &extractedRaw, &diffRaw, &checklistRaw, &croppedPath,
 			&g.AIDraftScore, &finalScore, &needsAttnInt,
-			&g.AttentionReason, &g.Feedback, &adjustedInt,
+			&g.AttentionReason, &g.Feedback, &adjustedInt, &pageIdx,
 		); err != nil {
 			return nil, err
 		}
@@ -971,6 +1118,10 @@ func (s *Server) buildSubmissionDetail(subID int64) (*SubmissionDetail, error) {
 		}
 		g.NeedsAttention = needsAttnInt != 0
 		g.TeacherAdjusted = adjustedInt != 0
+		if pageIdx.Valid {
+			v := int(pageIdx.Int64)
+			g.QuestionPageIndex = &v
+		}
 		d.QuestionGrades = append(d.QuestionGrades, g)
 	}
 	return &d, rows.Err()

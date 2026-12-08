@@ -3,6 +3,7 @@ import type {
   AnalyticsResponse,
   AssignmentDetail,
   AssignmentSummary,
+  GradeProgress,
   L3CheckItem,
   QuestionItem,
   QuestionPayload,
@@ -22,7 +23,11 @@ import {
   fetchAssignmentDetail,
   fetchAssignments,
   fetchCurrentUser,
+  fetchGradeProgress,
   fetchReviewQueue,
+  regradeGrade,
+  regradeAllAssignment,
+  regradeSubmission,
   fetchSettings,
   guestTeacher,
   reverseRubricImage,
@@ -31,6 +36,7 @@ import {
   testLlmConnection,
   testOcrConnection,
   triggerGrading,
+  updateAssignment,
   updateQuestion,
   uploadHomeworkImage,
 } from './api/client';
@@ -84,6 +90,14 @@ export default function App(): React.ReactElement {
   const [analytics, setAnalytics] = useState<AnalyticsResponse | null>(null);
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null);
   const [uploadLogs, setUploadLogs] = useState<UploadLogItem[]>([]);
+  // 上传进度：current/total 为第几份，percent 为整体百分比
+  const [uploadProgress, setUploadProgress] = useState<{
+    current: number;
+    total: number;
+    percent: number;
+  } | null>(null);
+  // 批量初评进度（后端 /grade-progress 轮询）
+  const [gradingProgress, setGradingProgress] = useState<GradeProgress | null>(null);
   const [busy, setBusy] = useState(false);
   const { toasts, notify } = useToasts();
 
@@ -214,6 +228,7 @@ export default function App(): React.ReactElement {
     title: string;
     course_name: string;
     total_score: number;
+    roster?: Array<{ student_no: string; student_name: string }>;
   }): Promise<boolean> => {
     setBusy(true);
     try {
@@ -225,6 +240,27 @@ export default function App(): React.ReactElement {
       await refreshActiveAssignment(created.id);
       notify('成功', 'success');
       setPage('rubric');
+      return true;
+    } catch {
+      notify('失败', 'error');
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpdateAssignment = async (
+    assignmentId: number,
+    payload: { title: string; course_name: string; total_score: number },
+  ): Promise<boolean> => {
+    setBusy(true);
+    try {
+      await updateAssignment(assignmentId, payload);
+      setAssignments(await fetchAssignments());
+      if (activeId === assignmentId) {
+        await refreshActiveAssignment(assignmentId);
+      }
+      notify('成功', 'success');
       return true;
     } catch {
       notify('失败', 'error');
@@ -289,6 +325,34 @@ export default function App(): React.ReactElement {
     }
   };
 
+  // 删除本题标准参考图（保留采分清单与其他配置）
+  const handleClearReferenceImage = async (question: QuestionItem) => {
+    if (!activeId) return;
+    setBusy(true);
+    try {
+      await updateQuestion(question.id, {
+        order_index: question.order_index,
+        question_no: question.question_no,
+        title: question.title,
+        capability_tier: question.capability_tier,
+        max_score: question.max_score,
+        reference_image_id: null,
+        diagram_as_scoring_point: question.diagram_as_scoring_point,
+        verifier_plugin: question.verifier_plugin,
+        verifier_params_json: question.verifier_params_json,
+        checklist_items_json: question.checklist_items_json,
+        custom_prompt: question.custom_prompt,
+        standard_answer: question.standard_answer,
+      });
+      await refreshActiveAssignment(activeId);
+      notify('成功', 'success');
+    } catch {
+      notify('失败', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleDeleteQuestion = async (questionId: number) => {
     if (!activeId) return;
     setBusy(true);
@@ -304,32 +368,25 @@ export default function App(): React.ReactElement {
     }
   };
 
-  const handleReverseRubric = async (question: QuestionItem, file: File) => {
+  const handleRegradeAll = async (): Promise<void> => {
     if (!activeId) return;
     setBusy(true);
     try {
-      const slim = await slimImageBeforeUpload(file, 2560);
-      const res = await reverseRubricImage(question.capability_tier, slim.file);
-      await updateQuestion(question.id, {
-        order_index: question.order_index,
-        question_no: question.question_no,
-        title: question.title,
-        capability_tier: question.capability_tier,
-        max_score: question.max_score,
-        reference_image_id: res.reference_image_id,
-        diagram_as_scoring_point: question.diagram_as_scoring_point,
-        standard_answer: question.standard_answer,
-        verifier_plugin: res.verifier_plugin ?? question.verifier_plugin,
-        verifier_params_json:
-          Object.keys(res.verifier_params || {}).length > 0
-            ? res.verifier_params
-            : question.verifier_params_json,
-        checklist_items_json:
-          res.checklist_items.length > 0 ? res.checklist_items : question.checklist_items_json,
-        custom_prompt: question.custom_prompt,
-      });
-      await refreshActiveAssignment(activeId);
-      notify('成功', 'success');
+      const res = await regradeAllAssignment(activeId);
+      const controller = new AbortController();
+      inflightAbortRef.current?.abort();
+      inflightAbortRef.current = controller;
+      const [d, q, a, list] = await Promise.all([
+        fetchAssignmentDetail(activeId, controller.signal),
+        fetchReviewQueue(activeId, controller.signal),
+        fetchAnalytics(activeId, controller.signal),
+        fetchAssignments(controller.signal),
+      ]);
+      setDetail(d);
+      setReviewQueue(q.items);
+      setAnalytics(a);
+      setAssignments(list);
+      notify(`AI 复测完成 ${res.regraded_count} 份`, 'success');
     } catch {
       notify('失败', 'error');
     } finally {
@@ -337,36 +394,20 @@ export default function App(): React.ReactElement {
     }
   };
 
-  const handleUploadHomework = async (
-    studentNo: string,
-    studentName: string,
-    files: File[],
-    autoGrade: boolean,
-  ): Promise<boolean> => {
-    if (files.length === 0 || !activeId) return false;
+  const handleRegradeGrade = async (subId: number, gradeId: number, pageIndex: number): Promise<boolean> => {
+    if (!activeId) return false;
     setBusy(true);
     try {
-      const assetIds: number[] = [];
-      const newLogs: UploadLogItem[] = [];
-      for (const f of files) {
-        const slim: SlimmedImageResult = await slimImageBeforeUpload(f, 2560);
-        const uploaded = await uploadHomeworkImage(slim.file);
-        assetIds.push(uploaded.asset_id);
-        const origMb = (slim.originalSize / 1024 / 1024).toFixed(2);
-        const slimKb = (slim.slimmedSize / 1024).toFixed(0);
-        newLogs.push({
-          id: ++uploadLogSeq,
-          name: f.name,
-          info: `${origMb}MB → ${slimKb}KB (${slim.mimeType}, 节省 ${slim.savedPercent})${uploaded.deduplicated ? ' · 已去重复用' : ''}`,
-        });
-      }
-      await createSubmission(activeId, studentNo, studentName, assetIds);
-      setUploadLogs((prev) => [...newLogs, ...prev]);
-      if (autoGrade) {
-        await triggerGrading(activeId);
-      }
-      await refreshActiveAssignment(activeId);
-      setAssignments(await fetchAssignments());
+      await regradeGrade(subId, gradeId, pageIndex);
+      const controller = new AbortController();
+      inflightAbortRef.current?.abort();
+      inflightAbortRef.current = controller;
+      const [d, q] = await Promise.all([
+        fetchAssignmentDetail(activeId, controller.signal),
+        fetchReviewQueue(activeId, controller.signal),
+      ]);
+      setDetail(d);
+      setReviewQueue(q.items);
       notify('成功', 'success');
       return true;
     } catch {
@@ -377,11 +418,148 @@ export default function App(): React.ReactElement {
     }
   };
 
+  // 一键 AI 复测（单份）：按最新题目要求重判当前学生的全部题目
+  const handleRegradeCurrent = async (): Promise<void> => {
+    if (!activeId || !currentSub) return;
+    setBusy(true);
+    try {
+      await regradeSubmission(currentSub.id);
+      const controller = new AbortController();
+      inflightAbortRef.current?.abort();
+      inflightAbortRef.current = controller;
+      const [d, q] = await Promise.all([
+        fetchAssignmentDetail(activeId, controller.signal),
+        fetchReviewQueue(activeId, controller.signal),
+      ]);
+      setDetail(d);
+      setReviewQueue(q.items);
+      notify('本份 AI 复测完成', 'success');
+    } catch {
+      notify('失败', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReverseRubric = async (
+    question: QuestionItem,
+    file: File,
+    overrides?: Partial<QuestionPayload>,
+  ) => {
+    if (!activeId) return;
+    setBusy(true);
+    try {
+      const slim = await slimImageBeforeUpload(file, 2560);
+      const capabilityTier = overrides?.capability_tier ?? question.capability_tier;
+      const res = await reverseRubricImage(capabilityTier, slim.file);
+      await updateQuestion(question.id, {
+        order_index: overrides?.order_index ?? question.order_index,
+        question_no: overrides?.question_no ?? question.question_no,
+        title: overrides?.title ?? question.title,
+        capability_tier: capabilityTier,
+        max_score: overrides?.max_score ?? question.max_score,
+        reference_image_id: res.reference_image_id,
+        diagram_as_scoring_point:
+          overrides?.diagram_as_scoring_point ?? question.diagram_as_scoring_point,
+        standard_answer: overrides?.standard_answer ?? question.standard_answer,
+        verifier_plugin: res.verifier_plugin ?? question.verifier_plugin,
+        verifier_params_json:
+          Object.keys(res.verifier_params || {}).length > 0
+            ? res.verifier_params
+            : question.verifier_params_json,
+        checklist_items_json:
+          res.checklist_items.length > 0 ? res.checklist_items : question.checklist_items_json,
+        custom_prompt: overrides?.custom_prompt ?? question.custom_prompt,
+      });
+      await refreshActiveAssignment(activeId);
+      notify('成功', 'success');
+    } catch {
+      notify('失败', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // 批量初评：边跑边轮询后端进度，前端展示进度条（含当前学生/题目）
+  const runGradingWithProgress = useCallback(async (aid: number) => {
+    setGradingProgress({
+      assignment_id: aid,
+      running: true,
+      total: 0,
+      processed: 0,
+      failed: 0,
+      current_student: '',
+      current_question: '',
+    });
+    const timer = window.setInterval(() => {
+      void fetchGradeProgress(aid)
+        .then((p) => setGradingProgress(p))
+        .catch(() => undefined);
+    }, 700);
+    try {
+      await triggerGrading(aid);
+    } finally {
+      window.clearInterval(timer);
+      const final = await fetchGradeProgress(aid).catch(() => null);
+      if (final) setGradingProgress(final);
+      window.setTimeout(() => setGradingProgress(null), 1200);
+    }
+  }, []);
+
+  const handleUploadHomework = async (
+    studentNo: string,
+    studentName: string,
+    files: File[],
+    autoGrade: boolean,
+  ): Promise<boolean> => {
+    if (files.length === 0 || !activeId) return false;
+    setBusy(true);
+    setUploadProgress({ current: 0, total: files.length, percent: 0 });
+    try {
+      const assetIds: number[] = [];
+      const newLogs: UploadLogItem[] = [];
+      for (const [i, f] of files.entries()) {
+        const slim: SlimmedImageResult = await slimImageBeforeUpload(f, 2560);
+        const uploaded = await uploadHomeworkImage(slim.file, (p) => {
+          setUploadProgress({
+            current: i + 1,
+            total: files.length,
+            percent: Math.round(((i + p / 100) / files.length) * 100),
+          });
+        });
+        assetIds.push(uploaded.asset_id);
+        const origMb = (slim.originalSize / 1024 / 1024).toFixed(2);
+        const slimKb = (slim.slimmedSize / 1024).toFixed(0);
+        newLogs.push({
+          id: ++uploadLogSeq,
+          name: f.name,
+          info: `${origMb}MB → ${slimKb}KB (${slim.mimeType}, 节省 ${slim.savedPercent})${uploaded.deduplicated ? ' · 已去重复用' : ''}`,
+        });
+      }
+      setUploadProgress({ current: files.length, total: files.length, percent: 100 });
+      await createSubmission(activeId, studentNo, studentName, assetIds);
+      setUploadLogs((prev) => [...newLogs, ...prev]);
+      if (autoGrade) {
+        await runGradingWithProgress(activeId);
+      }
+      await refreshActiveAssignment(activeId);
+      setAssignments(await fetchAssignments());
+      notify('成功', 'success');
+      return true;
+    } catch {
+      notify('失败', 'error');
+      return false;
+    } finally {
+      setBusy(false);
+      window.setTimeout(() => setUploadProgress(null), 800);
+    }
+  };
+
   const handleTriggerGrading = async () => {
     if (!activeId) return;
     setBusy(true);
     try {
-      await triggerGrading(activeId);
+      await runGradingWithProgress(activeId);
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
       notify('成功', 'success');
@@ -574,6 +752,7 @@ export default function App(): React.ReactElement {
               activeId={activeId}
               busy={busy}
               onCreateAssignment={handleCreateAssignment}
+              onUpdateAssignment={handleUpdateAssignment}
               onDeleteAssignment={handleDeleteAssignment}
               onOpenAssignment={handleOpenAssignment}
             />
@@ -589,6 +768,7 @@ export default function App(): React.ReactElement {
               onUpdateQuestion={handleUpdateQuestion}
               onDeleteQuestion={handleDeleteQuestion}
               onReverseRubric={handleReverseRubric}
+              onClearReferenceImage={handleClearReferenceImage}
               onGoOverview={() => setPage('overview')}
             />
           )}
@@ -598,6 +778,8 @@ export default function App(): React.ReactElement {
               detail={detail}
               submissions={reviewQueue}
               uploadLogs={uploadLogs}
+              uploadProgress={uploadProgress}
+              gradingProgress={gradingProgress}
               busy={busy}
               onUploadHomework={handleUploadHomework}
               onTriggerGrading={handleTriggerGrading}
@@ -628,6 +810,9 @@ export default function App(): React.ReactElement {
               teacherComment={teacherComment}
               onTeacherCommentChange={setTeacherComment}
               onConfirmCurrent={handleConfirmCurrent}
+              onRegradeGrade={handleRegradeGrade}
+              onRegradeAll={handleRegradeAll}
+              onRegradeCurrent={handleRegradeCurrent}
               busy={busy}
               onGoOverview={() => setPage('overview')}
               onGoUpload={() => setPage('upload')}

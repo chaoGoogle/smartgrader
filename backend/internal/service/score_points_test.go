@@ -1,0 +1,201 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"image/color"
+	"strings"
+	"testing"
+
+	"smartgrader/backend/internal/config"
+	"smartgrader/backend/internal/db"
+	"smartgrader/backend/internal/model"
+)
+
+func TestFindEvidenceSnippet(t *testing.T) {
+	text := "CISC 指令长度可变，程序规整\nRISC 采用精简指令集\n其余无关行"
+
+	// 1. 命中关键词 → 返回所在行
+	got := findEvidenceSnippet(text, []string{"精简"})
+	if !strings.Contains(got, "RISC 采用精简指令集") {
+		t.Fatalf("expected line with keyword, got %q", got)
+	}
+	// 2. 未命中 → 空串
+	if findEvidenceSnippet(text, []string{"硬布线"}) != "" {
+		t.Fatalf("expected empty evidence on miss")
+	}
+	// 3. 超长行 → 以命中点为中心截断并加省略号
+	long := strings.Repeat("字", 60) + "变长" + strings.Repeat("字", 60)
+	snip := findEvidenceSnippet(long, []string{"变长"})
+	if len([]rune(snip)) > 82 {
+		t.Fatalf("expected truncated snippet, got len=%d %q", len([]rune(snip)), snip)
+	}
+	if !strings.Contains(snip, "变长") || !strings.HasPrefix(snip, "…") {
+		t.Fatalf("expected centered ellipsis snippet, got %q", snip)
+	}
+}
+
+func TestAnnotateScorePointsL1Text(t *testing.T) {
+	q := &model.AssignmentQuestion{
+		ID: 1, QuestionNo: "第1题", Title: "CISC 与 RISC 对比",
+		CapabilityTier: model.TierL1Text, MaxScore: 20,
+	}
+	out := gradeOutcome{
+		Diff: map[string]any{
+			"relevance_passed":   true,
+			"matched_dimensions": []string{"指令长度", "控制器", "寄存器"},
+			"missed_dimensions":  []string{"访存方式"},
+		},
+	}
+	qText := "CISC 指令长度可变长，控制器以微程序实现\nRISC 寄存器较多"
+
+	annotateScorePoints(q, &out, qText)
+	raw, ok := out.Diff["score_points"].([]ScorePoint)
+	if !ok || len(raw) != 4 {
+		t.Fatalf("expected 4 score points, got %+v", out.Diff["score_points"])
+	}
+	byLabel := map[string]ScorePoint{}
+	for _, sp := range raw {
+		byLabel[sp.Label] = sp
+	}
+	if sp := byLabel["指令长度"]; sp.Status != ScorePointHit ||
+		!strings.Contains(sp.Evidence, "可变长") || sp.Points != 5 {
+		t.Fatalf("unexpected 指令长度 point: %+v", sp)
+	}
+	if sp := byLabel["寄存器"]; sp.Status != ScorePointHit || sp.Evidence == "" {
+		t.Fatalf("expected 寄存器 hit with evidence: %+v", sp)
+	}
+	if sp := byLabel["访存方式"]; sp.Status != ScorePointMiss || sp.Evidence != "" ||
+		!strings.Contains(sp.Note, "load") {
+		t.Fatalf("unexpected 访存方式 miss point: %+v", sp)
+	}
+}
+
+func TestAnnotateScorePointsL2AndL3(t *testing.T) {
+	// L2：逐轮步骤 + 符号/乘积结论
+	l2q := &model.AssignmentQuestion{ID: 2, CapabilityTier: model.TierL2BinaryVertical, MaxScore: 30}
+	l2out := gradeOutcome{Diff: map[string]any{
+		"step_diffs": []any{
+			map[string]any{
+				"step": float64(1), "operation": "+X", "status": "exact_match",
+				"deducted_points": float64(0), "student_shifted_p": "0011", "student_shifted_q": "1110",
+				"expected_shifted_p": "0011", "expected_shifted_q": "1110", "note": "",
+			},
+			map[string]any{
+				"step": float64(2), "operation": "+0", "status": "independent_error",
+				"deducted_points": float64(2), "student_shifted_p": "0111", "student_shifted_q": "1111",
+				"expected_shifted_p": "0111", "expected_shifted_q": "1110", "note": "低位错位",
+			},
+		},
+		"sign_check": map[string]any{
+			"status": "exact_match", "actual": "0", "expected_standard": "0", "message": "符号位正确",
+		},
+	}}
+	annotateScorePoints(l2q, &l2out, "竖式转写")
+	l2points := l2out.Diff["score_points"].([]ScorePoint)
+	if len(l2points) != 3 {
+		t.Fatalf("expected 3 L2 score points, got %+v", l2points)
+	}
+	if l2points[1].Status != ScorePointMiss || l2points[1].Points != 2 ||
+		!strings.Contains(l2points[1].Note, "低位错位") {
+		t.Fatalf("unexpected L2 step point: %+v", l2points[1])
+	}
+
+	// L3：核查清单 → checked 记 hit，其余记 manual 待人工
+	l3q := &model.AssignmentQuestion{ID: 3, CapabilityTier: model.TierL3CircuitDrawing, MaxScore: 25}
+	checkedTrue, checkedFalse := true, false
+	l3out := gradeOutcome{ChecklistState: []model.ChecklistItem{
+		{ID: "c1", Label: "芯片数量与规格", Points: 5, Checked: &checkedTrue, Reason: "AI 已检出"},
+		{ID: "c3", Label: "4 组 /CS 片选连线", Points: 5, Checked: &checkedFalse, Reason: "请目视核查"},
+	}}
+	annotateScorePoints(l3q, &l3out, "8片16K")
+	l3points := l3out.Diff["score_points"].([]ScorePoint)
+	if len(l3points) != 2 || l3points[0].Status != ScorePointHit || l3points[1].Status != ScorePointManual {
+		t.Fatalf("unexpected L3 score points: %+v", l3points)
+	}
+}
+
+// TestRegradeSubmissionSingleCopy 验证单份一键 AI 复测：按最新题目要求重判并提交得分点明细。
+func TestRegradeSubmissionSingleCopy(t *testing.T) {
+	ctx := context.Background()
+	conn, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer conn.Close()
+
+	storageDir := t.TempDir()
+	pngBytes := makeTestPNG(t, 200, 200, color.RGBA{R: 240, G: 240, B: 240, A: 255})
+	asset, _, err := IngestImage(conn, 1, storageDir, pngBytes, "sub_page.png", 10*1024*1024)
+	if err != nil {
+		t.Fatalf("ingest image: %v", err)
+	}
+
+	res, err := conn.Exec(
+		`INSERT INTO assignments (title, course_name, total_score) VALUES (?, ?, ?)`,
+		"复测作业", "计算机组成原理", 20.0,
+	)
+	if err != nil {
+		t.Fatalf("insert assignment: %v", err)
+	}
+	assignmentID, _ := res.LastInsertId()
+
+	// 单题 L1 简答：带采分清单与标准答案
+	checklistJSON, _ := json.Marshal([]model.ChecklistItem{
+		{ID: "t1", Label: "指令复杂度与字长", Desc: "CISC 复杂变长 vs RISC 精简定长", Points: 10, Mode: "l1_semantic"},
+	})
+	if _, err := conn.Exec(
+		`INSERT INTO assignment_questions (
+			assignment_id, order_index, question_no, title, capability_tier,
+			max_score, diagram_as_scoring_point, verifier_plugin, verifier_params_json,
+			checklist_items_json, custom_prompt, standard_answer
+		) VALUES (?, 1, '第1题', 'CISC 与 RISC 对比', ?, 20, 0, NULL, '{}', ?, '', 'CISC 变长、微程序；RISC 定长、硬布线')`,
+		assignmentID, model.TierL1Text, string(checklistJSON),
+	); err != nil {
+		t.Fatalf("insert question: %v", err)
+	}
+
+	pagesJSON, _ := json.Marshal([]int64{asset.ID})
+	subRes, err := conn.Exec(
+		`INSERT INTO submissions (assignment_id, student_no, student_name, page_image_ids_json)
+		 VALUES (?, '202601', '张小明', ?)`,
+		assignmentID, string(pagesJSON),
+	)
+	if err != nil {
+		t.Fatalf("insert submission: %v", err)
+	}
+	subID, _ := subRes.LastInsertId()
+
+	cfg := config.Load()
+	cfg.StorageDir = storageDir
+	// 不可达端点强制罐头转写，复测结果不依赖本机 LM Studio。
+	cfg.LLMAPIBaseURL = "http://127.0.0.1:59999/v1"
+
+	// 先批量初评建立基线
+	if _, err := GradeAssignmentConcurrently(ctx, conn, cfg, storageDir, assignmentID, nil, nil, nil); err != nil {
+		t.Fatalf("grade: %v", err)
+	}
+
+	// 单份一键复测：应成功重判且得分记录仍存在
+	if err := RegradeSubmission(ctx, conn, cfg, storageDir, subID, nil); err != nil {
+		t.Fatalf("RegradeSubmission: %v", err)
+	}
+	var diffRaw string
+	if err := conn.QueryRow(
+		`SELECT verifier_diff_json FROM submission_question_grades WHERE submission_id = ?`, subID,
+	).Scan(&diffRaw); err != nil {
+		t.Fatalf("query grade diff: %v", err)
+	}
+	var diff map[string]any
+	if err := json.Unmarshal([]byte(diffRaw), &diff); err != nil {
+		t.Fatalf("unmarshal diff: %v", err)
+	}
+	if _, ok := diff["score_points"]; !ok {
+		t.Fatalf("expected score_points in verifier_diff_json after regrade, got %s", diffRaw)
+	}
+
+	// 不存在的提交应报错
+	if err := RegradeSubmission(ctx, conn, cfg, storageDir, 9999, nil); err == nil {
+		t.Fatalf("expected error for missing submission")
+	}
+}

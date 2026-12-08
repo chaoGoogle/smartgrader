@@ -96,7 +96,7 @@ func NewLLMClient(cfg LLMConfig, httpClient *http.Client) *LLMClient {
 const l1RefineSystemPrompt = "你是高校《计算机组成原理》课程的 L1 语义初评助手。根据题目、满分值与" +
 	"学生作答文本做语义判分：逐维度判断作答是否命中采分点（语义命中即可，不要求逐字关键词），" +
 	"给出 0 到满分的总分与供教师复核的中文反馈。" +
-	`只输出一个 JSON 对象：{"score": 数值, "feedback": 字符串, "matched_dimensions": [字符串], "missed_dimensions": [字符串], "uncertain": 布尔}。`
+	`只输出一个 JSON 对象：{"score": 数值, "feedback": 字符串, "matched_dimensions": [字符串], "missed_dimensions": [字符串], "uncertain": 布尔, "relevant": 布尔}。`
 
 var jsonFenceRe = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
 
@@ -117,8 +117,19 @@ func extractJSONObject(content string) (map[string]any, error) {
 	return parsed, nil
 }
 
+// llmRefineResult 是 LLM 语义精修结果：精修分数、反馈、降级/相关性标记，
+// 以及模型给出的命中/漏掉维度（覆盖基准关键词判定，驱动得分点明细）。
+type llmRefineResult struct {
+	Score    float64
+	Feedback string
+	Degraded bool
+	Relevant bool
+	Matched  []string
+	Missed   []string
+}
+
 // RefineL1Text refines an L1 text question's baseline score and feedback via the configured LLM.
-// On any error in local mode, it gracefully degrades to (baseScore, baseFeedback, true).
+// On any error in local mode, it gracefully degrades to the baseline (Degraded=true).
 func (c *LLMClient) RefineL1Text(
 	ctx context.Context,
 	questionTitle string,
@@ -128,9 +139,9 @@ func (c *LLMClient) RefineL1Text(
 	baseScore float64,
 	maxScore float64,
 	baseFeedback string,
-) (float64, string, bool) {
+) llmRefineResult {
 	if c == nil {
-		return baseScore, baseFeedback, false
+		return llmRefineResult{Score: baseScore, Feedback: baseFeedback, Relevant: true}
 	}
 
 	customSection := ""
@@ -158,24 +169,24 @@ func (c *LLMClient) RefineL1Text(
 
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return baseScore, baseFeedback, true
+		return llmRefineResult{Score: baseScore, Feedback: baseFeedback, Degraded: true}
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Config.EndpointURL(), bytes.NewReader(bodyBytes))
 	if err != nil {
-		return baseScore, baseFeedback, true
+		return llmRefineResult{Score: baseScore, Feedback: baseFeedback, Degraded: true}
 	}
 	req.Header = c.Config.BuildHeaders()
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return baseScore, baseFeedback, true
+		return llmRefineResult{Score: baseScore, Feedback: baseFeedback, Degraded: true}
 	}
 	defer resp.Body.Close()
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return baseScore, baseFeedback, true
+		return llmRefineResult{Score: baseScore, Feedback: baseFeedback, Degraded: true}
 	}
 
 	var chatResp struct {
@@ -186,15 +197,19 @@ func (c *LLMClient) RefineL1Text(
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(respBytes, &chatResp); err != nil || len(chatResp.Choices) == 0 {
-		return baseScore, baseFeedback, true
+		return llmRefineResult{Score: baseScore, Feedback: baseFeedback, Degraded: true}
 	}
 
 	content := extractOpenAIMessageText(chatResp.Choices[0].Message.Content)
 	parsed, err := extractJSONObject(content)
 	if err != nil {
-		return baseScore, baseFeedback, true
+		return llmRefineResult{Score: baseScore, Feedback: baseFeedback, Degraded: true}
 	}
 
+	relevant := true
+	if v, ok := parsed["relevant"].(bool); ok {
+		relevant = v
+	}
 	score := baseScore
 	if rawScore, exists := parsed["score"]; exists && rawScore != nil {
 		s := safeFloat(rawScore, baseScore)
@@ -213,7 +228,13 @@ func (c *LLMClient) RefineL1Text(
 		feedback = strings.TrimSpace(fb)
 	}
 
-	return score, feedback, false
+	return llmRefineResult{
+		Score:    score,
+		Feedback: feedback,
+		Relevant: relevant,
+		Matched:  asStringSlice(parsed["matched_dimensions"]),
+		Missed:   asStringSlice(parsed["missed_dimensions"]),
+	}
 }
 
 // HealthCheck probes GET {base}/models for OpenAI-compatible LLM readiness.

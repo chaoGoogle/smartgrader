@@ -153,6 +153,7 @@ type SubmissionQuestionGrade struct {
 	AttentionReason    string          `json:"attention_reason"`
 	Feedback           string          `json:"feedback"`
 	TeacherAdjusted    bool            `json:"teacher_adjusted"`
+	QuestionPageIndex  *int            `json:"question_page_index,omitempty"`
 }
 
 // VerifierPluginMeta describes a registered deterministic verifier plugin.

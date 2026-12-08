@@ -101,7 +101,7 @@ export interface L2StepDiff {
   expected_shifted_q: string;
   student_shifted_p: string;
   student_shifted_q: string;
-  status: 'exact_match' | 'carry_over_exempt' | 'independent_error' | 'missing';
+  status: 'exact_match' | 'carry_over_exempt' | 'independent_error' | 'missing' | 'ocr_uncertain';
   mismatch_indices: number[];
   deducted_points: number;
   note: string;
@@ -118,6 +118,20 @@ export interface L3CheckItem {
   reason: string;
 }
 
+export type ScorePointStatus = 'hit' | 'miss' | 'partial' | 'manual';
+
+/**
+ * 得分点明细：AI 判分依据、对应分值与 OCR 原文证据摘录。
+ * 复核台据此在 OCR 原文中颜色加重「得分的地方」，供教师人工核对得分是否正确。
+ */
+export interface ScorePoint {
+  label: string;
+  points: number;
+  status: ScorePointStatus;
+  evidence?: string;
+  note?: string;
+}
+
 export interface SubmissionQuestionGrade {
   id: number;
   question_id: number;
@@ -127,7 +141,15 @@ export interface SubmissionQuestionGrade {
   max_score: number;
   reference_image_url: string | null;
   extracted_content_json: { ocr_text?: string };
-  verifier_diff_json: { step_diffs?: L2StepDiff[]; summary?: string };
+  verifier_diff_json: {
+    step_diffs?: L2StepDiff[];
+    summary?: string;
+    matched_dimensions?: string[];
+    missed_dimensions?: string[];
+    relevance_passed?: boolean;
+    score_points?: ScorePoint[];
+    [key: string]: unknown;
+  };
   checklist_state_json: L3CheckItem[];
   cropped_diagram_url: string | null;
   ai_draft_score: number;
@@ -136,6 +158,7 @@ export interface SubmissionQuestionGrade {
   attention_reason: string;
   feedback: string;
   teacher_adjusted: boolean;
+  question_page_index?: number | null;
 }
 
 export interface SubmissionDetail {
@@ -272,7 +295,14 @@ export function fetchReviewQueue(
 }
 
 /** 上传已瘦身的学生手写照片（服务端执行 SHA-256 去重与 pyvips 三档派生）。 */
-export async function uploadHomeworkImage(file: File): Promise<{
+/**
+ * 上传学生答卷图片。
+ * 用 XMLHttpRequest 而非 fetch：只有 XHR 能拿到 upload.onprogress，用于上传进度条。
+ */
+export function uploadHomeworkImage(
+  file: File,
+  onProgress?: (percent: number) => void,
+): Promise<{
   asset_id: number;
   deduplicated: boolean;
   saved_ratio: number;
@@ -280,9 +310,61 @@ export async function uploadHomeworkImage(file: File): Promise<{
   height: number;
   preview_url: string;
 }> {
-  const fd = new FormData();
-  fd.append('file', file);
-  return requestJson('/api/images/upload', { method: 'POST', body: fd });
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/images/upload');
+    xhr.withCredentials = true;
+    xhr.upload.onprogress = (ev) => {
+      if (onProgress && ev.lengthComputable && ev.total > 0) {
+        onProgress(Math.round((ev.loaded / ev.total) * 100));
+      }
+    };
+    xhr.onload = () => {
+      const text = xhr.responseText || '';
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(text));
+        } catch {
+          reject(new Error('解析上传响应失败'));
+        }
+        return;
+      }
+      if (xhr.status === 401) {
+        onUnauthorizedCb?.();
+      }
+      let message = text || `HTTP ${xhr.status}`;
+      try {
+        const parsed = JSON.parse(text) as { detail?: unknown };
+        if (typeof parsed.detail === 'string' && parsed.detail) message = parsed.detail;
+      } catch {
+        // 非 JSON 响应保持原文本
+      }
+      reject(new Error(message));
+    };
+    xhr.onerror = () => reject(new Error('上传请求失败，请检查网络'));
+    xhr.ontimeout = () => reject(new Error('上传超时，请重试'));
+    const fd = new FormData();
+    fd.append('file', file);
+    xhr.send(fd);
+  });
+}
+
+/** 批量初评实时进度（前端进度条轮询）。 */
+export interface GradeProgress {
+  assignment_id: number;
+  running: boolean;
+  total: number;
+  processed: number;
+  failed: number;
+  current_student: string;
+  current_question: string;
+}
+
+export function fetchGradeProgress(
+  assignmentId: number,
+  signal?: AbortSignal,
+): Promise<GradeProgress> {
+  return requestJson(`/api/assignments/${assignmentId}/grade-progress`, { signal });
 }
 
 /** 为学生创建提交并绑定图片资产。 */
@@ -401,6 +483,25 @@ export interface ConnectionProbe {
 }
 
 /** 测试 OCR 服务接口连通性。 */
+/** 逐题作答页绑定改判：用指定页图重新 OCR 并重判单题分数。 */
+export function regradeGrade(submissionId: number, gradeId: number, pageIndex: number): Promise<SubmissionDetail> {
+  return requestJson(`/api/submissions/${submissionId}/grades/${gradeId}/regrade`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ page_index: pageIndex }),
+  });
+}
+
+/** 一键 AI 复测：按最新题目要求重判整任务全部提交。 */
+export function regradeAllAssignment(assignmentId: number): Promise<{ regraded_count: number; summary: AssignmentSummary }> {
+  return requestJson(`/api/assignments/${assignmentId}/regrade`, { method: 'POST' });
+}
+
+/** 一键 AI 复测（单份）：按最新题目要求重新 OCR 并重判该份全部题目。 */
+export function regradeSubmission(submissionId: number): Promise<SubmissionDetail> {
+  return requestJson(`/api/submissions/${submissionId}/regrade`, { method: 'POST' });
+}
+
 export function testOcrConnection(): Promise<ConnectionProbe> {
   return requestJson('/api/settings/test-ocr', { method: 'POST' });
 }

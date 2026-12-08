@@ -205,3 +205,51 @@ func TestCacheDirectMapVerifier(t *testing.T) {
 		t.Fatalf("expected score=19.0, got %v", carryRes["total_score"])
 	}
 }
+
+// OCR 丢失一行不应整题扣分：缺失轮次在 assume_missing_is_ocr_uncertain=true 时不扣分，但转人工确认。
+func TestSignMagMulOCRLostStepDoesNotZero(t *testing.T) {
+	base := map[string]any{
+		"x": "+0.1101",
+		"y": "+0.1011",
+		"steps": []map[string]any{
+			{"step": 1, "operation": "+X", "shifted_partial_product": "000110", "shifted_multiplier_low": "1101"},
+			{"step": 2, "operation": "+X", "shifted_partial_product": "001001", "shifted_multiplier_low": "1110"},
+			{"step": 3, "operation": "+0", "shifted_partial_product": "000100", "shifted_multiplier_low": "1111"},
+			// 第 4 轮 OCR 未识别，故意缺失
+		},
+		"final_sign_bit": "0",
+		"final_product":  "+0.10001111",
+	}
+
+	strict, err := Verify("sign_mag_mul", cloneParams(base))
+	if err != nil {
+		t.Fatalf("strict verify error: %v", err)
+	}
+	if strict["suggested_score"].(float64) != 26.0 {
+		t.Fatalf("strict missing step should deduct 4, got %v", strict["suggested_score"])
+	}
+
+	params := cloneParams(base)
+	params["assume_missing_is_ocr_uncertain"] = true
+	lenient, err := Verify("sign_mag_mul", params)
+	if err != nil {
+		t.Fatalf("lenient verify error: %v", err)
+	}
+	if lenient["total_ocr_uncertain"].(float64) != 1 {
+		t.Fatalf("expected 1 ocr_uncertain step, got %v", lenient["total_ocr_uncertain"])
+	}
+	if lenient["suggested_score"].(float64) != 30.0 {
+		t.Fatalf("ocr-lost step must not deduct, got %v", lenient["suggested_score"])
+	}
+	if lenient["needs_attention"] != true {
+		t.Fatalf("ocr-lost step must require human review")
+	}
+}
+
+func cloneParams(src map[string]any) map[string]any {
+	out := make(map[string]any, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}

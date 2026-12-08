@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
-import { Button, Card, Checkbox, Empty, Input, Table, Tag, Upload } from 'antd';
+import { Button, Card, Checkbox, Empty, Input, Progress, Table, Tag, Upload } from 'antd';
 import { InboxOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
-import { AssignmentDetail, SubmissionDetail } from '../api/client';
+import { AssignmentDetail, GradeProgress, SubmissionDetail } from '../api/client';
 import { EmptyState } from '../components/EmptyState';
 import { UploadLogItem } from '../types';
 
@@ -12,6 +12,8 @@ interface UploadPageProps {
   detail: AssignmentDetail | null;
   submissions: SubmissionDetail[];
   uploadLogs: UploadLogItem[];
+  uploadProgress: { current: number; total: number; percent: number } | null;
+  gradingProgress: GradeProgress | null;
   busy: boolean;
   onUploadHomework: (
     studentNo: string,
@@ -29,6 +31,8 @@ export function UploadPage({
   detail,
   submissions,
   uploadLogs,
+  uploadProgress,
+  gradingProgress,
   busy,
   onUploadHomework,
   onTriggerGrading,
@@ -176,6 +180,18 @@ export function UploadPage({
           </Checkbox>
         </div>
 
+        {uploadProgress && (
+          <div className="mt-4">
+            <Progress
+              percent={uploadProgress.percent}
+              status={uploadProgress.percent >= 100 ? 'success' : 'active'}
+            />
+            <p className="mt-1 text-center text-xs text-slate-500">
+              正在上传第 {uploadProgress.current} / {uploadProgress.total} 张
+            </p>
+          </div>
+        )}
+
         {localError && <p className="mt-3 text-center text-sm font-medium text-rose-600">{localError}</p>}
       </Card>
 
@@ -240,6 +256,32 @@ export function UploadPage({
           </Button>
         }
       >
+        {gradingProgress?.running && (
+          <div className="border-b border-slate-200 px-5 py-3">
+            <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-sm text-slate-700">
+              <span>
+                正在初评：
+                <strong className="text-slate-900">
+                  {gradingProgress.processed} / {gradingProgress.total || '…'}
+                </strong>{' '}
+                份
+              </span>
+              <span className="text-xs text-slate-500">
+                {gradingProgress.current_student || '准备中'}
+                {gradingProgress.current_question ? ` · ${gradingProgress.current_question}` : ''}
+              </span>
+            </div>
+            <Progress
+              percent={
+                gradingProgress.total > 0
+                  ? Math.round((gradingProgress.processed / gradingProgress.total) * 100)
+                  : 0
+              }
+              status="active"
+              showInfo={false}
+            />
+          </div>
+        )}
         {submissions.length === 0 ? (
           <div className="px-6 py-10">
             <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂未收到学生答卷，请在上方填写学生信息并上传图片。" />

@@ -292,7 +292,7 @@ func TestLLMClientMockAndLocalAndFallback(t *testing.T) {
 			"choices": []map[string]any{
 				{
 					"message": map[string]any{
-						"content": "```json\n{\"score\": 18.5, \"feedback\": \"语义覆盖完整，仅寄存器略简略\"}\n```",
+						"content": "```json\n{\"score\": 18.5, \"feedback\": \"语义覆盖完整，仅寄存器略简略\", \"matched_dimensions\": [\"指令长度\", \"控制器\"], \"missed_dimensions\": [\"寄存器\"]}\n```",
 					},
 				},
 			},
@@ -310,12 +310,16 @@ func TestLLMClientMockAndLocalAndFallback(t *testing.T) {
 		t.Fatalf("expected local LLM health check ok=true")
 	}
 
-	score, fb, degraded := localLLM.RefineL1Text(ctx, "CISC vs RISC", "重点核查硬布线控制器", "", "RISC采用硬布线", 15.0, 20.0, "基准反馈")
-	if degraded {
+	res := localLLM.RefineL1Text(ctx, "CISC vs RISC", "重点核查硬布线控制器", "", "RISC采用硬布线", 15.0, 20.0, "基准反馈")
+	if res.Degraded {
 		t.Fatalf("expected degraded=false on valid response")
 	}
-	if score != 18.5 || !strings.Contains(fb, "语义覆盖完整") {
-		t.Fatalf("unexpected refined result: score=%v fb=%q", score, fb)
+	if res.Score != 18.5 || !strings.Contains(res.Feedback, "语义覆盖完整") {
+		t.Fatalf("unexpected refined result: score=%v fb=%q", res.Score, res.Feedback)
+	}
+	// LLM 语义命中/漏掉维度应透传，驱动得分点明细
+	if len(res.Matched) != 2 || res.Matched[0] != "指令长度" || len(res.Missed) != 1 || res.Missed[0] != "寄存器" {
+		t.Fatalf("unexpected matched/missed dimensions: %+v / %+v", res.Matched, res.Missed)
 	}
 	if !strings.Contains(capturedPrompt, "重点核查硬布线控制器") {
 		t.Fatalf("expected custom_prompt to be forwarded in user prompt, got %q", capturedPrompt)
@@ -323,9 +327,9 @@ func TestLLMClientMockAndLocalAndFallback(t *testing.T) {
 
 	// 3. Fallback on server error
 	force500 = true
-	score, fb, degraded = localLLM.RefineL1Text(ctx, "CISC vs RISC", "", "", "RISC", 14.0, 20.0, "基准反馈")
-	if !degraded || score != 14.0 || fb != "基准反馈" {
-		t.Fatalf("expected graceful degradation to baseline, got score=%v fb=%q degraded=%v", score, fb, degraded)
+	res = localLLM.RefineL1Text(ctx, "CISC vs RISC", "", "", "RISC", 14.0, 20.0, "基准反馈")
+	if !res.Degraded || res.Score != 14.0 || res.Feedback != "基准反馈" {
+		t.Fatalf("expected graceful degradation to baseline, got score=%v fb=%q degraded=%v", res.Score, res.Feedback, res.Degraded)
 	}
 }
 
@@ -397,6 +401,8 @@ func TestGradeAssignmentConcurrentlyAndExcelExport(t *testing.T) {
 
 	cfg := config.Load()
 	cfg.StorageDir = storageDir
+	// 不可达端点强制罐头转写，判分结果不依赖本机 LM Studio。
+	cfg.LLMAPIBaseURL = "http://127.0.0.1:59999/v1"
 
 	graded, err := GradeAssignmentConcurrently(ctx, conn, cfg, storageDir, assignmentID, nil, nil, nil)
 	if err != nil {

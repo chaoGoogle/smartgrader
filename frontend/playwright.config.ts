@@ -46,10 +46,13 @@ export default defineConfig({
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
       env: {
-        // 独立 e2e 数据库与存储目录：不污染开发库；Mock 模式离线可跑全流程
+        // 独立 e2e 数据库与存储目录：不污染开发库
         PORT: '8000',
         SMARTGRADER_DATABASE_URL: 'sqlite:///./data/e2e.db',
         SMARTGRADER_STORAGE_DIR: './data/e2e-storage',
+        // 指向无监听端口：OCR/LLM 立即连接失败→回罐头转写与基准分，
+        // 避免 E2E 依赖本机 LM Studio 或被真实推理拖慢而超时。
+        LLM_API_BASE_URL: 'http://127.0.0.1:65535/v1',
         JWT_SECRET_KEY: 'e2e-fixed-secret-key',
       },
     },

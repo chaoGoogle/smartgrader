@@ -34,10 +34,11 @@ test('设置页:管理员带空格地址保存后规范化回显;普通教师为
   const isAdmin = await aside.getByText('系统管理员').isVisible();
   if (isAdmin) {
     // 带首尾空格的地址 → 后端 validate_outbound_url strip 后持久化 → 受控输入框回显规范地址
-    await urlInput.fill('  http://127.0.0.1:9000/v1  ');
+    // 用无监听端口：保存只做 URL 规范化校验，后续用例判分时也能立即失败回退，避免真实推理拖慢 E2E
+    await urlInput.fill('  http://127.0.0.1:65534/v1  ');
     await page.getByRole('button', { name: '保存配置' }).click();
     await expect(page.getByRole('status').first()).toHaveText('成功');
-    await expect(urlInput).toHaveValue('http://127.0.0.1:9000/v1');
+    await expect(urlInput).toHaveValue('http://127.0.0.1:65534/v1');
   } else {
     // 普通教师:只读横幅 + 保存按钮禁用
     await expect(page.getByText('当前为普通教师只读视图')).toBeVisible();

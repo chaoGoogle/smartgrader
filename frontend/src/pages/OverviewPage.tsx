@@ -16,7 +16,12 @@ interface OverviewPageProps {
     title: string;
     course_name: string;
     total_score: number;
+    roster?: Array<{ student_no: string; student_name: string }>;
   }) => Promise<boolean>;
+  onUpdateAssignment: (
+    assignmentId: number,
+    payload: { title: string; course_name: string; total_score: number },
+  ) => Promise<boolean>;
   onDeleteAssignment: (assignmentId: number, title: string) => Promise<void>;
   onOpenAssignment: (assignmentId: number, targetPage: PageId) => Promise<void>;
 }
@@ -33,16 +38,19 @@ export function OverviewPage({
   activeId,
   busy,
   onCreateAssignment,
+  onUpdateAssignment,
   onDeleteAssignment,
   onOpenAssignment,
 }: OverviewPageProps): React.ReactElement {
   const [modalOpen, setModalOpen] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
   const [title, setTitle] = useState('');
   const [courseSelect, setCourseSelect] = useState<string | undefined>(undefined);
   const [courseCustom, setCourseCustom] = useState('');
   const [scoreSelect, setScoreSelect] = useState<number | typeof CUSTOM>(100);
   const [scoreCustom, setScoreCustom] = useState<number | null>(100);
   const [formError, setFormError] = useState('');
+  const [rosterText, setRosterText] = useState('');
 
   const kpis = useMemo(() => {
     const submitted = assignments.reduce((acc, a) => acc + a.submitted_count, 0);
@@ -62,10 +70,47 @@ export function OverviewPage({
 
   const closeModal = () => {
     setModalOpen(false);
+    setEditingId(null);
     setFormError('');
+    setTitle('');
+    setCourseSelect(undefined);
+    setCourseCustom('');
+    setScoreSelect(100);
+    setScoreCustom(100);
   };
 
-  const handleSubmitCreate = async () => {
+  const openCreate = () => {
+    closeModal();
+    setModalOpen(true);
+  };
+
+  // 编辑现有任务：把已有标题/课程/满分回填到同一弹窗
+  const openEdit = (a: AssignmentSummary) => {
+    setEditingId(a.id);
+    setTitle(a.title);
+    const known = courseOptions.find((o) => o.value === a.course_name.trim());
+    if (known) {
+      setCourseSelect(a.course_name.trim());
+      setCourseCustom('');
+    } else if (a.course_name.trim()) {
+      setCourseSelect(CUSTOM);
+      setCourseCustom(a.course_name.trim());
+    } else {
+      setCourseSelect(undefined);
+      setCourseCustom('');
+    }
+    const presetScore = [100, 50, 20, 10].includes(a.total_score);
+    if (presetScore) {
+      setScoreSelect(a.total_score);
+    } else {
+      setScoreSelect(CUSTOM);
+      setScoreCustom(a.total_score);
+    }
+    setFormError('');
+    setModalOpen(true);
+  };
+
+  const handleSubmit = async () => {
     const cleanedTitle = title.trim();
     const cleanedCourse =
       (courseSelect === CUSTOM ? courseCustom.trim() : (courseSelect ?? '').trim()) || '未分类课程';
@@ -79,17 +124,26 @@ export function OverviewPage({
       return;
     }
     setFormError('');
-    const ok = await onCreateAssignment({
+    const roster = rosterText
+      .split(/\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => {
+        const [no, name] = line.split(/[,，	]/).map((x) => x.trim());
+        return { student_no: no, student_name: name || no };
+      })
+      .filter((r) => r.student_no);
+    const payload = {
       title: cleanedTitle,
       course_name: cleanedCourse,
       total_score: score,
-    });
+      roster_json: roster,
+    };
+    const ok =
+      editingId !== null
+        ? await onUpdateAssignment(editingId, payload)
+        : await onCreateAssignment(payload);
     if (ok) {
-      setTitle('');
-      setCourseSelect(undefined);
-      setCourseCustom('');
-      setScoreSelect(100);
-      setScoreCustom(100);
       closeModal();
     }
   };
@@ -138,6 +192,9 @@ export function OverviewPage({
       align: 'right',
       render: (_v, a) => (
         <div className="flex items-center justify-end gap-2">
+          <Button size="small" disabled={busy} onClick={() => openEdit(a)}>
+            编辑
+          </Button>
           <Button size="small" onClick={() => void onOpenAssignment(a.id, 'rubric')}>
             配置题目
           </Button>
@@ -179,7 +236,7 @@ export function OverviewPage({
           </div>
         }
         extra={
-          <Button type="primary" disabled={busy} onClick={() => setModalOpen(true)}>
+          <Button type="primary" disabled={busy} onClick={openCreate}>
             + 新建任务
           </Button>
         }
@@ -187,7 +244,7 @@ export function OverviewPage({
         {assignments.length === 0 ? (
           <div className="px-6 py-12 text-center">
             <Empty description="暂无作业任务，点击「+ 新建任务」开始使用" />
-            <Button type="primary" className="mt-4" onClick={() => setModalOpen(true)}>
+            <Button type="primary" className="mt-4" onClick={openCreate}>
               + 新建任务
             </Button>
           </div>
@@ -207,10 +264,10 @@ export function OverviewPage({
       {/* 新建任务模态框 */}
       <Modal
         open={modalOpen}
-        title="新建作业任务"
+        title={editingId !== null ? '编辑作业任务' : '新建作业任务'}
         onCancel={closeModal}
-        onOk={() => void handleSubmitCreate()}
-        okText="创建任务"
+        onOk={() => void handleSubmit()}
+        okText={editingId !== null ? '保存修改' : '创建任务'}
         cancelText="取消"
         confirmLoading={busy}
         destroyOnClose
@@ -262,6 +319,16 @@ export function OverviewPage({
                 aria-label="自定义满分"
               />
             )}
+          </Form.Item>
+          <Form.Item
+            label="学生名单（选填导入，每行：学号,姓名）"
+          >
+            <Input.TextArea
+              rows={4}
+              value={rosterText}
+              onChange={(e) => setRosterText(e.target.value)}
+              placeholder={"202601,张小明\n202602,王雨桐"}
+            />
           </Form.Item>
           {formError && <p className="text-sm text-rose-600">{formError}</p>}
         </Form>

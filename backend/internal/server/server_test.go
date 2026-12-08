@@ -36,7 +36,8 @@ func newTestServer(t *testing.T) *Server {
 		MaxUploadMB:                10,
 		MaxImagePixels:             40_000_000,
 		GradingConcurrency:         2,
-		LLMAPIBaseURL:              "http://localhost:1234/v1",
+		// 指向不可达端点强制回罐头转写：测试不依赖本机是否开着 LM Studio，保持确定性。
+		LLMAPIBaseURL:              "http://127.0.0.1:59999/v1",
 		LLMModelName:               "mmpro",
 		LLMTimeoutSeconds:          10,
 		MandatoryHumanReviewLocked: true,
@@ -331,6 +332,128 @@ func TestSettingsOcrPromptRoundtrip(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &got)
 	if got.OcrPrompt != "自定义转写提示词" {
 		t.Fatalf("GET settings ocr_prompt = %q", got.OcrPrompt)
+	}
+}
+
+func TestRegradeAllEndpoint(t *testing.T) {
+	srv := newTestServer(t)
+	tok, _ := registerUser(t, srv, "regrade_admin", "复测管理员", "password123")
+	asg := createDemoAssignment(t, srv, tok)
+
+	// 上传一份提交并初评
+	up := doMultipartUpload(t, srv, "/api/images/upload", tok, "page.png", makeTestPNG(t, 40, 30, 7), nil)
+	var upRes struct {
+		AssetID int64 `json:"asset_id"`
+	}
+	if err := json.Unmarshal(up.Body.Bytes(), &upRes); err != nil || upRes.AssetID == 0 {
+		t.Fatalf("upload failed: %s", up.Body.String())
+	}
+	subRes := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/submissions", asg.ID), tok, map[string]any{
+		"student_no": "202601", "student_name": "张小明", "page_image_ids": []int64{upRes.AssetID},
+	})
+	if subRes.Code != http.StatusOK {
+		t.Fatalf("upsert submission = %d: %s", subRes.Code, subRes.Body.String())
+	}
+	gradeRec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/grade", asg.ID), tok, nil)
+	if gradeRec.Code != http.StatusOK {
+		t.Fatalf("grade = %d: %s", gradeRec.Code, gradeRec.Body.String())
+	}
+
+	// 改题目要求（标准答案）后一键复测
+	qList := doJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/assignments/%d", asg.ID), tok, nil)
+	var det struct {
+		Questions []struct {
+			ID int64 `json:"id"`
+		} `json:"questions"`
+	}
+	_ = json.Unmarshal(qList.Body.Bytes(), &det)
+	if len(det.Questions) == 0 {
+		t.Fatalf("no questions seeded")
+	}
+	qid := det.Questions[0].ID
+	// 取题目当前字段后 PATCH 加标准答案
+	getQ := doJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/assignments/%d", asg.ID), tok, nil)
+	_ = getQ
+	patch := doJSON(t, srv, http.MethodPut, fmt.Sprintf("/api/questions/%d", qid), tok, map[string]any{
+		"order_index": 1, "question_no": "第1题", "title": "简答", "capability_tier": "L1_TEXT",
+		"max_score": 20, "reference_image_id": nil, "diagram_as_scoring_point": true,
+		"verifier_plugin": nil, "verifier_params_json": map[string]any{}, "checklist_items_json": []any{},
+		"custom_prompt": "", "standard_answer": "CISC 变长、微程序；RISC 定长、硬布线",
+	})
+	if patch.Code != http.StatusOK {
+		t.Fatalf("patch question = %d: %s", patch.Code, patch.Body.String())
+	}
+
+	rec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/regrade", asg.ID), tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("regrade = %d: %s", rec.Code, rec.Body.String())
+	}
+	var rr struct {
+		RegradedCount int `json:"regraded_count"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &rr); err != nil || rr.RegradedCount < 1 {
+		t.Fatalf("unexpected regrade response: %s", rec.Body.String())
+	}
+}
+
+// TestRegradeSubmissionEndpoint 验证单份一键 AI 复测路由：按最新题目要求重判该份并返回得分点明细。
+func TestRegradeSubmissionEndpoint(t *testing.T) {
+	srv := newTestServer(t)
+	tok, _ := registerUser(t, srv, "sub_regrade_admin", "单份复测管理员", "password123")
+	asg := createDemoAssignment(t, srv, tok)
+
+	up := doMultipartUpload(t, srv, "/api/images/upload", tok, "page.png", makeTestPNG(t, 40, 30, 7), nil)
+	var upRes struct {
+		AssetID int64 `json:"asset_id"`
+	}
+	if err := json.Unmarshal(up.Body.Bytes(), &upRes); err != nil || upRes.AssetID == 0 {
+		t.Fatalf("upload failed: %s", up.Body.String())
+	}
+	subRec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/submissions", asg.ID), tok, map[string]any{
+		"student_no": "202602", "student_name": "李小红", "page_image_ids": []int64{upRes.AssetID},
+	})
+	if subRec.Code != http.StatusOK {
+		t.Fatalf("upsert submission = %d: %s", subRec.Code, subRec.Body.String())
+	}
+	var sub struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(subRec.Body.Bytes(), &sub); err != nil || sub.ID == 0 {
+		t.Fatalf("decode submission: %s", subRec.Body.String())
+	}
+
+	gradeRec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/grade", asg.ID), tok, nil)
+	if gradeRec.Code != http.StatusOK {
+		t.Fatalf("grade = %d: %s", gradeRec.Code, gradeRec.Body.String())
+	}
+
+	rec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/submissions/%d/regrade", sub.ID), tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("regrade submission = %d: %s", rec.Code, rec.Body.String())
+	}
+	var detail struct {
+		ID             int64 `json:"id"`
+		QuestionGrades []struct {
+			QuestionNo     string         `json:"question_no"`
+			VerifierDiff   map[string]any `json:"verifier_diff_json"`
+		} `json:"question_grades"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode regrade response: %s", rec.Body.String())
+	}
+	if detail.ID != sub.ID || len(detail.QuestionGrades) == 0 {
+		t.Fatalf("unexpected regrade detail: %+v", detail)
+	}
+	// L1 简答在 mock 转写下应命中多个维度，得分点明细必须存在
+	found := false
+	for _, g := range detail.QuestionGrades {
+		if pts, ok := g.VerifierDiff["score_points"]; ok && len(pts.([]any)) > 0 {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected score_points in regraded question grades")
 	}
 }
 

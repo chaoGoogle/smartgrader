@@ -14,26 +14,29 @@ const (
 
 // SignMagMulStepInput represents one student-transcribed round of sign-magnitude 1-bit multiplication.
 type SignMagMulStepInput struct {
-	Step                   int     `json:"step"`
-	MultiplierBit          *string `json:"multiplier_bit,omitempty"`
-	Operation              *string `json:"operation,omitempty"`
-	SumAfterAdd            *string `json:"sum_after_add,omitempty"`
-	ShiftedPartialProduct  *string `json:"shifted_partial_product,omitempty"`
-	ShiftedMultiplierLow   *string `json:"shifted_multiplier_low,omitempty"`
-	DroppedBit             *string `json:"dropped_bit,omitempty"`
+	Step                  int     `json:"step"`
+	MultiplierBit         *string `json:"multiplier_bit,omitempty"`
+	Operation             *string `json:"operation,omitempty"`
+	SumAfterAdd           *string `json:"sum_after_add,omitempty"`
+	ShiftedPartialProduct *string `json:"shifted_partial_product,omitempty"`
+	ShiftedMultiplierLow  *string `json:"shifted_multiplier_low,omitempty"`
+	DroppedBit            *string `json:"dropped_bit,omitempty"`
 }
 
 // SignMagMulRequest holds the parameters and student steps for sign-magnitude multiplication verification.
 type SignMagMulRequest struct {
-	X                       string                `json:"x"`
-	Y                       string                `json:"y"`
-	GuardBits               int                   `json:"guard_bits"`
-	MaxScore                float64               `json:"max_score"`
-	AllowCarryOverTolerance bool                  `json:"allow_carry_over_tolerance"`
-	AllowOmitDroppedBit     bool                  `json:"allow_omit_dropped_bit"`
-	Steps                   []SignMagMulStepInput `json:"steps"`
-	FinalSignBit            *string               `json:"final_sign_bit,omitempty"`
-	FinalProduct            *string               `json:"final_product,omitempty"`
+	X                       string  `json:"x"`
+	Y                       string  `json:"y"`
+	GuardBits               int     `json:"guard_bits"`
+	MaxScore                float64 `json:"max_score"`
+	AllowCarryOverTolerance bool    `json:"allow_carry_over_tolerance"`
+	AllowOmitDroppedBit     bool    `json:"allow_omit_dropped_bit"`
+	// AssumeMissingIsOCRUncertain 为 true 时，缺失的轮次/符号位/乘积视为 OCR 未识别，
+	// 不扣分但标记待人工确认（避免一行 OCR 识别失败导致整题 0 分）。
+	AssumeMissingIsOCRUncertain bool                  `json:"assume_missing_is_ocr_uncertain"`
+	Steps                       []SignMagMulStepInput `json:"steps"`
+	FinalSignBit                *string               `json:"final_sign_bit,omitempty"`
+	FinalProduct                *string               `json:"final_product,omitempty"`
 }
 
 func defaultSignMagMulRequest() SignMagMulRequest {
@@ -72,6 +75,7 @@ type SignMagMulReport struct {
 	AttentionReason          string               `json:"attention_reason"`
 	TotalIndependentErrors   int                  `json:"total_independent_errors"`
 	TotalCarryOverExemptions int                  `json:"total_carry_over_exemptions"`
+	TotalOCRUncertain        int                  `json:"total_ocr_uncertain"`
 	TotalScore               float64              `json:"total_score"`
 	SuggestedScore           float64              `json:"suggested_score"`
 	MaxScore                 float64              `json:"max_score"`
@@ -153,10 +157,15 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 	for _, item := range req.Steps {
 		stepMap[item.Step] = item
 	}
+	// 只有至少解析出一轮作答时，才把「缺失轮次」判定为 OCR 未识别；
+	// 整题一行都没转写出来属于整体 OCR 失败，仍按缺失处理并转人工。
+	hasAnyParsedStep := len(stepMap) > 0
+	assumeOCRUncertain := req.AssumeMissingIsOCRUncertain && hasAnyParsedStep
 
 	stepDiffs := make([]SignMagMulStepDiff, 0, n)
 	independentErrors := 0
 	carryExemptions := 0
+	ocrUncertain := 0
 	const perStepDeduct = 4.0
 
 	for stepIdx := 1; stepIdx <= n; stepIdx++ {
@@ -189,6 +198,26 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 
 		stu, exists := stepMap[stepIdx]
 		if !exists || stu.ShiftedPartialProduct == nil || strings.TrimSpace(*stu.ShiftedPartialProduct) == "" {
+			if assumeOCRUncertain {
+				// OCR 未转写本轮：无法区分学生漏写还是识别丢失 → 不扣分，转人工确认。
+				ocrUncertain++
+				stepDiffs = append(stepDiffs, SignMagMulStepDiff{
+					Step:             stepIdx,
+					MultiplierBit:    stdBit,
+					Operation:        stdOp,
+					ExpectedSum:      stdSum,
+					ExpectedShiftedP: stdNextP,
+					ExpectedShiftedQ: stdNextQ,
+					ExpectedDropped:  stdDrop,
+					Status:           StatusOCRUncertain,
+					MismatchIndices:  []int{},
+					DeductedPoints:   0,
+					Note:             fmt.Sprintf("第 %d 轮 OCR 未识别到，不扣分，请人工确认", stepIdx),
+				})
+				stdP, stdQ = stdNextP, stdNextQ
+				coP, coQ = stdNextP, stdNextQ
+				continue
+			}
 			independentErrors++
 			stepDiffs = append(stepDiffs, SignMagMulStepDiff{
 				Step:             stepIdx,
@@ -332,15 +361,27 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 		signDeduct float64
 	)
 	if req.FinalSignBit == nil {
-		signCheck = FieldCheckResult{
-			FieldName:        "final_sign_bit",
-			Status:           StatusMissing,
-			ExpectedStandard: strPtr(expSign),
-			Deducted:         true,
-			Message:          fmt.Sprintf("未写符号位异或结果（应为 %s）", expSign),
+		if assumeOCRUncertain {
+			ocrUncertain++
+			signCheck = FieldCheckResult{
+				FieldName:        "final_sign_bit",
+				Status:           StatusOCRUncertain,
+				ExpectedStandard: strPtr(expSign),
+				Deducted:         false,
+				Message:          fmt.Sprintf("符号位 OCR 未识别到（应为 %s），不扣分，请人工确认", expSign),
+			}
+			signDeduct = 0.0
+		} else {
+			signCheck = FieldCheckResult{
+				FieldName:        "final_sign_bit",
+				Status:           StatusMissing,
+				ExpectedStandard: strPtr(expSign),
+				Deducted:         true,
+				Message:          fmt.Sprintf("未写符号位异或结果（应为 %s）", expSign),
+			}
+			independentErrors++
+			signDeduct = 2.0
 		}
-		independentErrors++
-		signDeduct = 2.0
 	} else {
 		stuSign, err := NormalizeBits(*req.FinalSignBit)
 		if err != nil {
@@ -385,15 +426,27 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 		prodDeduct   float64
 	)
 	if req.FinalProduct == nil || strings.TrimSpace(*req.FinalProduct) == "" {
-		productCheck = FieldCheckResult{
-			FieldName:        "final_product",
-			Status:           StatusMissing,
-			ExpectedStandard: strPtr(expProdStr),
-			Deducted:         true,
-			Message:          fmt.Sprintf("未给出最终乘积（标准答案 %s）", expProdStr),
+		if assumeOCRUncertain {
+			ocrUncertain++
+			productCheck = FieldCheckResult{
+				FieldName:        "final_product",
+				Status:           StatusOCRUncertain,
+				ExpectedStandard: strPtr(expProdStr),
+				Deducted:         false,
+				Message:          fmt.Sprintf("最终乘积 OCR 未识别到（标准答案 %s），不扣分，请人工确认", expProdStr),
+			}
+			prodDeduct = 0.0
+		} else {
+			productCheck = FieldCheckResult{
+				FieldName:        "final_product",
+				Status:           StatusMissing,
+				ExpectedStandard: strPtr(expProdStr),
+				Deducted:         true,
+				Message:          fmt.Sprintf("未给出最终乘积（标准答案 %s）", expProdStr),
+			}
+			independentErrors++
+			prodDeduct = 4.0
 		}
-		independentErrors++
-		prodDeduct = 4.0
 	} else {
 		stuSB, stuMag, err := normProductBits(*req.FinalProduct)
 		if err != nil {
@@ -454,10 +507,19 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 	if !passed {
 		attentionReason = fmt.Sprintf("L2 竖式检出 %d 处错位", independentErrors)
 	}
+	if ocrUncertain > 0 {
+		ocrNote := fmt.Sprintf("%d 处 OCR 未识别（未扣分）", ocrUncertain)
+		if attentionReason == "" {
+			attentionReason = "L2 " + ocrNote + "，待人工确认"
+		} else {
+			attentionReason = attentionReason + "；" + ocrNote + "，待人工确认"
+		}
+	}
 	summary := fmt.Sprintf(
-		"原码一位乘验算完成：独立错误 %d 处，连带免扣 %d 轮，建议得分 %s/%s。",
+		"原码一位乘验算完成：独立错误 %d 处，连带免扣 %d 轮，OCR 未识别 %d 处（未扣分），建议得分 %s/%s。",
 		independentErrors,
 		carryExemptions,
+		ocrUncertain,
 		formatFloatCompact(suggested),
 		formatFloatCompact(req.MaxScore),
 	)
@@ -465,11 +527,12 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 	return &SignMagMulReport{
 		PluginID:                 SignMagMulPluginID,
 		PluginName:               SignMagMulPluginName,
-		Passed:                   passed,
-		NeedsAttention:           !passed,
+		Passed:                   passed && ocrUncertain == 0,
+		NeedsAttention:           !passed || ocrUncertain > 0,
 		AttentionReason:          attentionReason,
 		TotalIndependentErrors:   independentErrors,
 		TotalCarryOverExemptions: carryExemptions,
+		TotalOCRUncertain:        ocrUncertain,
 		TotalScore:               suggested,
 		SuggestedScore:           suggested,
 		MaxScore:                 req.MaxScore,

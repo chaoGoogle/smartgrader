@@ -199,16 +199,8 @@ func gradeL1Text(ctx context.Context, q *model.AssignmentQuestion, text string, 
 		return applyLLMRefinement(ctx, q, text, base, llmClient)
 	}
 
-	type dimSpec struct {
-		name     string
-		keywords []string
-	}
-	dimensions := []dimSpec{
-		{name: "指令长度", keywords: []string{"变长", "定长", "精简", "复杂"}},
-		{name: "控制器", keywords: []string{"微程序", "硬布线", "硬步线"}},
-		{name: "访存方式", keywords: []string{"load", "store", "访存"}},
-		{name: "寄存器", keywords: []string{"寄存器"}},
-	}
+	// 维度与关键词定义与得分点明细（score_points.go）共用 l1TextDimensions。
+	dimensions := l1TextDimensions
 
 	matched := make([]string, 0, len(dimensions))
 	missed := make([]string, 0, len(dimensions))
@@ -217,17 +209,17 @@ func gradeL1Text(ctx context.Context, q *model.AssignmentQuestion, text string, 
 
 	for _, d := range dimensions {
 		hit := false
-		for _, kw := range d.keywords {
+		for _, kw := range d.Keywords {
 			if strings.Contains(lower, kw) {
 				hit = true
 				break
 			}
 		}
 		if hit {
-			matched = append(matched, d.name)
+			matched = append(matched, d.Name)
 			score += dimPoints
 		} else {
-			missed = append(missed, d.name)
+			missed = append(missed, d.Name)
 		}
 	}
 
@@ -274,20 +266,36 @@ func applyLLMRefinement(ctx context.Context, q *model.AssignmentQuestion, qText 
 	if llmClient == nil {
 		return base
 	}
-	refinedScore, refinedFB, degraded := llmClient.RefineL1Text(
+	res := llmClient.RefineL1Text(
 		ctx, q.Title, q.CustomPrompt, q.StandardAnswer, qText, base.Score, q.MaxScore, base.Feedback,
 	)
-	if degraded {
+	if res.Degraded {
 		base.Feedback = base.Feedback + "；LLM 语义精修不可用，保留基准"
 		base.NeedsAttention = true
 		base.AttentionReason = "语义大模型精修失败，待人工核验"
 		return base
 	}
+	if !res.Relevant {
+		base.Score = 0.0
+		base.NeedsAttention = true
+		base.AttentionReason = "LLM 语义判定：疑似答非所问（作答/图片与本题不匹配）"
+		base.Feedback = res.Feedback
+		if base.Diff == nil {
+			base.Diff = map[string]any{}
+		}
+		base.Diff["llm_relevant"] = false
+		return base
+	}
 	baseScore := base.Score
-	base.Score = refinedScore
-	base.Feedback = refinedFB
+	base.Score = res.Score
+	base.Feedback = res.Feedback
 	if base.Diff == nil {
 		base.Diff = map[string]any{}
+	}
+	// LLM 给出语义命中/漏掉维度时覆盖基准关键词判定，得分点明细随之同步。
+	if len(res.Matched) > 0 || len(res.Missed) > 0 {
+		base.Diff["matched_dimensions"] = res.Matched
+		base.Diff["missed_dimensions"] = res.Missed
 	}
 	base.Diff["llm"] = map[string]any{
 		"model":          llmClient.Config.ModelName,
@@ -403,22 +411,33 @@ func gradeL2BinaryVertical(ctx context.Context, q *model.AssignmentQuestion, tex
 		}
 		// 转写未匹配竖式步骤格式（自由文本）时确定性验算器无步可核 → LLM 语义判分兜底
 		if len(steps) == 0 && llmClient != nil {
-			score, fb, degraded := llmClient.RefineL1Text(
+			res := llmClient.RefineL1Text(
 				ctx, q.Title, q.CustomPrompt, q.StandardAnswer, text, 0.0, q.MaxScore,
 				"OCR 转写未匹配竖式步骤格式，确定性验算器无步可核，转 LLM 语义判分",
 			)
-			if !degraded {
-				s := math.Min(q.MaxScore, math.Max(0, math.Round(score*10)/10))
+			if !res.Degraded {
+				s := math.Min(q.MaxScore, math.Max(0, math.Round(res.Score*10)/10))
+				if !res.Relevant {
+					s = 0.0
+				}
+				fallbackDiff := map[string]any{
+					"llm_fallback":   true,
+					"llm_relevant":   res.Relevant,
+					"model":          llmClient.Config.ModelName,
+					"baseline_score": 0.0,
+				}
+				if len(res.Matched) > 0 {
+					fallbackDiff["matched_dimensions"] = res.Matched
+				}
+				if len(res.Missed) > 0 {
+					fallbackDiff["missed_dimensions"] = res.Missed
+				}
 				return gradeOutcome{
 					Score:           s,
 					NeedsAttention:  s < q.MaxScore,
 					AttentionReason: "",
-					Feedback:        fb,
-					Diff: map[string]any{
-						"llm_fallback":  true,
-						"model":         llmClient.Config.ModelName,
-						"baseline_score": 0.0,
-					},
+					Feedback:        res.Feedback,
+					Diff:            fallbackDiff,
 				}
 			}
 		}
@@ -433,6 +452,8 @@ func gradeL2BinaryVertical(ctx context.Context, q *model.AssignmentQuestion, tex
 			payload["guard_bits"] = 2
 		}
 		payload["allow_carry_over_tolerance"] = true
+		// 单行 OCR 未识别不扣分，标记待人工确认，避免一行转写失败导致整题 0 分。
+		payload["assume_missing_is_ocr_uncertain"] = true
 		payload["steps"] = steps
 		if sm := reL2Sign.FindStringSubmatch(text); len(sm) == 2 {
 			payload["final_sign_bit"] = sm[1]
@@ -609,6 +630,10 @@ func GradeAssignmentConcurrently(
 		return 0, nil
 	}
 
+	// 进度跟踪：前端进度条轮询 GET /api/assignments/{id}/grade-progress
+	StartGradeProgress(assignmentID, len(pendingSubs))
+	defer FinishGradeProgress(assignmentID)
+
 	if ocrClient == nil {
 		ocrClient = BuildOCRClientFromSettings(cfg, rt)
 	}
@@ -658,6 +683,7 @@ func GradeAssignmentConcurrently(
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
+			SetGradeCurrent(assignmentID, s.StudentName, "OCR 转写中")
 			resp, callErr := parseSubmissionPageImage(ctx, ocrClient, asset, s.StudentNo)
 			results[idx] = ocrResultItem{resp: resp, err: callErr}
 		}(i, sub, assetMap[sub.ID])
@@ -672,14 +698,18 @@ func GradeAssignmentConcurrently(
 			if firstErr == nil {
 				firstErr = res.err
 			}
+			AdvanceGradeProgress(assignmentID, true)
 			continue
 		}
+		SetGradeCurrent(assignmentID, sub.StudentName, "")
 		if err := persistSubmissionGrades(ctx, conn, sub, questions, assetMap[sub.ID], res.resp, llmClient, storageDir); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
+			AdvanceGradeProgress(assignmentID, true)
 			continue
 		}
+		AdvanceGradeProgress(assignmentID, false)
 		graded++
 	}
 
@@ -706,6 +736,23 @@ func parseSubmissionPageImage(ctx context.Context, client *OCRClient, asset *mod
 		return buildMockOCRResponse(studentNo), nil
 	}
 	return resp, nil
+}
+
+var relevanceTokenRe = regexp.MustCompile(`[\w\x{4e00}-\x{9fa5}]{2,}`)
+
+// titleRelevant 题目/清单关键词与转写零交集即判答非所问（错图或错答）。
+func titleRelevant(q *model.AssignmentQuestion, text string) bool {
+	lower := strings.ToLower(text)
+	tokens := relevanceTokenRe.FindAllString(strings.ToLower(q.Title), -1)
+	for _, item := range q.ChecklistItems {
+		tokens = append(tokens, relevanceTokenRe.FindAllString(strings.ToLower(item.Label), -1)...)
+	}
+	for _, tok := range tokens {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return len(tokens) == 0
 }
 
 func persistSubmissionGrades(
@@ -736,6 +783,10 @@ func persistSubmissionGrades(
 		}
 	}
 
+	// 按题号把整页 OCR 切成单题区域：宁可本题无文本转人工，也不把整页文本塞给多道题，
+	// 避免上一题的作答内容污染下一题判分。
+	slices := splitQuestionTexts(questions, blocks, fullText)
+
 	// Compute all question outcomes (may invoke LLM or crop image) before opening DB transaction.
 	type preparedGrade struct {
 		questionID int64
@@ -748,13 +799,46 @@ func persistSubmissionGrades(
 
 	for idx := range questions {
 		q := &questions[idx]
-		var qText string
-		var bbox []float64
-		if idx < len(blocks) {
-			qText = blocks[idx].BlockContent
-			bbox = blocks[idx].BlockBBox
-		} else {
-			qText = fullText
+		sec := slices[idx]
+		qText := sec.Text
+		bbox := sec.BBox
+		SetGradeCurrent(sub.AssignmentID, "", q.QuestionNo)
+
+		// 未定位到本题作答区域：文本类题不自动扣分转人工，避免 OCR 版面错位导致 0 分；
+		// L3 画图题答案在图上，仍裁切手绘图并预检清单，不因版面错位整题挂起。
+		if strings.TrimSpace(qText) == "" {
+			if q.CapabilityTier == model.TierL3CircuitDrawing {
+				l3Out := gradeL3CircuitDrawing(q, qText, firstAsset, bbox, pageW, pageH, storageDir, sub.ID)
+				l3Out.NeedsAttention = true
+				l3Out.AttentionReason = "未定位到本题作答区域，画图清单待人工勾选"
+				l3Out.Diff["ocr_region_matched"] = sec.Matched
+				annotateScorePoints(q, &l3Out, qText)
+				prepared = append(prepared, preparedGrade{
+					questionID: q.ID,
+					qText:      "",
+					bbox:       bbox,
+					outcome:    l3Out,
+					tier:       q.CapabilityTier,
+				})
+				continue
+			}
+			prepared = append(prepared, preparedGrade{
+				questionID: q.ID,
+				qText:      "",
+				bbox:       bbox,
+				outcome: gradeOutcome{
+					Score:           0.0,
+					NeedsAttention:  true,
+					AttentionReason: "未定位到本题作答区域，待人工核对",
+					Feedback: fmt.Sprintf(
+						"OCR 版面中未定位到「%s」的作答区域（转写为空）。为避免误判，本题不自动扣分，请人工确认。",
+						q.QuestionNo,
+					),
+					Diff: map[string]any{"ocr_region_matched": false},
+				},
+				tier: q.CapabilityTier,
+			})
+			continue
 		}
 
 		var out gradeOutcome
@@ -768,6 +852,26 @@ func persistSubmissionGrades(
 		default:
 			out = gradeL3CircuitDrawing(q, qText, firstAsset, bbox, pageW, pageH, storageDir, sub.ID)
 		}
+		if out.Diff == nil {
+			out.Diff = map[string]any{}
+		}
+		// 相关性门禁：转写与题目关键词零交集 → 疑似答非所问，0 分 + 置顶复核。
+		// L3 画图题答案在图上，不以转写关键词零交集单独判 0 分。
+		if q.CapabilityTier != model.TierL3CircuitDrawing && !titleRelevant(q, qText) {
+			out = gradeOutcome{
+				Score:           0.0,
+				NeedsAttention:  true,
+				AttentionReason: "疑似答非所问（作答/图片与本题不匹配）",
+				Feedback: fmt.Sprintf(
+					"OCR 转写与「%s」题目关键词无交集，暂评 0 分；请用复核台逐题「作答页」绑定改判。",
+					q.QuestionNo,
+				),
+				Diff: map[string]any{"relevance_passed": false},
+			}
+		}
+		out.Diff["ocr_region_matched"] = sec.Matched
+		// 得分点明细：命中/漏掉维度、验算项、逐轮步骤 → 带 OCR 证据摘录，供复核台颜色加重。
+		annotateScorePoints(q, &out, qText)
 
 		prepared = append(prepared, preparedGrade{
 			questionID: q.ID,

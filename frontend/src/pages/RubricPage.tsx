@@ -5,6 +5,7 @@ import {
   Empty,
   Input,
   InputNumber,
+  Popconfirm,
   Select,
   Switch,
   Upload,
@@ -26,7 +27,12 @@ interface RubricPageProps {
   onCreateQuestion: (payload: QuestionPayload) => Promise<boolean>;
   onUpdateQuestion: (questionId: number, payload: QuestionPayload) => Promise<void>;
   onDeleteQuestion: (questionId: number, title: string) => Promise<void>;
-  onReverseRubric: (question: QuestionItem, file: File) => Promise<void>;
+  onReverseRubric: (
+    question: QuestionItem,
+    file: File,
+    overrides?: Partial<QuestionPayload>,
+  ) => Promise<void>;
+  onClearReferenceImage: (question: QuestionItem) => Promise<void>;
   onGoOverview: () => void;
 }
 
@@ -88,11 +94,16 @@ export function RubricPage({
   onUpdateQuestion,
   onDeleteQuestion,
   onReverseRubric,
+  onClearReferenceImage,
   onGoOverview,
 }: RubricPageProps): React.ReactElement {
   const [creatingNew, setCreatingNew] = useState(false);
   const [form, setForm] = useState<QuestionFormState | null>(null);
   const [formError, setFormError] = useState('');
+  // 「自定义」下拉模式：显式选过之后保持手写输入，
+  // 不因为输入的数值恰好等于某个预置项（如 10 分）就自动跳回下拉。
+  const [customScoreMode, setCustomScoreMode] = useState(false);
+  const [customQuestionNoMode, setCustomQuestionNoMode] = useState(false);
 
   const safeQuestionIdx = detail
     ? Math.min(selectedQuestionIdx, Math.max(0, detail.questions.length - 1))
@@ -112,9 +123,16 @@ export function RubricPage({
     }
     if (creatingNew) return;
     if (activeQuestion) {
-      setForm(questionToForm(activeQuestion));
+      const next = questionToForm(activeQuestion);
+      setForm(next);
+      setCustomScoreMode(!MAX_SCORE_PRESETS.map(String).includes(next.max_score));
+      const count = Math.max(detail.questions.length + 1, 12);
+      const candidates = Array.from({ length: count }, (_, i) => `第 ${i + 1} 题`);
+      setCustomQuestionNoMode(!candidates.includes(next.question_no));
     } else {
       setForm(null);
+      setCustomScoreMode(false);
+      setCustomQuestionNoMode(false);
     }
   }, [detail, activeQuestion, creatingNew]);
 
@@ -126,7 +144,6 @@ export function RubricPage({
       return { value: no, label: no };
     });
   }, [detail?.questions.length]);
-  const hasQuestionNo = questionNoOptions.some((o) => o.value === form?.question_no);
 
   if (!detail) {
     return (
@@ -142,7 +159,10 @@ export function RubricPage({
   const handleStartNew = () => {
     setCreatingNew(true);
     setFormError('');
-    setForm(makeBlankForm(detail.questions.length + 1));
+    const blank = makeBlankForm(detail.questions.length + 1);
+    setForm(blank);
+    setCustomScoreMode(!MAX_SCORE_PRESETS.map(String).includes(blank.max_score));
+    setCustomQuestionNoMode(false);
   };
 
   const handleSelectExisting = (idx: number) => {
@@ -337,16 +357,21 @@ export function RubricPage({
                 <label className="mb-1 block text-sm font-medium text-slate-700">题号</label>
                 <Select
                   className="w-full"
-                  value={hasQuestionNo ? form.question_no : CUSTOM}
-                  onChange={(v: string) =>
-                    setForm({ ...form, question_no: v === CUSTOM ? '' : v })
-                  }
+                  value={customQuestionNoMode ? CUSTOM : form.question_no}
+                  onChange={(v: string) => {
+                    if (v === CUSTOM) {
+                      setCustomQuestionNoMode(true);
+                    } else {
+                      setCustomQuestionNoMode(false);
+                      setForm({ ...form, question_no: v });
+                    }
+                  }}
                   options={[
                     ...questionNoOptions,
                     { value: CUSTOM, label: '其他（手动输入）' },
                   ]}
                 />
-                {!hasQuestionNo && (
+                {customQuestionNoMode && (
                   <Input
                     className="mt-2"
                     value={form.question_no}
@@ -368,16 +393,21 @@ export function RubricPage({
                 <label className="mb-1 block text-sm font-medium text-slate-700">满分</label>
                 <Select<number | string>
                   className="w-full"
-                  value={String(form.max_score) === '' ? CUSTOM : Number(form.max_score)}
-                  onChange={(v) =>
-                    setForm({ ...form, max_score: v === CUSTOM ? '' : String(v) })
-                  }
+                  value={customScoreMode ? CUSTOM : Number(form.max_score)}
+                  onChange={(v) => {
+                    if (v === CUSTOM) {
+                      setCustomScoreMode(true);
+                    } else {
+                      setCustomScoreMode(false);
+                      setForm({ ...form, max_score: String(v) });
+                    }
+                  }}
                   options={[
                     ...MAX_SCORE_PRESETS.map((s) => ({ value: s, label: `${s} 分` })),
                     { value: CUSTOM, label: '自定义' },
                   ]}
                 />
-                {String(form.max_score) === '' || !MAX_SCORE_PRESETS.map(String).includes(form.max_score) ? (
+                {customScoreMode ? (
                   <InputNumber
                     className="mt-2 w-full"
                     min={1}
@@ -432,29 +462,57 @@ export function RubricPage({
               />
             </div>
 
-            {/* 标准参考图上传与预览 */}
+            {/* 标准参考图上传、替换与删除 */}
             {!creatingNew && activeQuestion && (
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h3 className="text-sm font-semibold text-slate-900">标准参考图</h3>
                     <p className="text-xs text-slate-500">
-                      上传参考图后将自动生成采分核查清单，并用于人工复核对照
+                      {activeQuestion.reference_image_url
+                        ? '可重新上传替换当前参考图（会同步更新采分核查清单），也可删除'
+                        : '上传参考图后将自动生成采分核查清单，并用于人工复核对照'}
                     </p>
                   </div>
-                  <Upload
-                    accept="image/*"
-                    showUploadList={false}
-                    disabled={busy}
-                    beforeUpload={(file) => {
-                      void onReverseRubric(activeQuestion, file as File);
-                      return false;
-                    }}
-                  >
-                    <Button icon={<UploadOutlined />} disabled={busy} type="primary" ghost>
-                      上传参考图并生成清单
-                    </Button>
-                  </Upload>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Upload
+                      accept="image/*"
+                      showUploadList={false}
+                      disabled={busy}
+                      beforeUpload={(file) => {
+                        // 带上当前表单里尚未保存的编辑内容，避免上传参考图时被旧题目数据覆盖
+                        void onReverseRubric(activeQuestion, file as File, {
+                          order_index: form.order_index,
+                          question_no: form.question_no.trim(),
+                          title: form.title.trim(),
+                          capability_tier: form.capability_tier,
+                          max_score: Number(form.max_score),
+                          diagram_as_scoring_point: form.diagram_as_scoring_point,
+                          custom_prompt: form.custom_prompt,
+                          standard_answer: form.standard_answer,
+                        });
+                        return false;
+                      }}
+                    >
+                      <Button icon={<UploadOutlined />} disabled={busy} type="primary" ghost>
+                        {activeQuestion.reference_image_url ? '替换参考图' : '上传参考图并生成清单'}
+                      </Button>
+                    </Upload>
+                    {activeQuestion.reference_image_url && (
+                      <Popconfirm
+                        title="删除标准参考图"
+                        description="删除后不会自动恢复，采分核查清单会保留。"
+                        okText="删除"
+                        cancelText="取消"
+                        okButtonProps={{ danger: true }}
+                        onConfirm={() => void onClearReferenceImage(activeQuestion)}
+                      >
+                        <Button danger icon={<DeleteOutlined />} disabled={busy}>
+                          删除标准图
+                        </Button>
+                      </Popconfirm>
+                    )}
+                  </div>
                 </div>
                 {activeQuestion.reference_image_url && (
                   <div className="mt-4 flex justify-center rounded-xl border border-slate-200 bg-white p-3">

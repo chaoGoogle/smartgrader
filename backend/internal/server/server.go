@@ -137,8 +137,12 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/assignments/{assignment_id}/submissions", s.requireAuth(s.handleUpsertSubmission))
 	mux.HandleFunc("DELETE /api/submissions/{submission_id}", s.requireAuth(s.handleDeleteSubmission))
 	mux.HandleFunc("POST /api/assignments/{assignment_id}/grade", s.requireAuth(s.handleGradeAssignment))
+	mux.HandleFunc("POST /api/assignments/{assignment_id}/regrade", s.requireAuth(s.handleRegradeAll))
+	mux.HandleFunc("GET /api/assignments/{assignment_id}/grade-progress", s.requireAuth(s.handleGradeProgress))
 	mux.HandleFunc("GET /api/assignments/{assignment_id}/review-queue", s.requireAuth(s.handleReviewQueue))
 	mux.HandleFunc("POST /api/submissions/{submission_id}/confirm", s.requireAuth(s.handleConfirmSubmission))
+	mux.HandleFunc("POST /api/submissions/{submission_id}/grades/{grade_id}/regrade", s.requireAuth(s.handleRegradeGrade))
+	mux.HandleFunc("POST /api/submissions/{submission_id}/regrade", s.requireAuth(s.handleRegradeSubmission))
 	mux.HandleFunc("GET /api/assignments/{assignment_id}/analytics", s.requireAuth(s.handleAnalytics))
 	mux.HandleFunc("GET /api/assignments/{assignment_id}/export", s.requireAuth(s.handleExportExcel))
 

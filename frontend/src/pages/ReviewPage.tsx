@@ -1,7 +1,14 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Card, Checkbox, Empty, Input, InputNumber, Segmented, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { AssignmentDetail, L2StepDiff, L3CheckItem, SubmissionDetail } from '../api/client';
+import {
+  AssignmentDetail,
+  L2StepDiff,
+  L3CheckItem,
+  ScorePoint,
+  ScorePointStatus,
+  SubmissionDetail,
+} from '../api/client';
 import { EmptyState } from '../components/EmptyState';
 import { ReviewMode } from '../types';
 
@@ -25,9 +32,173 @@ interface ReviewPageProps {
   teacherComment: string;
   onTeacherCommentChange: (value: string) => void;
   onConfirmCurrent: () => Promise<void>;
+  onRegradeGrade: (submissionId: number, gradeId: number, pageIndex: number) => Promise<boolean>;
+  onRegradeAll: () => Promise<void>;
+  onRegradeCurrent: () => Promise<void>;
   busy: boolean;
   onGoOverview: () => void;
   onGoUpload: () => void;
+}
+
+/** 忽略空白差异定位子串：OCR 竖式转写的空格与证据摘录可能不一致。 */
+function findIndexIgnoreSpaces(haystack: string, needle: string): number {
+  const direct = haystack.indexOf(needle);
+  if (direct >= 0) return direct;
+  const needleClean = needle.replace(/\s+/g, '');
+  if (!needleClean) return -1;
+  let hayClean = '';
+  const positions: number[] = [];
+  for (let i = 0; i < haystack.length; i += 1) {
+    const ch = haystack[i];
+    if (/\s/.test(ch)) continue;
+    positions.push(i);
+    hayClean += ch;
+  }
+  const idx = hayClean.indexOf(needleClean);
+  return idx < 0 ? -1 : positions[idx];
+}
+
+/**
+ * OCR 转写文本：得分点证据颜色加重——命中/连带免扣的 OCR 证据片段绿色加重，
+ * 错位/错误依据红色加重，让教师一眼看到「得分的地方」；图例见复核台提示条。
+ */
+function renderOcrWithScoreHighlight(grade: SubmissionDetail['question_grades'][number]): React.ReactNode {
+  const text =
+    grade.extracted_content_json.ocr_text ||
+    '未在 OCR 版面中定位到本题作答区域，已转人工确认（不自动扣分）';
+  const points = grade.verifier_diff_json.score_points || [];
+  const ranges: Array<{ s: number; e: number; hit: boolean }> = [];
+  for (const p of points) {
+    const ev = (p.evidence || '').replace(/^…+|…+$/g, '').trim();
+    if (ev.length < 2) continue;
+    const idx = findIndexIgnoreSpaces(text, ev);
+    if (idx < 0) continue;
+    ranges.push({ s: idx, e: idx + ev.length, hit: p.status === 'hit' || p.status === 'partial' });
+  }
+  if (ranges.length === 0) return text;
+  ranges.sort((a, b) => a.s - b.s || b.e - a.e);
+  const nodes: React.ReactNode[] = [];
+  let cursor = 0;
+  let key = 0;
+  for (const r of ranges) {
+    if (r.s < cursor) continue; // 重叠区间只保留先命中的，避免嵌套标记
+    if (r.s > cursor) {
+      nodes.push(<React.Fragment key={key++}>{text.slice(cursor, r.s)}</React.Fragment>);
+    }
+    nodes.push(
+      <mark
+        key={key++}
+        title={r.hit ? '命中得分点证据' : '错位 / 错误依据'}
+        className={
+          r.hit
+            ? 'rounded bg-emerald-200/80 px-0.5 font-semibold text-emerald-900'
+            : 'rounded bg-rose-100 px-0.5 font-semibold text-rose-700'
+        }
+      >
+        {text.slice(r.s, r.e)}
+      </mark>,
+    );
+    cursor = r.e;
+  }
+  if (cursor < text.length) {
+    nodes.push(<React.Fragment key={key++}>{text.slice(cursor)}</React.Fragment>);
+  }
+  return nodes;
+}
+
+/** 得分点标签：L1 维度命中/漏掉 + 答非所问门禁，供人工核对得分是否正确。 */
+function ScorePointTags({ grade }: { grade: SubmissionDetail['question_grades'][number] }) {
+  const diff = grade.verifier_diff_json || {};
+  const matched = (diff.matched_dimensions as string[]) || [];
+  const missed = (diff.missed_dimensions as string[]) || [];
+  const relevant = diff.relevance_passed;
+  if (matched.length === 0 && missed.length === 0 && relevant !== false) return null;
+  return (
+    <div className="mt-2 flex flex-wrap gap-1">
+      {matched.map((d) => (
+        <Tag key={`m-${d}`} color="green">
+          {d} ✓
+        </Tag>
+      ))}
+      {missed.map((d) => (
+        <Tag key={`x-${d}`} color="red">
+          {d} ✗
+        </Tag>
+      ))}
+      {relevant === false && <Tag color="volcano">答非所问 · 0 分</Tag>}
+    </div>
+  );
+}
+
+const SCORE_POINT_META: Record<ScorePointStatus, { icon: string; tagColor: string; label: string }> = {
+  hit: { icon: '✓', tagColor: 'green', label: '命中' },
+  miss: { icon: '✗', tagColor: 'red', label: '未命中' },
+  partial: { icon: '≈', tagColor: 'blue', label: '连带免扣' },
+  manual: { icon: '?', tagColor: 'gold', label: '待人工' },
+};
+
+/**
+ * 得分点明细面板：逐项展示 AI 判分依据（颜色加重 + OCR 证据摘录 + 判定说明），
+ * 让人工核对每个得分的地方是否正确；不符时可直接在上方分数框改分。
+ * 旧数据无 score_points 时由命中/漏掉维度兜底生成轻量明细。
+ */
+function ScorePointDetailPanel({ grade }: { grade: SubmissionDetail['question_grades'][number] }) {
+  const diff = grade.verifier_diff_json;
+  let points: ScorePoint[] = diff.score_points || [];
+  if (points.length === 0) {
+    const matched = (diff.matched_dimensions as string[]) || [];
+    const missed = (diff.missed_dimensions as string[]) || [];
+    points = [
+      ...matched.map((m) => ({ label: m, points: 0, status: 'hit' as const })),
+      ...missed.map((m) => ({ label: m, points: 0, status: 'miss' as const })),
+    ];
+  }
+  if (points.length === 0) return null;
+  const hitCount = points.filter((p) => p.status === 'hit' || p.status === 'partial').length;
+  return (
+    <div className="mt-3 rounded-xl border border-slate-200 bg-white p-3">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
+        <span className="text-xs font-semibold text-slate-800">得分点明细（{points.length}）</span>
+        <span className="text-[11px] text-slate-500">
+          命中 <strong className="text-emerald-700">{hitCount}</strong> · 未中/待核{' '}
+          <strong className="text-rose-700">{points.length - hitCount}</strong> · 不符可直接改分
+        </span>
+      </div>
+      <ul className="space-y-1.5">
+        {points.map((p, i) => {
+          const meta = SCORE_POINT_META[p.status] || SCORE_POINT_META.manual;
+          const showPoints = p.points > 0 && (p.status === 'hit' || p.status === 'miss');
+          return (
+            <li key={i} className="rounded-lg border border-slate-100 bg-slate-50/60 px-2.5 py-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-slate-800">
+                  <Tag color={meta.tagColor} className="!mr-0 !shrink-0">
+                    {meta.icon} {meta.label}
+                  </Tag>
+                  <span className="truncate" title={p.label}>
+                    {p.label}
+                  </span>
+                </span>
+                {showPoints && (
+                  <span
+                    className={`shrink-0 text-xs font-bold ${p.status === 'hit' ? 'text-emerald-700' : 'text-rose-700'}`}
+                  >
+                    {p.status === 'hit' ? `+${p.points}` : `-${p.points}`}
+                  </span>
+                )}
+              </div>
+              {p.evidence && (
+                <div className="mt-1 border-l-2 border-emerald-400 pl-2 font-mono text-[11px] leading-relaxed text-slate-600">
+                  OCR 证据：{p.evidence}
+                </div>
+              )}
+              {p.note && <div className="mt-0.5 text-[11px] leading-relaxed text-slate-500">{p.note}</div>}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
 }
 
 /** 将二进制串中的错位索引渲染为红色高亮片段。 */
@@ -68,6 +239,7 @@ const stepDiffColumns: ColumnsType<StepDiff> = [
     render: (_v, st) => {
       if (st.status === 'exact_match') return <span className="text-emerald-700">准确</span>;
       if (st.status === 'carry_over_exempt') return <Tag color="blue">连带免扣</Tag>;
+      if (st.status === 'ocr_uncertain') return <Tag color="gold">OCR 未识别</Tag>;
       return <Tag color="error">错位 -{st.deducted_points}</Tag>;
     },
   },
@@ -89,15 +261,22 @@ export function ReviewPage({
   teacherComment,
   onTeacherCommentChange,
   onConfirmCurrent,
+  onRegradeGrade,
+  onRegradeAll,
+  onRegradeCurrent,
   busy,
   onGoOverview,
   onGoUpload,
 }: ReviewPageProps): React.ReactElement {
   const [queueFilter, setQueueFilter] = useState<QueueFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   const [pageIdx, setPageIdx] = useState(0);
   const [zoom, setZoom] = useState(100);
   const [centerView, setCenterView] = useState<CenterView>('image');
   const [l3Idx, setL3Idx] = useState(0);
+  // 当前正在对照的标准参考图所属题目
+  const [refQuestionId, setRefQuestionId] = useState<number | null>(null);
+  const scoreScrollRef = useRef<HTMLDivElement | null>(null);
 
   const safeIdx = reviewQueue[reviewIdx] ? reviewIdx : 0;
   const currentSub = reviewQueue[safeIdx] ?? null;
@@ -110,6 +289,7 @@ export function ReviewPage({
     setPageIdx(0);
     setZoom(100);
     setL3Idx(0);
+    setRefQuestionId(null);
     if (currentSub && currentSub.pages.length === 0) {
       setCenterView('ocr');
     } else {
@@ -122,6 +302,24 @@ export function ReviewPage({
       (currentSub?.question_grades ?? []).filter((g) => g.capability_tier === 'L3_CIRCUIT_DRAWING'),
     [currentSub],
   );
+
+  // 已上传标准参考图的题目：复核时可随时切换对照
+  const referenceGrades = useMemo(
+    () => (currentSub?.question_grades ?? []).filter((g) => Boolean(g.reference_image_url)),
+    [currentSub],
+  );
+  const activeRefGrade =
+    referenceGrades.find((g) => g.question_id === refQuestionId) ?? referenceGrades[0] ?? null;
+  // 未上传参考图时，退化为展示题目标准答案文字
+  const activeRefText = activeRefGrade
+    ? (detail?.questions.find((q) => q.id === activeRefGrade.question_id)?.standard_answer ?? '')
+    : '';
+
+  // 点击某题「对照参考答案」时，右侧顶部参考图切换到该题并滚回顶部
+  const openReference = (questionId: number) => {
+    setRefQuestionId(questionId);
+    scoreScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   // 如果当前任务没有 L3 题，自动回退整卷模式
   useEffect(() => {
@@ -136,6 +334,10 @@ export function ReviewPage({
       .filter(({ item }) => {
         if (queueFilter === 'pending') return item.review_status !== 'teacher_confirmed';
         if (queueFilter === 'confirmed') return item.review_status === 'teacher_confirmed';
+        const q = searchQuery.trim().toLowerCase();
+        if (q && !item.student_no.toLowerCase().includes(q) && !item.student_name.toLowerCase().includes(q)) {
+          return false;
+        }
         return true;
       });
   }, [queueFilter, reviewQueue]);
@@ -257,6 +459,16 @@ export function ReviewPage({
               <div className="mb-2 text-sm font-semibold text-slate-800">
                 复核队列 ({filteredQueue.length})
               </div>
+              <Button
+                size="small"
+                block
+                className="mb-2"
+                disabled={!detail || busy}
+                onClick={() => void onRegradeAll()}
+                title="按最新题目要求（标准答案 / 采分清单 / 自定义提示词）重判全班所有提交（含已确认）"
+              >
+                一键 AI 复测（全班）
+              </Button>
               <Segmented
                 block
                 size="small"
@@ -267,6 +479,15 @@ export function ReviewPage({
                   { label: '待复核', value: 'pending' },
                   { label: '已确认', value: 'confirmed' },
                 ]}
+              />
+              <Input
+                size="small"
+                allowClear
+                className="mt-2"
+                placeholder="搜索学号 / 姓名"
+                aria-label="搜索学生"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
               />
             </div>
 
@@ -373,25 +594,53 @@ export function ReviewPage({
             </div>
 
             <div className="flex-1 overflow-auto bg-slate-100/70 p-4">
-              {centerView === 'image' && activePage?.preview_url ? (
-                <div className="flex justify-center">
-                  <img
-                    src={activePage.preview_url}
-                    alt={`${currentSub.student_name} 答卷第 ${pageIdx + 1} 页`}
-                    style={{ width: `${zoom}%` }}
-                    className="max-w-none rounded-xl border border-slate-200 bg-white shadow-sm"
-                  />
-                </div>
+              {centerView === 'image' ? (
+                activePage?.preview_url ? (
+                  <div className="flex justify-center">
+                    <img
+                      src={activePage.preview_url}
+                      alt={`${currentSub.student_name} 答卷第 ${pageIdx + 1} 页`}
+                      style={{ width: `${zoom}%` }}
+                      className="max-w-none rounded-xl border border-slate-200 bg-white shadow-sm"
+                    />
+                  </div>
+                ) : (
+                  <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前答卷暂无页面图片" />
+                )
               ) : (
                 <div className="space-y-3">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-500">
+                    <span className="font-semibold text-slate-700">颜色图例</span>
+                    <span>
+                      <mark className="rounded bg-emerald-200/80 px-1 font-semibold text-emerald-900">绿色</mark>{' '}
+                      命中得分点证据
+                    </span>
+                    <span>
+                      <mark className="rounded bg-rose-100 px-1 font-semibold text-rose-700">红色</mark>{' '}
+                      错位 / 错误依据
+                    </span>
+                    <span>右侧「得分点明细」可逐项核对</span>
+                  </div>
                   {currentSub.question_grades.map((g) => (
                     <Card key={g.id} bordered style={{ borderRadius: 12 }} bodyStyle={{ padding: 16 }}>
-                      <div className="mb-2 text-sm font-semibold text-slate-900">
-                        {g.question_no} · {g.question_title}
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-slate-900">
+                          {g.question_no} · {g.question_title}
+                        </span>
+                        {currentSub.pages.length > 1 && (
+                          <Select
+                            size="small"
+                            style={{ minWidth: 84 }}
+                            value={g.question_page_index ?? 0}
+                            options={currentSub.pages.map((p, i) => ({ value: i, label: `第 ${i + 1} 页` }))}
+                            onChange={(v) => void onRegradeGrade(currentSub.id, g.id, v as number)}
+                          />
+                        )}
                       </div>
                       <pre className="whitespace-pre-wrap font-mono text-sm leading-relaxed text-slate-700">
-                        {g.extracted_content_json.ocr_text || '暂无 OCR 识别文本'}
+                        {renderOcrWithScoreHighlight(g)}
                       </pre>
+                      <ScorePointTags grade={g} />
                       {(() => {
                         const std = detail?.questions.find((x) => x.id === g.question_id)?.standard_answer;
                         return std ? (
@@ -415,7 +664,58 @@ export function ReviewPage({
             bodyStyle={{ padding: 0, display: 'flex', flexDirection: 'column', minHeight: 0 }}
             className="!flex !min-h-0 !flex-col overflow-hidden"
           >
-            <div className="flex-1 space-y-3 overflow-y-auto p-4">
+            {/* 顶部固定：参考答案对照（中间始终显示学生答卷，无需切换视图） */}
+            <div className="shrink-0 border-b border-slate-200 p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="text-sm font-semibold text-slate-900">参考答案</span>
+                {referenceGrades.length > 1 && (
+                  <Select
+                    aria-label="切换参考图题目"
+                    size="small"
+                    style={{ minWidth: 180 }}
+                    value={activeRefGrade?.question_id}
+                    onChange={(v: number) => setRefQuestionId(v)}
+                    options={referenceGrades.map((g) => ({
+                      value: g.question_id,
+                      label: `${g.question_no} · ${g.question_title}`,
+                    }))}
+                  />
+                )}
+              </div>
+              {activeRefGrade ? (
+                <div className="space-y-2">
+                  <div className="text-xs text-slate-500">
+                    {activeRefGrade.question_no} · {activeRefGrade.question_title}
+                  </div>
+                  {activeRefGrade.reference_image_url ? (
+                    <div className="flex max-h-[240px] justify-center overflow-auto rounded-xl border border-slate-200 bg-white p-2">
+                      <img
+                        src={activeRefGrade.reference_image_url}
+                        alt={`${activeRefGrade.question_no} 标准参考答案`}
+                        style={{ width: '100%', maxWidth: 440 }}
+                        className="rounded-lg bg-white object-contain"
+                      />
+                    </div>
+                  ) : activeRefText ? (
+                    <pre className="max-h-[200px] overflow-auto whitespace-pre-wrap rounded-xl border border-indigo-200 bg-indigo-50/60 p-3 font-mono text-xs leading-relaxed text-slate-700">
+                      {activeRefText}
+                    </pre>
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-slate-300 p-4 text-center text-xs text-slate-500">
+                      本题未上传标准参考图，可到「题目与标准」页上传。
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="rounded-xl border border-dashed border-slate-300 p-4 text-center text-xs text-slate-500">
+                  {currentSub.question_grades.length === 0
+                    ? '本题尚无判分结果'
+                    : '本题未上传标准参考图，可到「题目与标准」页上传。'}
+                </div>
+              )}
+            </div>
+
+            <div ref={scoreScrollRef} className="flex-1 space-y-3 overflow-y-auto p-4">
               {currentSub.question_grades.map((g) => (
                 <div
                   key={g.id}
@@ -454,20 +754,33 @@ export function ReviewPage({
 
                   {g.feedback && <p className="mt-2 text-sm leading-relaxed text-slate-600">{g.feedback}</p>}
 
-                  {g.capability_tier === 'L3_CIRCUIT_DRAWING' && (
-                    <div className="mt-2.5">
-                      <Button
-                        size="small"
-                        type="primary"
-                        ghost
-                        onClick={() => {
-                          const found = l3Grades.findIndex((item) => item.question_id === g.question_id);
-                          if (found >= 0) setL3Idx(found);
-                          onChangeReviewMode('diagram');
-                        }}
-                      >
-                        打开双图对照与清单
-                      </Button>
+                  {/* 得分点明细：颜色加重展示得分的地方，供人工核对得分是否正确 */}
+                  <ScorePointDetailPanel grade={g} />
+
+                  {(g.reference_image_url || g.capability_tier === 'L3_CIRCUIT_DRAWING') && (
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                      {g.reference_image_url && (
+                        <Button
+                          size="small"
+                          onClick={() => openReference(g.question_id)}
+                        >
+                          对照参考答案
+                        </Button>
+                      )}
+                      {g.capability_tier === 'L3_CIRCUIT_DRAWING' && (
+                        <Button
+                          size="small"
+                          type="primary"
+                          ghost
+                          onClick={() => {
+                            const found = l3Grades.findIndex((item) => item.question_id === g.question_id);
+                            if (found >= 0) setL3Idx(found);
+                            onChangeReviewMode('diagram');
+                          }}
+                        >
+                          打开双图对照与清单
+                        </Button>
+                      )}
                     </div>
                   )}
 
@@ -506,21 +819,32 @@ export function ReviewPage({
             {/* 粘性底部确认栏 */}
             <div className="flex shrink-0 flex-col gap-1.5 border-t border-slate-200 bg-white px-4 py-3">
               {isPendingOcr && <p className="text-xs text-amber-700">请先在收图页执行批量初评后再终审</p>}
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-sm text-slate-700">
                   终审总分：
                   <strong className="text-lg font-bold text-indigo-700">{currentTotal}</strong> /{' '}
                   {detail.total_score}
                 </div>
-                <Button
-                  type="primary"
-                  onClick={() => void onConfirmCurrent()}
-                  disabled={busy || !canConfirm}
-                  loading={busy}
-                  style={{ background: canConfirm ? '#059669' : undefined }}
-                >
-                  确认终审并切换下一份
-                </Button>
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="small"
+                    disabled={busy}
+                    loading={busy}
+                    onClick={() => void onRegradeCurrent()}
+                    title="按最新题目要求（标准答案 / 采分清单 / 自定义提示词）重新判本份全部题目"
+                  >
+                    AI 复测本份
+                  </Button>
+                  <Button
+                    type="primary"
+                    onClick={() => void onConfirmCurrent()}
+                    disabled={busy || !canConfirm}
+                    loading={busy}
+                    style={{ background: canConfirm ? '#059669' : undefined }}
+                  >
+                    确认终审并切换下一份
+                  </Button>
+                </div>
               </div>
             </div>
           </Card>

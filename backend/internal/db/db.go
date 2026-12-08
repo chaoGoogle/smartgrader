@@ -174,6 +174,7 @@ func Migrate(conn *sql.DB) error {
 			attention_reason TEXT NOT NULL DEFAULT '',
 			feedback TEXT NOT NULL DEFAULT '',
 			teacher_adjusted INTEGER NOT NULL DEFAULT 0,
+			question_page_index INTEGER NULL,
 			CONSTRAINT uq_submission_question UNIQUE (submission_id, question_id)
 		);`,
 		`CREATE INDEX IF NOT EXISTS ix_submission_question_grades_submission_id ON submission_question_grades (submission_id);`,
@@ -183,6 +184,28 @@ func Migrate(conn *sql.DB) error {
 	for _, stmt := range stmts {
 		if _, err := conn.Exec(stmt); err != nil {
 			return fmt.Errorf("exec migration statement: %w", err)
+		}
+	}
+
+	// 幂等补列：旧库 submission_question_grades 缺 question_page_index（题-页绑定）
+	gcols, gerr := conn.Query(`PRAGMA table_info(submission_question_grades)`)
+	if gerr != nil {
+		return fmt.Errorf("pragma table_info(submission_question_grades): %w", gerr)
+	}
+	hasPageIdx := false
+	for gcols.Next() {
+		var cid, notnull, pk int
+		var name string
+		var typ string
+		var dflt any
+		if scanErr := gcols.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); scanErr == nil && name == "question_page_index" {
+			hasPageIdx = true
+		}
+	}
+	gcols.Close()
+	if !hasPageIdx {
+		if _, aerr := conn.Exec(`ALTER TABLE submission_question_grades ADD COLUMN question_page_index INTEGER NULL`); aerr != nil {
+			return fmt.Errorf("alter submission_question_grades: %w", aerr)
 		}
 	}
 
