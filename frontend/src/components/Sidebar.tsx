@@ -58,10 +58,12 @@ export function Sidebar({
           <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-indigo-600 text-xs font-bold text-white">
             计组
           </div>
-          <div className="min-w-0">
-            <div className="truncate text-sm font-bold text-white">计算机组成与结构</div>
-            <div className="truncate text-xs text-slate-400">作业批改系统</div>
-          </div>
+          {!collapsed && (
+            <div className="min-w-0">
+              <div className="truncate text-sm font-bold text-white">计算机组成与结构</div>
+              <div className="truncate text-xs text-slate-400">作业批改系统</div>
+            </div>
+          )}
         </div>
       </div>
 

@@ -573,8 +573,8 @@ export function RubricPage({
 
             {/* 采分核查清单 */}
             <div>
-              <div className="mb-3 flex items-center justify-between">
-                <div>
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
                   <h3 className="text-sm font-semibold text-slate-900">
                     采分核查清单 ({form.checklist_items_json.length})
                   </h3>
@@ -585,7 +585,7 @@ export function RubricPage({
                     <p className="mt-1 text-xs font-medium text-indigo-700">{analyzeNote}</p>
                   )}
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex shrink-0 items-center gap-2">
                   <Button
                     icon={<ThunderboltOutlined />}
                     loading={analyzing}
