@@ -77,7 +77,7 @@ await page.getByRole('button', { name: /删\s*除/ }).last().click();
 await page.waitForTimeout(1000);
 console.log('删除参考图后:', await count());
 
-// 空清单题目：上传参考图应填充预置草案（补位不覆盖）
+// 空清单题目：上传/删除参考图均不改动清单（仅「AI 分析采分点」推导）
 const q2Res = await page.request.post(`/api/assignments/${asg.id}/questions`, {
   data: {
     order_index: 2, question_no: '第 2 题', title: '空清单题', capability_tier: 'L1_TEXT',
@@ -98,6 +98,16 @@ await page.locator('input[type="file"][accept="image/*"]').setInputFiles({
   buffer: Buffer.from(FIXTURE, 'base64'),
 });
 await page.waitForTimeout(1200);
-console.log('空清单题上传参考图后（应填预置 4）:', await count());
+console.log('空清单题上传参考图后（应保持 0，不再补位预置）:', await count());
+
+// 一键删除：切回第 1 题（2 项清单）→ 点「一键删除」→ Popconfirm 确认 → 0
+await page.getByRole('button', { name: /CISC/ }).first().click();
+await page.waitForTimeout(400);
+console.log('切回第 1 题（应 2 项）:', await count());
+await page.getByRole('button', { name: /一键删除/ }).click();
+await page.waitForTimeout(300);
+await page.getByRole('button', { name: /删\s*除/ }).last().click();
+await page.waitForTimeout(400);
+console.log('一键删除确认后（应 0）:', await count());
 
 await browser.close();

@@ -484,12 +484,9 @@ export default function App(): React.ReactElement {
       const slim = await slimImageBeforeUpload(file, 2560);
       const capabilityTier = overrides?.capability_tier ?? question.capability_tier;
       const res = await reverseRubricImage(capabilityTier, slim.file);
-      // 参考图只补位不覆盖：清单/验算插件/参数已配置时保留教师编辑，
-      // 仅为空时填充题型预置草案（推导清单交给「AI 分析采分点」）。
-      const keepChecklist =
-        question.checklist_items_json.length > 0
-          ? question.checklist_items_json
-          : res.checklist_items;
+      // 参考图只传图不推导：采分核查清单不随上传/替换/删除参考图变化，
+      // 仅由「AI 分析采分点」读取图片+题目+标准答案推导回填；
+      // 表单里未保存的清单编辑经 overrides 一并带上，避免被旧题目数据覆盖。
       const keepPlugin = question.verifier_plugin ?? res.verifier_plugin;
       const keepParams =
         Object.keys(question.verifier_params_json || {}).length > 0
@@ -509,7 +506,8 @@ export default function App(): React.ReactElement {
         standard_answer: overrides?.standard_answer ?? question.standard_answer,
         verifier_plugin: keepPlugin,
         verifier_params_json: keepParams,
-        checklist_items_json: keepChecklist,
+        checklist_items_json:
+          overrides?.checklist_items_json ?? question.checklist_items_json,
         custom_prompt: overrides?.custom_prompt ?? question.custom_prompt,
       });
       await refreshActiveAssignment(activeId);

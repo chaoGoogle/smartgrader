@@ -217,6 +217,13 @@ export function RubricPage({
     });
   };
 
+  // 一键删除：清空当前采分核查清单（纯本地表单操作，随「保存修改」生效）。
+  const handleClearChecklist = () => {
+    if (!form) return;
+    setForm({ ...form, checklist_items_json: [] });
+    setAnalyzeNote('');
+  };
+
   // 一键 AI 分析采分点：题目/标准答案/（可选）参考图 → 推导清单回填编辑器（不落库，随保存生效）。
   const handleAnalyzeChecklist = async () => {
     if (!form || analyzing) return;
@@ -515,8 +522,8 @@ export function RubricPage({
                     <h3 className="text-sm font-semibold text-slate-900">标准参考图</h3>
                     <p className="text-xs text-slate-500">
                       {activeQuestion.reference_image_url
-                        ? '可重新上传替换当前参考图，也可删除；采分清单与验算配置保持不变'
-                        : '清单为空时自动填充预置草案；配合「AI 分析采分点」可由参考图推导清单'}
+                        ? '可重新上传替换当前参考图，也可删除；采分核查清单与验算配置保持不变'
+                        : '上传/替换参考图不会改动采分核查清单；点「AI 分析采分点」由参考图+题目+标准答案推导'}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -535,6 +542,7 @@ export function RubricPage({
                           diagram_as_scoring_point: form.diagram_as_scoring_point,
                           custom_prompt: form.custom_prompt,
                           standard_answer: form.standard_answer,
+                          checklist_items_json: form.checklist_items_json,
                         });
                         return false;
                       }}
@@ -598,13 +606,27 @@ export function RubricPage({
                   <Button icon={<PlusOutlined />} onClick={handleAddChecklistItem}>
                     添加采分点
                   </Button>
+                  {form.checklist_items_json.length > 0 && (
+                    <Popconfirm
+                      title="一键删除全部采分点"
+                      description="清空当前采分核查清单；可手动重新添加，或点「AI 分析采分点」一键推导。"
+                      okText="删除"
+                      cancelText="取消"
+                      okButtonProps={{ danger: true }}
+                      onConfirm={handleClearChecklist}
+                    >
+                      <Button danger icon={<DeleteOutlined />}>
+                        一键删除
+                      </Button>
+                    </Popconfirm>
+                  )}
                 </div>
               </div>
 
               {form.checklist_items_json.length === 0 ? (
                 <Empty
                   image={Empty.PRESENTED_IMAGE_SIMPLE}
-                  description="暂无采分核查项，可手动添加或上传标准参考图自动生成。"
+                  description="暂无采分核查项，可手动添加，或点「AI 分析采分点」由题目/标准答案/参考图一键推导。"
                 />
               ) : (
                 <div className="space-y-2.5">
