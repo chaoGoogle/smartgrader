@@ -484,6 +484,19 @@ export default function App(): React.ReactElement {
       const slim = await slimImageBeforeUpload(file, 2560);
       const capabilityTier = overrides?.capability_tier ?? question.capability_tier;
       const res = await reverseRubricImage(capabilityTier, slim.file);
+      // 参考图只补位不覆盖：清单/验算插件/参数已配置时保留教师编辑，
+      // 仅为空时填充题型预置草案（推导清单交给「AI 分析采分点」）。
+      const keepChecklist =
+        question.checklist_items_json.length > 0
+          ? question.checklist_items_json
+          : res.checklist_items;
+      const keepPlugin = question.verifier_plugin ?? res.verifier_plugin;
+      const keepParams =
+        Object.keys(question.verifier_params_json || {}).length > 0
+          ? question.verifier_params_json
+          : Object.keys(res.verifier_params || {}).length > 0
+            ? res.verifier_params
+            : question.verifier_params_json;
       await updateQuestion(question.id, {
         order_index: overrides?.order_index ?? question.order_index,
         question_no: overrides?.question_no ?? question.question_no,
@@ -494,13 +507,9 @@ export default function App(): React.ReactElement {
         diagram_as_scoring_point:
           overrides?.diagram_as_scoring_point ?? question.diagram_as_scoring_point,
         standard_answer: overrides?.standard_answer ?? question.standard_answer,
-        verifier_plugin: res.verifier_plugin ?? question.verifier_plugin,
-        verifier_params_json:
-          Object.keys(res.verifier_params || {}).length > 0
-            ? res.verifier_params
-            : question.verifier_params_json,
-        checklist_items_json:
-          res.checklist_items.length > 0 ? res.checklist_items : question.checklist_items_json,
+        verifier_plugin: keepPlugin,
+        verifier_params_json: keepParams,
+        checklist_items_json: keepChecklist,
         custom_prompt: overrides?.custom_prompt ?? question.custom_prompt,
       });
       await refreshActiveAssignment(activeId);

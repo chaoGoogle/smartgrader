@@ -515,8 +515,8 @@ export function RubricPage({
                     <h3 className="text-sm font-semibold text-slate-900">标准参考图</h3>
                     <p className="text-xs text-slate-500">
                       {activeQuestion.reference_image_url
-                        ? '可重新上传替换当前参考图（会同步更新采分核查清单），也可删除'
-                        : '上传参考图后将自动生成采分核查清单，并用于人工复核对照'}
+                        ? '可重新上传替换当前参考图，也可删除；采分清单与验算配置保持不变'
+                        : '清单为空时自动填充预置草案；配合「AI 分析采分点」可由参考图推导清单'}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -540,7 +540,7 @@ export function RubricPage({
                       }}
                     >
                       <Button icon={<UploadOutlined />} disabled={busy} type="primary" ghost>
-                        {activeQuestion.reference_image_url ? '替换参考图' : '上传参考图并生成清单'}
+                        {activeQuestion.reference_image_url ? '替换参考图' : '上传标准参考图'}
                       </Button>
                     </Upload>
                     {activeQuestion.reference_image_url && (
