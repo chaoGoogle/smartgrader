@@ -457,6 +457,46 @@ func TestRegradeSubmissionEndpoint(t *testing.T) {
 	}
 }
 
+// TestImportRosterEndpoint 验证 Excel/CSV 名单解析路由：上传文件返回去重名单草案（不落库）。
+func TestImportRosterEndpoint(t *testing.T) {
+	srv := newTestServer(t)
+	tok, _ := registerUser(t, srv, "roster_admin", "名单管理员", "password123")
+	asg := createDemoAssignment(t, srv, tok)
+
+	rec := doMultipartUpload(
+		t, srv, fmt.Sprintf("/api/assignments/%d/import-roster", asg.ID), tok,
+		"roster.csv", []byte("学号,姓名\n202601,张小明\n202602,王雨桐\n202601,重复\n"), nil,
+	)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("import-roster = %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		RosterJSON []struct {
+			StudentNo   string `json:"student_no"`
+			StudentName string `json:"student_name"`
+		} `json:"roster_json"`
+		Count int `json:"count"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode import-roster: %s", rec.Body.String())
+	}
+	if resp.Count != 2 || resp.RosterJSON[0].StudentNo != "202601" || resp.RosterJSON[1].StudentName != "王雨桐" {
+		t.Fatalf("unexpected roster response: %+v", resp)
+	}
+
+	// 草案不落库：任务名单仍为空
+	getRec := doJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/assignments/%d", asg.ID), tok, nil)
+	var det struct {
+		RosterCount int `json:"roster_count"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &det); err != nil {
+		t.Fatalf("decode assignment: %s", getRec.Body.String())
+	}
+	if det.RosterCount != 0 {
+		t.Fatalf("expected roster untouched by parse-only endpoint, got %d", det.RosterCount)
+	}
+}
+
 func createDemoAssignment(t *testing.T, srv *Server, tok string) AssignmentSummary {
 	t.Helper()
 	rec := doJSON(t, srv, http.MethodPost, "/api/assignments", tok, map[string]any{

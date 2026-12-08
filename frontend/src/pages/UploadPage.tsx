@@ -27,6 +27,9 @@ interface UploadPageProps {
     autoGrade: boolean,
   ) => Promise<boolean>;
   onSaveRoster: (roster: Array<{ student_no: string; student_name: string }>) => Promise<boolean>;
+  onImportRosterFile: (
+    file: File,
+  ) => Promise<Array<{ student_no: string; student_name: string }>>;
   onTriggerGrading: () => Promise<void>;
   onDeleteSubmission: (submissionId: number, studentName: string) => Promise<void>;
   onOpenReviewForStudent: (submissionId: number) => void;
@@ -54,6 +57,7 @@ export function UploadPage({
   onUploadHomework,
   onBatchUploadHomework,
   onSaveRoster,
+  onImportRosterFile,
   onTriggerGrading,
   onDeleteSubmission,
   onOpenReviewForStudent,
@@ -68,6 +72,7 @@ export function UploadPage({
   const [rosterModalOpen, setRosterModalOpen] = useState(false);
   const [rosterDraft, setRosterDraft] = useState('');
   const [rosterError, setRosterError] = useState('');
+  const [rosterImporting, setRosterImporting] = useState(false);
 
   // 学生索引：已提交 > 名单/缺交，供搜索选择与批量绑定；同名学号以已提交姓名为准。
   const studentIndex = useMemo(() => {
@@ -167,6 +172,25 @@ export function UploadPage({
     );
     setRosterError('');
     setRosterModalOpen(true);
+  };
+
+  // Excel / CSV 导入：解析为草案并与现有名单合并（同学号以导入内容覆盖），回填文本域供教师确认。
+  const handleRosterFile = async (file: File) => {
+    setRosterImporting(true);
+    setRosterError('');
+    try {
+      const imported = await onImportRosterFile(file);
+      const map = new Map<string, { student_no: string; student_name: string }>();
+      for (const r of parseRosterText(rosterDraft)) map.set(r.student_no, r);
+      for (const r of imported) map.set(r.student_no, r);
+      setRosterDraft(
+        [...map.values()].map((r) => `${r.student_no},${r.student_name}`).join('\n'),
+      );
+    } catch (err) {
+      setRosterError((err as Error).message || '名单文件解析失败');
+    } finally {
+      setRosterImporting(false);
+    }
   };
 
   const statusTag = (s: SubmissionDetail) => {
@@ -520,6 +544,23 @@ export function UploadPage({
           }
         }}
       >
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <span className="text-xs font-medium text-slate-700">
+            粘贴名单（每行：学号,姓名）
+          </span>
+          <Upload
+            accept=".xlsx,.xlsm,.csv"
+            showUploadList={false}
+            beforeUpload={(file) => {
+              void handleRosterFile(file as File);
+              return false;
+            }}
+          >
+            <Button size="small" loading={rosterImporting} disabled={busy}>
+              {rosterImporting ? '解析中…' : 'Excel / CSV 导入'}
+            </Button>
+          </Upload>
+        </div>
         <Input.TextArea
           rows={8}
           value={rosterDraft}
@@ -527,8 +568,8 @@ export function UploadPage({
           placeholder={'每行：学号,姓名\n202601,张小明\n202602,王雨桐'}
         />
         <p className="mt-2 text-xs text-slate-500">
-          解析到 {parseRosterText(rosterDraft).length} 名学生（支持英文逗号 / 中文逗号 / Tab
-          分隔，姓名缺省时以学号兜底）。保存后批量上传与复测队列即时生效。
+          Excel 自动识别「学号 / 姓名」表头列（无表头时第 1 列学号、第 2 列姓名），学号去重、
+          数值尾 .0 清理；与现有名单合并时同学号以导入内容覆盖。保存后批量上传与复测队列即时生效。
         </p>
         {rosterError && <p className="mt-1 text-sm text-rose-600">{rosterError}</p>}
       </Modal>

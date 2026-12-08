@@ -122,6 +122,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/assignments", s.requireAuth(s.handleCreateAssignment))
 	mux.HandleFunc("GET /api/assignments/{assignment_id}", s.requireAuth(s.handleGetAssignment))
 	mux.HandleFunc("PATCH /api/assignments/{assignment_id}", s.requireAuth(s.handlePatchAssignment))
+	mux.HandleFunc("POST /api/assignments/{assignment_id}/import-roster", s.requireAuth(s.handleImportRoster))
 	mux.HandleFunc("DELETE /api/assignments/{assignment_id}", s.requireAuth(s.handleDeleteAssignment))
 
 	mux.HandleFunc("POST /api/assignments/{assignment_id}/questions", s.requireAuth(s.handleCreateQuestion))

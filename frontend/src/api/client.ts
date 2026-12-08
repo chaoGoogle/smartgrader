@@ -503,6 +503,22 @@ export function regradeSubmission(submissionId: number): Promise<SubmissionDetai
   return requestJson(`/api/submissions/${submissionId}/regrade`, { method: 'POST' });
 }
 
+/**
+ * 上传 Excel / CSV 学生名单并解析为草案（不落库）。
+ * 收图页回填名单弹窗，教师确认后经 updateAssignment 保存。
+ */
+export function importRoster(
+  assignmentId: number,
+  file: File,
+): Promise<{ roster_json: Array<{ student_no: string; student_name: string }>; count: number }> {
+  const fd = new FormData();
+  fd.append('file', file);
+  return requestJson(`/api/assignments/${assignmentId}/import-roster`, {
+    method: 'POST',
+    body: fd,
+  });
+}
+
 export function testOcrConnection(): Promise<ConnectionProbe> {
   return requestJson('/api/settings/test-ocr', { method: 'POST' });
 }

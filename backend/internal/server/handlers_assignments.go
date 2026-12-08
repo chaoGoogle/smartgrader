@@ -218,6 +218,45 @@ func (s *Server) handlePatchAssignment(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, sum)
 }
 
+// handleImportRoster 解析上传的 Excel / CSV 学生名单为草案（不落库）：
+// 前端回填名单弹窗，教师确认后经 PATCH 保存。
+func (s *Server) handleImportRoster(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	assignmentID, err := parsePathID(r, "assignment_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, status, msg := s.loadOwnedAssignment(assignmentID, user.ID); status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+	if err := r.ParseMultipartForm(s.cfg.MaxUploadBytes()); err != nil {
+		writeError(w, http.StatusBadRequest, "解析上传文件失败")
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "缺少上传文件字段 file")
+		return
+	}
+	defer file.Close()
+	rawBytes, err := io.ReadAll(io.LimitReader(file, s.cfg.MaxUploadBytes()+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "读取名单文件失败")
+		return
+	}
+	entries, err := service.ParseRosterFile(header.Filename, rawBytes)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"roster_json": entries,
+		"count":       len(entries),
+	})
+}
+
 func (s *Server) handleDeleteAssignment(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	assignmentID, err := parsePathID(r, "assignment_id")

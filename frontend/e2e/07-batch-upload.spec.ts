@@ -5,10 +5,12 @@ import { createDemoAssignment, registerAndEnter } from './helpers';
 
 /** 上传夹具:48×32 渐变 PNG。 */
 const FIXTURE = resolve(dirname(fileURLToPath(import.meta.url)), 'fixtures/e2e-sample-photo.png');
+/** Excel 名单夹具：表头 学号|姓名 + 202616 赵六 / 202617 钱七。 */
+const ROSTER_XLSX = resolve(dirname(fileURLToPath(import.meta.url)), 'fixtures/roster.xlsx');
 
 /**
- * 批量上传全链路：收图页导入学生名单 → 切「批量上传」→ 一次拖入两张照片进入待上传队列
- * → 逐张搜索绑定学生 → 确认批量上传（排队上传 + 自动一键判分）→ 两份提交入列。
+ * 批量上传全链路：收图页粘贴 + Excel 导入学生名单 → 切「批量上传」→ 一次拖入两张照片
+ * 进入待上传队列 → 逐张搜索绑定学生 → 确认批量上传（排队上传 + 自动一键判分）→ 两份提交入列。
  */
 test('批量上传:导入名单 + 多学生绑定 + 排队上传一键判分', async ({ page }) => {
   await page.goto('/');
@@ -16,12 +18,17 @@ test('批量上传:导入名单 + 多学生绑定 + 排队上传一键判分', a
   await createDemoAssignment(page);
   await page.locator('aside').getByRole('button', { name: /收图与初评/ }).click();
 
-  // 1. 导入学生名单（2 名学生）
+  // 1. 粘贴名单 2 人 + Excel 导入再合并 2 人（同学号覆盖、去重）
   await page.getByRole('button', { name: '导入 / 更新名单' }).click();
   await page.getByPlaceholder(/每行：学号,姓名/).fill('202614,李思远\n202615,王五');
+  await page.locator('input[type="file"][accept*=".xlsx"]').setInputFiles(ROSTER_XLSX);
+  await expect(page.getByText(/解析到 2 名学生/)).toBeVisible();
+  const rosterInput = page.getByPlaceholder(/每行：学号,姓名/);
+  await expect(rosterInput).toHaveValue(/202616/);
+  await expect(rosterInput).toHaveValue(/202617/);
   await page.getByRole('button', { name: '保存名单' }).click();
-  await expect(page.getByText(/学生名单（2）/)).toBeVisible();
-  await expect(page.getByText(/未提交 2/)).toBeVisible();
+  await expect(page.getByText(/学生名单（4）/)).toBeVisible();
+  await expect(page.getByText(/未提交 4/)).toBeVisible();
 
   // 2. 切批量上传模式，一次加入两张照片 → 待上传队列
   await page.locator('.ant-segmented-item', { hasText: '批量上传' }).click();

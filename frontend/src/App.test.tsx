@@ -41,6 +41,7 @@ vi.mock('./api/client', () => ({
   fetchReviewQueue: vi.fn(),
   fetchSettings: vi.fn(),
   guestTeacher: vi.fn(),
+  importRoster: vi.fn(),
   reverseRubricImage: vi.fn(),
   regradeSubmission: vi.fn(),
   saveSettings: vi.fn(),

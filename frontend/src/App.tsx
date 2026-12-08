@@ -25,6 +25,7 @@ import {
   fetchCurrentUser,
   fetchGradeProgress,
   fetchReviewQueue,
+  importRoster,
   regradeGrade,
   regradeAllAssignment,
   regradeSubmission,
@@ -626,6 +627,16 @@ export default function App(): React.ReactElement {
     });
   };
 
+  // Excel / CSV 名单解析：返回去重草案，由收图页名单弹窗回填合并、教师确认保存。
+  const handleImportRosterFile = async (
+    file: File,
+  ): Promise<Array<{ student_no: string; student_name: string }>> => {
+    if (!activeId) return [];
+    const res = await importRoster(activeId, file);
+    notify(`解析到 ${res.count} 名学生`, 'success');
+    return res.roster_json;
+  };
+
   const handleTriggerGrading = async () => {
     if (!activeId) return;
     setBusy(true);
@@ -855,6 +866,7 @@ export default function App(): React.ReactElement {
               onUploadHomework={handleUploadHomework}
               onBatchUploadHomework={handleBatchUploadHomework}
               onSaveRoster={handleSaveRoster}
+              onImportRosterFile={handleImportRosterFile}
               onTriggerGrading={handleTriggerGrading}
               onDeleteSubmission={handleDeleteSubmission}
               onOpenReviewForStudent={(subId) => {
