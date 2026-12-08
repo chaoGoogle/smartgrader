@@ -53,34 +53,16 @@ export function Sidebar({
         collapsed ? 'w-16 px-2 py-4' : 'w-56 p-4'
       }`}
     >
-      <div
-        className={`mb-5 flex items-center border-b border-slate-800 pb-4 ${
-          collapsed ? 'justify-center' : 'justify-between'
-        }`}
-      >
-        <div className="flex items-center gap-2.5 overflow-hidden">
-          <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-indigo-600 text-sm font-bold text-white">
-            SG
+      <div className="mb-5 flex items-center border-b border-slate-800 pb-4">
+        <div className="flex min-w-0 items-center gap-2.5 overflow-hidden">
+          <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-indigo-600 text-xs font-bold text-white">
+            计组
           </div>
-          {!collapsed && (
-            <div className="min-w-0">
-              <div className="truncate text-sm font-bold text-white">SmartGrader</div>
-              <div className="truncate text-xs text-slate-400">手写阅卷工作台</div>
-            </div>
-          )}
+          <div className="min-w-0">
+            <div className="truncate text-sm font-bold text-white">计算机组成与结构</div>
+            <div className="truncate text-xs text-slate-400">作业批改系统</div>
+          </div>
         </div>
-        {!collapsed && (
-          <Button
-            type="text"
-            size="small"
-            onClick={onToggleCollapse}
-            title="收起侧边栏"
-            aria-label="收起侧边栏"
-            className="!text-slate-400 hover:!bg-slate-800 hover:!text-white"
-          >
-            «
-          </Button>
-        )}
       </div>
 
       {collapsed && (
@@ -149,11 +131,23 @@ export function Sidebar({
             {currentUser.display_name.slice(0, 1)}
           </div>
         ) : (
-          <div className="rounded-xl bg-slate-800/80 px-3 py-2.5">
-            <div className="truncate text-sm font-semibold text-white">{currentUser.display_name}</div>
-            <div className="text-xs text-slate-400">
-              {currentUser.role === 'admin' ? '系统管理员' : '授课教师'}
+          <div className="flex items-center gap-1.5">
+            <div className="min-w-0 flex-1 rounded-xl bg-slate-800/80 px-3 py-2.5">
+              <div className="truncate text-sm font-semibold text-white">{currentUser.display_name}</div>
+              <div className="text-xs text-slate-400">
+                {currentUser.role === 'admin' ? '系统管理员' : '授课教师'}
+              </div>
             </div>
+            <Button
+              type="text"
+              size="small"
+              onClick={onToggleCollapse}
+              title="收起侧边栏"
+              aria-label="收起侧边栏"
+              className="!text-slate-400 hover:!bg-slate-800 hover:!text-white"
+            >
+              «
+            </Button>
           </div>
         )}
       </div>

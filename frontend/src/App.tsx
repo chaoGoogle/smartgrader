@@ -52,6 +52,7 @@ import { OverviewPage } from './pages/OverviewPage';
 import type { PageId, ReviewMode, UploadLogItem } from './types';
 import { slimImageBeforeUpload } from './utils/imageSlimmer';
 import type { SlimmedImageResult } from './utils/imageSlimmer';
+import { COMPS_EXAMPLE_QUESTIONS } from './utils/compsExample';
 
 // 子页面按需加载：首屏只打包 OverviewPage，其余页面切到时才下载对应 chunk。
 const AnalyticsPage = React.lazy(() =>
@@ -233,10 +234,17 @@ export default function App(): React.ReactElement {
     course_name: string;
     total_score: number;
     roster?: Array<{ student_no: string; student_name: string }>;
+    with_examples?: boolean;
   }): Promise<boolean> => {
     setBusy(true);
     try {
       const created = await createAssignment(payload);
+      // 计组特殊优化：勾选时一键附带经典 4 题模板（CISC/RISC · Cache · 原码乘 · 图 3.13）
+      if (payload.with_examples) {
+        for (const q of COMPS_EXAMPLE_QUESTIONS) {
+          await createQuestion(created.id, q);
+        }
+      }
       setAssignments(await fetchAssignments());
       setActiveId(created.id);
       setReviewIdx(0);

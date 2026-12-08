@@ -1,6 +1,6 @@
-# AGENTS.md — SmartGrader 阅卷工作台
+# AGENTS.md — 计算机组成与结构作业批改系统（SmartGrader）
 
-面向《计算机组成原理》(408) 等专业课手写主观题的 AI 辅助批改与人工复核工作台。
+面向《计算机组成与结构》(408) 手写主观题的 AI 辅助批改与人工复核工作台。
 双包仓库：`backend/`（**纯 Go，`CGO_ENABLED=0`**）+ `frontend/`（React 18 + TS + Vite 6 + Tailwind 3 + **Ant Design 5**）。
 
 ## 常用命令（Windows / PowerShell 实测）
@@ -23,7 +23,7 @@ go build -o smartgrader-server.exe ./cmd/server
 npm install
 npm run dev      # 5173 端口，/api 代理到 127.0.0.1:8000
 npm run test     # Vitest 单元/组件测试（45 个用例，经 scripts/run-vitest.mjs 规范化盘符）
-npm run test:e2e # Playwright 全栈 E2E（webServer 自动拉起 Go 后端 + vite，7 个 spec）
+npm run test:e2e # Playwright 全栈 E2E（webServer 自动拉起 Go 后端 + vite，9 个 spec）
 npm run build    # = tsc && vite build，tsc 即类型门禁
 ```
 
@@ -53,7 +53,7 @@ npm run build    # = tsc && vite build，tsc 即类型门禁
   - `src/App.tsx`、`src/types.ts`、`src/api/client.ts`
   - `src/components/`：`Sidebar.tsx`、`Header.tsx`、`EmptyState.tsx`
   - `src/pages/`：`OverviewPage.tsx`、`RubricPage.tsx`（采分核查清单「AI 分析采分点」一键推导回填）、`UploadPage.tsx`（按学生/批量上传：名单导入、学生搜索绑定、待上传队列按文件名学号自动匹配、排队上传 + 一键判分）、`ReviewPage.tsx`（得分点明细面板 + OCR 证据颜色加重 + 一键 AI 复测本份/全班）、`AnalyticsPage.tsx`、`SettingsPage.tsx`
-  - `src/utils/imageSlimmer.ts`、`src/utils/roster.ts`（名单文本解析，总览/收图共用）、`src/hooks/usePrefetchNext.ts`
+  - `src/utils/imageSlimmer.ts`、`src/utils/roster.ts`（名单文本解析，总览/收图共用）、`src/utils/compsExample.ts`（计组经典 4 题模板：新建任务一键附带，E2E helper 共用）、`src/hooks/usePrefetchNext.ts`
 
 ## 约定
 

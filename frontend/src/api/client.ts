@@ -6,8 +6,8 @@ export interface TeacherProfile {
 }
 
 /**
- * SmartGrader v2.3 前端 REST API 客户端封装。
- * 与 FastAPI 后端 /api/* 生产路由一一对应。
+ * 计算机组成与结构作业批改系统（SmartGrader）v2.3 前端 REST API 客户端封装。
+ * 与 Go 后端 /api/* 生产路由一一对应。
  */
 
 export interface AssignmentSummary {

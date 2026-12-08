@@ -1,12 +1,13 @@
 import React, { useMemo, useState } from 'react';
-import { Button, Card, Empty, Form, Input, InputNumber, Modal, Select, Table, Tag } from 'antd';
+import { Button, Card, Checkbox, Empty, Form, Input, InputNumber, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { AssignmentSummary } from '../api/client';
 import { PageId } from '../types';
 import { parseRosterText } from '../utils/roster';
 
-/** 常见课程与满分预设：优先下拉选择，特殊情况再手动输入。 */
-const COURSE_PRESETS = ['计算机组成原理', '数据结构', '操作系统', '计算机网络'];
+/** 常见课程与满分预设：本课程「计算机组成与结构」置顶为默认，特殊情况再手动输入。 */
+const DEFAULT_COURSE = '计算机组成与结构';
+const COURSE_PRESETS = [DEFAULT_COURSE, '计算机组成原理', '数据结构', '操作系统', '计算机网络'];
 const CUSTOM = '__custom__';
 
 interface OverviewPageProps {
@@ -18,6 +19,7 @@ interface OverviewPageProps {
     course_name: string;
     total_score: number;
     roster?: Array<{ student_no: string; student_name: string }>;
+    with_examples?: boolean;
   }) => Promise<boolean>;
   onUpdateAssignment: (
     assignmentId: number,
@@ -51,12 +53,14 @@ export function OverviewPage({
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [title, setTitle] = useState('');
-  const [courseSelect, setCourseSelect] = useState<string | undefined>(undefined);
+  const [courseSelect, setCourseSelect] = useState<string | undefined>(DEFAULT_COURSE);
   const [courseCustom, setCourseCustom] = useState('');
   const [scoreSelect, setScoreSelect] = useState<number | typeof CUSTOM>(100);
   const [scoreCustom, setScoreCustom] = useState<number | null>(100);
   const [formError, setFormError] = useState('');
   const [rosterText, setRosterText] = useState('');
+  // 新建任务默认附带计组经典 4 题模板（CISC/RISC · Cache · 原码一位乘 · 图 3.13）
+  const [withExamples, setWithExamples] = useState(true);
 
   const kpis = useMemo(() => {
     const submitted = assignments.reduce((acc, a) => acc + a.submitted_count, 0);
@@ -79,11 +83,12 @@ export function OverviewPage({
     setEditingId(null);
     setFormError('');
     setTitle('');
-    setCourseSelect(undefined);
+    setCourseSelect(DEFAULT_COURSE);
     setCourseCustom('');
     setScoreSelect(100);
     setScoreCustom(100);
     setRosterText('');
+    setWithExamples(true);
   };
 
   const openCreate = () => {
@@ -139,6 +144,7 @@ export function OverviewPage({
       course_name: cleanedCourse,
       total_score: score,
       roster_json: roster,
+      with_examples: editingId === null ? withExamples : undefined,
     };
     const ok =
       editingId !== null
@@ -279,7 +285,7 @@ export function OverviewPage({
               id="new-task-title"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="例如：数据结构第 3 次课后作业"
+              placeholder="例如：计算机组成与结构第 3 次课后作业"
               allowClear
             />
           </Form.Item>
@@ -321,6 +327,16 @@ export function OverviewPage({
               />
             )}
           </Form.Item>
+          {editingId === null && (
+            <Form.Item>
+              <Checkbox
+                checked={withExamples}
+                onChange={(e) => setWithExamples(e.target.checked)}
+              >
+                附带计组经典示例题（CISC/RISC · Cache 直接映射 · 原码一位乘 · 图 3.13，共 4 题）
+              </Checkbox>
+            </Form.Item>
+          )}
           <Form.Item
             label="学生名单（选填导入，每行：学号,姓名）"
           >
