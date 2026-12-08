@@ -3,6 +3,8 @@ import { AssignmentDetail, SubmissionDetail } from '../api/client';
 import { EmptyState } from '../components/EmptyState';
 import { UploadLogItem } from '../types';
 
+const IMAGE_EXT_RE = /\.(jpe?g|png|webp|bmp|gif|heic)$/i;
+
 interface UploadPageProps {
   detail: AssignmentDetail | null;
   submissions: SubmissionDetail[];
@@ -13,7 +15,7 @@ interface UploadPageProps {
     studentName: string,
     files: File[],
     autoGrade: boolean,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   onTriggerGrading: () => Promise<void>;
   onDeleteSubmission: (submissionId: number, studentName: string) => Promise<void>;
   onOpenReviewForStudent: (submissionId: number) => void;
@@ -57,9 +59,11 @@ export function UploadPage({
       return;
     }
     setLocalError('');
-    await onUploadHomework(cleanedNo, cleanedName, files, autoGrade);
-    setStudentNo('');
-    setStudentName('');
+    const ok = await onUploadHomework(cleanedNo, cleanedName, files, autoGrade);
+    if (ok) {
+      setStudentNo('');
+      setStudentName('');
+    }
   };
 
   return (
@@ -74,9 +78,16 @@ export function UploadPage({
         onDrop={(e) => {
           e.preventDefault();
           setIsDragging(false);
-          const dropped = Array.from(e.dataTransfer.files).filter((f) =>
-            f.type.startsWith('image/'),
+          if (busy) return;
+          const allDropped = Array.from(e.dataTransfer.files);
+          if (allDropped.length === 0) return;
+          const dropped = allDropped.filter(
+            (f) => f.type.startsWith('image/') || IMAGE_EXT_RE.test(f.name),
           );
+          if (dropped.length === 0) {
+            setLocalError('未检测到支持的图片文件，请拖入 JPG / PNG / WebP 等格式图片');
+            return;
+          }
           void handleFiles(dropped);
         }}
         className={`rounded-xl border-2 border-dashed p-6 transition ${

@@ -2,19 +2,22 @@ import { existsSync } from 'node:fs';
 import { defineConfig, devices } from '@playwright/test';
 
 /**
- * 后端解释器：优先 backend/ 内 venv（Windows 本机开发），
- * CI（ubuntu）无 venv 时回退系统 python3（pip 已装 uvicorn）。
+ * 后端启动命令：优先使用已编译的纯 Go 二进制（启动极快），
+ * 若尚未编译（如 CI 直接跑）则回退 `go run ./cmd/server`。
  */
-const backendPython =
+const hasCompiledBin =
   process.platform === 'win32'
-    ? // Windows cmd.exe 无法解析以 ../ 开头的正斜杠程序路径,必须用反斜杠
-      '..\\backend\\.venv\\Scripts\\python.exe'
-    : existsSync('../backend/.venv/bin/python')
-      ? '../backend/.venv/bin/python'
-      : 'python3';
+    ? existsSync('../backend/smartgrader-server.exe')
+    : existsSync('../backend/smartgrader-server');
+
+const backendCommand = hasCompiledBin
+  ? process.platform === 'win32'
+    ? 'smartgrader-server.exe'
+    : './smartgrader-server'
+  : 'go run ./cmd/server';
 
 /**
- * Playwright E2E 配置：webServer 自动拉起后端（uvicorn，独立 e2e 库 + Mock 模式）
+ * Playwright E2E 配置：webServer 自动拉起 Go 后端（独立 e2e 库 + Mock 模式）
  * 与前端（vite dev，/api 代理到 8000），测试直打 5173 走真实全栈。
  * CI 下强制新起服务（不复用），保证限流器/库状态干净。
  */
@@ -37,13 +40,14 @@ export default defineConfig({
   },
   webServer: [
     {
-      command: `${backendPython} -m uvicorn app.main:app --port 8000`,
+      command: backendCommand,
       cwd: '../backend',
       url: 'http://127.0.0.1:8000/api/health',
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
       env: {
         // 独立 e2e 数据库与存储目录：不污染开发库；Mock 模式离线可跑全流程
+        PORT: '8000',
         SMARTGRADER_DATABASE_URL: 'sqlite:///./data/e2e.db',
         SMARTGRADER_STORAGE_DIR: './data/e2e-storage',
         PADDLEOCR_VL_MOCK_MODE: 'true',

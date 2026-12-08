@@ -1,0 +1,862 @@
+package server
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"strings"
+
+	"smartgrader/backend/internal/model"
+	"smartgrader/backend/internal/service"
+)
+
+// AssignmentSummary matches frontend AssignmentSummary.
+type AssignmentSummary struct {
+	ID                 int64   `json:"id"`
+	Title              string  `json:"title"`
+	CourseName         string  `json:"course_name"`
+	TotalScore         float64 `json:"total_score"`
+	QuestionCount      int     `json:"question_count"`
+	RosterCount        int     `json:"roster_count"`
+	SubmittedCount     int     `json:"submitted_count"`
+	GradedCount        int     `json:"graded_count"`
+	ConfirmedCount     int     `json:"confirmed_count"`
+	PendingReviewCount int     `json:"pending_review_count"`
+	CanPublishOfficial bool    `json:"can_publish_official"`
+}
+
+// QuestionItem matches frontend QuestionItem.
+type QuestionItem struct {
+	ID                    int64                 `json:"id"`
+	AssignmentID          int64                 `json:"assignment_id"`
+	OrderIndex            int                   `json:"order_index"`
+	QuestionNo            string                `json:"question_no"`
+	Title                 string                `json:"title"`
+	CapabilityTier        string                `json:"capability_tier"`
+	MaxScore              float64               `json:"max_score"`
+	ReferenceImageID      *int64                `json:"reference_image_id"`
+	ReferenceImageURL     *string               `json:"reference_image_url"`
+	DiagramAsScoringPoint bool                  `json:"diagram_as_scoring_point"`
+	VerifierPlugin        *string               `json:"verifier_plugin"`
+	VerifierParamsJSON    map[string]any        `json:"verifier_params_json"`
+	ChecklistItemsJSON    []model.ChecklistItem `json:"checklist_items_json"`
+	CustomPrompt          string                `json:"custom_prompt"`
+}
+
+// AssignmentDetail matches frontend AssignmentDetail.
+type AssignmentDetail struct {
+	AssignmentSummary
+	Questions       []QuestionItem      `json:"questions"`
+	MissingStudents []model.RosterEntry `json:"missing_students"`
+}
+
+func (s *Server) handleListAssignments(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	rows, err := s.db.Query(
+		`SELECT id FROM assignments WHERE owner_id = ? ORDER BY id DESC`,
+		user.ID,
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询作业任务列表失败")
+		return
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	_ = rows.Close()
+
+	list := make([]AssignmentSummary, 0, len(ids))
+	for _, id := range ids {
+		sum, err := s.buildAssignmentSummary(id)
+		if err == nil && sum != nil {
+			list = append(list, *sum)
+		}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+type createAssignmentRequest struct {
+	Title      string              `json:"title"`
+	CourseName string              `json:"course_name"`
+	TotalScore *float64            `json:"total_score"`
+	RosterJSON []model.RosterEntry `json:"roster_json"`
+}
+
+func (s *Server) handleCreateAssignment(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	var req createAssignmentRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		writeError(w, http.StatusBadRequest, "作业标题不能为空")
+		return
+	}
+	courseName := strings.TrimSpace(req.CourseName)
+	if courseName == "" {
+		courseName = "计算机组成原理 (408)"
+	}
+
+	totalScore := 100.0
+	if req.TotalScore != nil {
+		if math.IsNaN(*req.TotalScore) || math.IsInf(*req.TotalScore, 0) || *req.TotalScore <= 0 {
+			writeError(w, http.StatusBadRequest, "作业总分必须大于 0")
+			return
+		}
+		totalScore = *req.TotalScore
+	}
+
+	roster := req.RosterJSON
+	if roster == nil {
+		roster = []model.RosterEntry{}
+	}
+	rosterBytes, _ := json.Marshal(roster)
+
+	res, err := s.db.Exec(
+		`INSERT INTO assignments (owner_id, title, course_name, total_score, roster_json) VALUES (?, ?, ?, ?, ?)`,
+		user.ID, title, courseName, totalScore, string(rosterBytes),
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "创建作业任务失败")
+		return
+	}
+	id, _ := res.LastInsertId()
+
+	sum, err := s.buildAssignmentSummary(id)
+	if err != nil || sum == nil {
+		writeError(w, http.StatusInternalServerError, "读取新建作业失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, sum)
+}
+
+type patchAssignmentRequest struct {
+	Title      *string              `json:"title"`
+	CourseName *string              `json:"course_name"`
+	TotalScore *float64             `json:"total_score"`
+	RosterJSON *[]model.RosterEntry `json:"roster_json"`
+}
+
+func (s *Server) handlePatchAssignment(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	assignmentID, err := parsePathID(r, "assignment_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	asg, status, msg := s.loadOwnedAssignment(assignmentID, user.ID)
+	if status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+
+	var req patchAssignmentRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if req.Title != nil {
+		t := strings.TrimSpace(*req.Title)
+		if t == "" {
+			writeError(w, http.StatusBadRequest, "作业标题不能为空")
+			return
+		}
+		asg.Title = t
+	}
+	if req.CourseName != nil {
+		c := strings.TrimSpace(*req.CourseName)
+		if c != "" {
+			asg.CourseName = c
+		}
+	}
+	if req.TotalScore != nil {
+		if math.IsNaN(*req.TotalScore) || math.IsInf(*req.TotalScore, 0) || *req.TotalScore <= 0 {
+			writeError(w, http.StatusBadRequest, "作业总分必须大于 0")
+			return
+		}
+		asg.TotalScore = *req.TotalScore
+	}
+	if req.RosterJSON != nil {
+		if *req.RosterJSON == nil {
+			asg.Roster = []model.RosterEntry{}
+		} else {
+			asg.Roster = *req.RosterJSON
+		}
+	}
+
+	rosterBytes, _ := json.Marshal(asg.Roster)
+	_, err = s.db.Exec(
+		`UPDATE assignments SET title = ?, course_name = ?, total_score = ?, roster_json = ? WHERE id = ?`,
+		asg.Title, asg.CourseName, asg.TotalScore, string(rosterBytes), asg.ID,
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "更新作业任务失败")
+		return
+	}
+
+	sum, err := s.buildAssignmentSummary(asg.ID)
+	if err != nil || sum == nil {
+		writeError(w, http.StatusInternalServerError, "读取作业摘要失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, sum)
+}
+
+func (s *Server) handleDeleteAssignment(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	assignmentID, err := parsePathID(r, "assignment_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, status, msg := s.loadOwnedAssignment(assignmentID, user.ID); status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+
+	if _, err := s.db.Exec(`DELETE FROM assignments WHERE id = ?`, assignmentID); err != nil {
+		writeError(w, http.StatusInternalServerError, "删除作业任务失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"deleted_id": assignmentID,
+	})
+}
+
+func (s *Server) handleSeed408Demo(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "开启事务失败")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.Exec(
+		`INSERT INTO assignments (owner_id, title, course_name, total_score, roster_json) VALUES (?, ?, ?, ?, '[]')`,
+		user.ID, "计组期中手写大题（第 2–5 章）", "计算机组成原理 (408)", 100.0,
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "创建 408 示例任务失败")
+		return
+	}
+	assignmentID, _ := res.LastInsertId()
+
+	type presetSpec struct {
+		orderIndex int
+		questionNo string
+		tier       string
+		maxScore   float64
+	}
+	presets := []presetSpec{
+		{1, "第 1 题（简答）", model.TierL1Text, 20.0},
+		{2, "第 2 题（Cache）", model.TierL1DiagramCalc, 25.0},
+		{3, "第 3 题（原码乘）", model.TierL2BinaryVertical, 30.0},
+		{4, "第 4 题（图 3.13）", model.TierL3CircuitDrawing, 25.0},
+	}
+
+	for _, p := range presets {
+		draft := service.ReverseEngineerRubricFromTier(p.tier)
+		title, _ := draft["suggested_title"].(string)
+		diagBool, _ := draft["diagram_as_scoring_point"].(bool)
+		diagInt := 0
+		if diagBool {
+			diagInt = 1
+		}
+		var plugin any
+		if ps, ok := draft["verifier_plugin"].(string); ok && strings.TrimSpace(ps) != "" {
+			plugin = ps
+		}
+		paramsBytes, _ := json.Marshal(draft["verifier_params"])
+		if string(paramsBytes) == "null" || len(paramsBytes) == 0 {
+			paramsBytes = []byte("{}")
+		}
+		checklistBytes, _ := json.Marshal(draft["checklist_items"])
+		if string(checklistBytes) == "null" || len(checklistBytes) == 0 {
+			checklistBytes = []byte("[]")
+		}
+
+		_, err := tx.Exec(
+			`INSERT INTO assignment_questions (
+				assignment_id, order_index, question_no, title, capability_tier,
+				max_score, reference_image_id, diagram_as_scoring_point, verifier_plugin,
+				verifier_params_json, checklist_items_json, rubric_flags_json, custom_prompt
+			) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, '{}', '')`,
+			assignmentID, p.orderIndex, p.questionNo, title, p.tier,
+			p.maxScore, diagInt, plugin, string(paramsBytes), string(checklistBytes),
+		)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "写入 408 示例题目失败")
+			return
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		writeError(w, http.StatusInternalServerError, "提交 408 示例任务失败")
+		return
+	}
+
+	sum, err := s.buildAssignmentSummary(assignmentID)
+	if err != nil || sum == nil {
+		writeError(w, http.StatusInternalServerError, "读取示例任务失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, sum)
+}
+
+func (s *Server) handleGetAssignment(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	assignmentID, err := parsePathID(r, "assignment_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	asg, status, msg := s.loadOwnedAssignment(assignmentID, user.ID)
+	if status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+
+	sum, err := s.buildAssignmentSummary(assignmentID)
+	if err != nil || sum == nil {
+		writeError(w, http.StatusInternalServerError, "读取作业摘要失败")
+		return
+	}
+
+	questions, err := s.listQuestionItems(assignmentID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取题目列表失败")
+		return
+	}
+
+	submittedNos := make(map[string]struct{})
+	rows, err := s.db.Query(`SELECT student_no FROM submissions WHERE assignment_id = ?`, assignmentID)
+	if err == nil {
+		for rows.Next() {
+			var sno string
+			if rows.Scan(&sno) == nil {
+				submittedNos[sno] = struct{}{}
+			}
+		}
+		_ = rows.Close()
+	}
+
+	missing := make([]model.RosterEntry, 0)
+	for _, entry := range asg.Roster {
+		if _, ok := submittedNos[entry.StudentNo]; !ok {
+			missing = append(missing, entry)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, AssignmentDetail{
+		AssignmentSummary: *sum,
+		Questions:         questions,
+		MissingStudents:   missing,
+	})
+}
+
+type questionPayloadRequest struct {
+	OrderIndex            int                   `json:"order_index"`
+	QuestionNo            string                `json:"question_no"`
+	Title                 string                `json:"title"`
+	CapabilityTier        string                `json:"capability_tier"`
+	MaxScore              float64               `json:"max_score"`
+	ReferenceImageID      *int64                `json:"reference_image_id"`
+	DiagramAsScoringPoint bool                  `json:"diagram_as_scoring_point"`
+	VerifierPlugin        *string               `json:"verifier_plugin"`
+	VerifierParamsJSON    map[string]any        `json:"verifier_params_json"`
+	ChecklistItemsJSON    []model.ChecklistItem `json:"checklist_items_json"`
+	CustomPrompt          string                `json:"custom_prompt"`
+}
+
+func (s *Server) validateQuestionPayload(req *questionPayloadRequest, ownerID int64) (int, string) {
+	req.QuestionNo = strings.TrimSpace(req.QuestionNo)
+	req.Title = strings.TrimSpace(req.Title)
+	req.CapabilityTier = strings.TrimSpace(req.CapabilityTier)
+	if req.QuestionNo == "" {
+		return http.StatusBadRequest, "题号不能为空"
+	}
+	if req.Title == "" {
+		return http.StatusBadRequest, "题目标题不能为空"
+	}
+	if !model.ValidCapabilityTier(req.CapabilityTier) {
+		return http.StatusBadRequest, "不支持的能力分级：" + req.CapabilityTier
+	}
+	if math.IsNaN(req.MaxScore) || math.IsInf(req.MaxScore, 0) || req.MaxScore <= 0 {
+		return http.StatusBadRequest, "题目满分必须大于 0"
+	}
+	if req.OrderIndex <= 0 {
+		req.OrderIndex = 1
+	}
+	if req.ReferenceImageID != nil {
+		ok, err := s.userOwnsImageAsset(*req.ReferenceImageID, ownerID)
+		if err != nil || !ok {
+			return http.StatusBadRequest, "无效的标准参考图资产 ID"
+		}
+	}
+	if req.VerifierPlugin != nil {
+		trimmed := strings.TrimSpace(*req.VerifierPlugin)
+		if trimmed == "" {
+			req.VerifierPlugin = nil
+		} else {
+			req.VerifierPlugin = &trimmed
+		}
+	}
+	if req.VerifierParamsJSON == nil {
+		req.VerifierParamsJSON = map[string]any{}
+	}
+	if req.ChecklistItemsJSON == nil {
+		req.ChecklistItemsJSON = []model.ChecklistItem{}
+	}
+	return 0, ""
+}
+
+func (s *Server) handleCreateQuestion(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	assignmentID, err := parsePathID(r, "assignment_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, status, msg := s.loadOwnedAssignment(assignmentID, user.ID); status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+
+	var req questionPayloadRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if st, msg := s.validateQuestionPayload(&req, user.ID); st != 0 {
+		writeError(w, st, msg)
+		return
+	}
+
+	diagInt := 0
+	if req.DiagramAsScoringPoint {
+		diagInt = 1
+	}
+	paramsBytes, _ := json.Marshal(req.VerifierParamsJSON)
+	checklistBytes, _ := json.Marshal(req.ChecklistItemsJSON)
+
+	res, err := s.db.Exec(
+		`INSERT INTO assignment_questions (
+			assignment_id, order_index, question_no, title, capability_tier,
+			max_score, reference_image_id, diagram_as_scoring_point, verifier_plugin,
+			verifier_params_json, checklist_items_json, rubric_flags_json, custom_prompt
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?)`,
+		assignmentID, req.OrderIndex, req.QuestionNo, req.Title, req.CapabilityTier,
+		req.MaxScore, req.ReferenceImageID, diagInt, req.VerifierPlugin,
+		string(paramsBytes), string(checklistBytes), req.CustomPrompt,
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "创建题目失败")
+		return
+	}
+	qid, _ := res.LastInsertId()
+	q, err := s.getQuestionItem(qid)
+	if err != nil || q == nil {
+		writeError(w, http.StatusInternalServerError, "读取新建题目失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, q)
+}
+
+func (s *Server) handleUpdateQuestion(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	questionID, err := parsePathID(r, "question_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	assignmentID, status, msg := s.findQuestionParentAssignment(questionID, user.ID)
+	if status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+	_ = assignmentID
+
+	var req questionPayloadRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if st, msg := s.validateQuestionPayload(&req, user.ID); st != 0 {
+		writeError(w, st, msg)
+		return
+	}
+
+	diagInt := 0
+	if req.DiagramAsScoringPoint {
+		diagInt = 1
+	}
+	paramsBytes, _ := json.Marshal(req.VerifierParamsJSON)
+	checklistBytes, _ := json.Marshal(req.ChecklistItemsJSON)
+
+	_, err = s.db.Exec(
+		`UPDATE assignment_questions
+		    SET order_index = ?, question_no = ?, title = ?, capability_tier = ?,
+		        max_score = ?, reference_image_id = ?, diagram_as_scoring_point = ?,
+		        verifier_plugin = ?, verifier_params_json = ?, checklist_items_json = ?,
+		        custom_prompt = ?
+		  WHERE id = ?`,
+		req.OrderIndex, req.QuestionNo, req.Title, req.CapabilityTier,
+		req.MaxScore, req.ReferenceImageID, diagInt,
+		req.VerifierPlugin, string(paramsBytes), string(checklistBytes),
+		req.CustomPrompt, questionID,
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "更新题目失败")
+		return
+	}
+
+	q, err := s.getQuestionItem(questionID)
+	if err != nil || q == nil {
+		writeError(w, http.StatusInternalServerError, "读取更新后的题目失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, q)
+}
+
+func (s *Server) handleDeleteQuestion(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	questionID, err := parsePathID(r, "question_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	assignmentID, status, msg := s.findQuestionParentAssignment(questionID, user.ID)
+	if status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "开启事务失败")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`DELETE FROM assignment_questions WHERE id = ?`, questionID); err != nil {
+		writeError(w, http.StatusInternalServerError, "删除题目失败")
+		return
+	}
+
+	// Recalculate ai_draft_total and final_total for all submissions in this assignment.
+	subRows, err := tx.Query(
+		`SELECT id, review_status, final_total FROM submissions WHERE assignment_id = ?`,
+		assignmentID,
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询受影响答卷失败")
+		return
+	}
+	type subRec struct {
+		id         int64
+		status     string
+		hasFinal   bool
+	}
+	var affected []subRec
+	for subRows.Next() {
+		var sr subRec
+		var ft sql.NullFloat64
+		if err := subRows.Scan(&sr.id, &sr.status, &ft); err == nil {
+			sr.hasFinal = ft.Valid
+			affected = append(affected, sr)
+		}
+	}
+	_ = subRows.Close()
+
+	for _, sr := range affected {
+		var draftSum, finalSum float64
+		err := tx.QueryRow(
+			`SELECT COALESCE(SUM(ai_draft_score), 0.0),
+			        COALESCE(SUM(COALESCE(final_score, ai_draft_score)), 0.0)
+			   FROM submission_question_grades
+			  WHERE submission_id = ?`,
+			sr.id,
+		).Scan(&draftSum, &finalSum)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "重算答卷总分失败")
+			return
+		}
+		draftSum = round1(draftSum)
+		finalSum = round1(finalSum)
+
+		if sr.status == model.StatusTeacherConfirmed || sr.hasFinal {
+			_, err = tx.Exec(
+				`UPDATE submissions SET ai_draft_total = ?, final_total = ? WHERE id = ?`,
+				draftSum, finalSum, sr.id,
+			)
+		} else {
+			_, err = tx.Exec(
+				`UPDATE submissions SET ai_draft_total = ? WHERE id = ?`,
+				draftSum, sr.id,
+			)
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "更新答卷总分失败")
+			return
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		writeError(w, http.StatusInternalServerError, "提交删除事务失败")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"deleted_id": questionID,
+	})
+}
+
+func (s *Server) handleReverseRubric(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+
+	maxMem := s.cfg.MaxUploadBytes()
+	if err := r.ParseMultipartForm(maxMem); err != nil {
+		writeError(w, http.StatusBadRequest, "解析上传表单失败")
+		return
+	}
+
+	tier := strings.TrimSpace(r.FormValue("capability_tier"))
+	if tier == "" {
+		tier = model.TierL3CircuitDrawing
+	}
+	if !model.ValidCapabilityTier(tier) {
+		writeError(w, http.StatusBadRequest, "不支持的能力分级："+tier)
+		return
+	}
+
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "请上传标准参考图文件 (file)")
+		return
+	}
+	defer file.Close()
+
+	rawBytes, err := io.ReadAll(io.LimitReader(file, s.cfg.MaxUploadBytes()+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "读取上传图片失败")
+		return
+	}
+
+	asset, _, err := service.IngestImage(s.db, user.ID, s.storageDir, rawBytes, header.Filename, s.cfg.MaxUploadBytes())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// Best-effort OCR on the reference image using current runtime settings.
+	rt := s.loadRuntimeSettings(true)
+	ocrClient := service.BuildOCRClientFromSettings(s.cfg, &rt)
+	ocrText := ""
+	if ocrResp, ocrErr := ocrClient.ParseImageFile(r.Context(), asset.OCRPath, ""); ocrErr == nil && ocrResp != nil && len(ocrResp.Pages) > 0 {
+		ocrText = ocrResp.Pages[0].MarkdownText
+	}
+
+	draft := service.ReverseEngineerRubricFromTier(tier)
+	if ocrText != "" {
+		draft["ocr_text"] = ocrText
+	}
+	refURL := fmt.Sprintf("/api/images/%d/preview", asset.ID)
+
+	resp := map[string]any{
+		"reference_image_id":       asset.ID,
+		"reference_image_url":      refURL,
+		"suggested_title":          draft["suggested_title"],
+		"verifier_plugin":          draft["verifier_plugin"],
+		"verifier_params":          draft["verifier_params"],
+		"diagram_as_scoring_point": draft["diagram_as_scoring_point"],
+		"checklist_items":          draft["checklist_items"],
+		"note":                     draft["note"],
+		"draft":                    draft,
+	}
+	if ocrText != "" {
+		resp["ocr_text"] = ocrText
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// Assignment & Question DB helpers
+
+func (s *Server) loadOwnedAssignment(assignmentID, userID int64) (*model.Assignment, int, string) {
+	var a model.Assignment
+	var ownerID sql.NullInt64
+	var rosterRaw string
+	err := s.db.QueryRow(
+		`SELECT id, owner_id, title, course_name, total_score, roster_json FROM assignments WHERE id = ?`,
+		assignmentID,
+	).Scan(&a.ID, &ownerID, &a.Title, &a.CourseName, &a.TotalScore, &rosterRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, http.StatusNotFound, "作业任务不存在"
+	}
+	if err != nil {
+		return nil, http.StatusInternalServerError, "查询作业任务失败"
+	}
+	if !ownerID.Valid || ownerID.Int64 != userID {
+		return nil, http.StatusForbidden, "无权访问该作业任务"
+	}
+	v := ownerID.Int64
+	a.OwnerID = &v
+	a.Roster = []model.RosterEntry{}
+	_ = json.Unmarshal([]byte(rosterRaw), &a.Roster)
+	return &a, 0, ""
+}
+
+func (s *Server) findQuestionParentAssignment(questionID, userID int64) (int64, int, string) {
+	var assignmentID int64
+	var ownerID sql.NullInt64
+	err := s.db.QueryRow(
+		`SELECT q.assignment_id, a.owner_id
+		   FROM assignment_questions q
+		   JOIN assignments a ON a.id = q.assignment_id
+		  WHERE q.id = ?`,
+		questionID,
+	).Scan(&assignmentID, &ownerID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, http.StatusNotFound, "题目不存在"
+	}
+	if err != nil {
+		return 0, http.StatusInternalServerError, "查询题目失败"
+	}
+	if !ownerID.Valid || ownerID.Int64 != userID {
+		return 0, http.StatusForbidden, "无权操作该题目"
+	}
+	return assignmentID, 0, ""
+}
+
+func (s *Server) buildAssignmentSummary(assignmentID int64) (*AssignmentSummary, error) {
+	var sum AssignmentSummary
+	var rosterRaw string
+	err := s.db.QueryRow(
+		`SELECT id, title, course_name, total_score, roster_json FROM assignments WHERE id = ?`,
+		assignmentID,
+	).Scan(&sum.ID, &sum.Title, &sum.CourseName, &sum.TotalScore, &rosterRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var roster []model.RosterEntry
+	_ = json.Unmarshal([]byte(rosterRaw), &roster)
+	sum.RosterCount = len(roster)
+
+	_ = s.db.QueryRow(`SELECT COUNT(1) FROM assignment_questions WHERE assignment_id = ?`, assignmentID).Scan(&sum.QuestionCount)
+
+	_ = s.db.QueryRow(
+		`SELECT COUNT(1),
+		        COALESCE(SUM(CASE WHEN review_status IN ('ai_draft', 'teacher_confirmed') THEN 1 ELSE 0 END), 0),
+		        COALESCE(SUM(CASE WHEN review_status = 'teacher_confirmed' THEN 1 ELSE 0 END), 0)
+		   FROM submissions
+		  WHERE assignment_id = ?`,
+		assignmentID,
+	).Scan(&sum.SubmittedCount, &sum.GradedCount, &sum.ConfirmedCount)
+
+	sum.PendingReviewCount = sum.SubmittedCount - sum.ConfirmedCount
+	sum.CanPublishOfficial = sum.SubmittedCount > 0 && sum.PendingReviewCount == 0
+	return &sum, nil
+}
+
+func (s *Server) listQuestionItems(assignmentID int64) ([]QuestionItem, error) {
+	rows, err := s.db.Query(
+		`SELECT id, assignment_id, order_index, question_no, title, capability_tier,
+		        max_score, reference_image_id, diagram_as_scoring_point, verifier_plugin,
+		        verifier_params_json, checklist_items_json, custom_prompt
+		   FROM assignment_questions
+		  WHERE assignment_id = ?
+		  ORDER BY order_index ASC, id ASC`,
+		assignmentID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]QuestionItem, 0)
+	for rows.Next() {
+		q, err := scanQuestionItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, q)
+	}
+	return out, rows.Err()
+}
+
+func (s *Server) getQuestionItem(questionID int64) (*QuestionItem, error) {
+	rows, err := s.db.Query(
+		`SELECT id, assignment_id, order_index, question_no, title, capability_tier,
+		        max_score, reference_image_id, diagram_as_scoring_point, verifier_plugin,
+		        verifier_params_json, checklist_items_json, custom_prompt
+		   FROM assignment_questions
+		  WHERE id = ?`,
+		questionID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, nil
+	}
+	q, err := scanQuestionItem(rows)
+	if err != nil {
+		return nil, err
+	}
+	return &q, nil
+}
+
+func scanQuestionItem(rows *sql.Rows) (QuestionItem, error) {
+	var q QuestionItem
+	var refID sql.NullInt64
+	var diagInt int
+	var plugin sql.NullString
+	var paramsRaw, checklistRaw string
+	if err := rows.Scan(
+		&q.ID, &q.AssignmentID, &q.OrderIndex, &q.QuestionNo, &q.Title, &q.CapabilityTier,
+		&q.MaxScore, &refID, &diagInt, &plugin,
+		&paramsRaw, &checklistRaw, &q.CustomPrompt,
+	); err != nil {
+		return q, err
+	}
+	if refID.Valid {
+		v := refID.Int64
+		q.ReferenceImageID = &v
+		u := fmt.Sprintf("/api/images/%d/preview", v)
+		q.ReferenceImageURL = &u
+	}
+	q.DiagramAsScoringPoint = diagInt != 0
+	if plugin.Valid && strings.TrimSpace(plugin.String) != "" {
+		v := plugin.String
+		q.VerifierPlugin = &v
+	}
+	q.VerifierParamsJSON = map[string]any{}
+	_ = json.Unmarshal([]byte(paramsRaw), &q.VerifierParamsJSON)
+	q.ChecklistItemsJSON = []model.ChecklistItem{}
+	_ = json.Unmarshal([]byte(checklistRaw), &q.ChecklistItemsJSON)
+	return q, nil
+}

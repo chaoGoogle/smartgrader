@@ -1,0 +1,188 @@
+package db
+
+import (
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	_ "modernc.org/sqlite"
+)
+
+// Open opens a SQLite database from a SQLAlchemy-compatible URL (e.g. sqlite:///./data/smartgrader.db,
+// sqlite:///F:/path/to.db, or :memory:), applies concurrency/integrity PRAGMAs, and runs Migrate.
+func Open(databaseURL string) (*sql.DB, error) {
+	dsn := normalizeSQLiteDSN(databaseURL)
+	if dsn != ":memory:" && !strings.HasPrefix(dsn, "file::memory:") {
+		dir := filepath.Dir(dsn)
+		if dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, fmt.Errorf("create database directory %q: %w", dir, err)
+			}
+		}
+	}
+
+	conn, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %q: %w", dsn, err)
+	}
+
+	// SQLite write-safety: serialize writers through a single pooled connection.
+	conn.SetMaxOpenConns(1)
+
+	if err := conn.Ping(); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("ping sqlite: %w", err)
+	}
+
+	pragmas := []string{
+		"PRAGMA journal_mode=WAL;",
+		"PRAGMA synchronous=NORMAL;",
+		"PRAGMA foreign_keys=ON;",
+		"PRAGMA busy_timeout=5000;",
+	}
+	for _, p := range pragmas {
+		if _, err := conn.Exec(p); err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("apply %s: %w", p, err)
+		}
+	}
+
+	if err := Migrate(conn); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+
+	return conn, nil
+}
+
+func normalizeSQLiteDSN(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == ":memory:" {
+		return ":memory:"
+	}
+	for _, prefix := range []string{"sqlite+pysqlite:///", "sqlite:///"} {
+		if strings.HasPrefix(s, prefix) {
+			s = strings.TrimPrefix(s, prefix)
+			break
+		}
+	}
+	if s == "" || s == ":memory:" {
+		return ":memory:"
+	}
+	return filepath.FromSlash(s)
+}
+
+// Migrate creates all 7 SmartGrader tables, foreign keys, unique constraints, and indexes idempotently.
+func Migrate(conn *sql.DB) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS teacher_users (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			username TEXT NOT NULL UNIQUE,
+			display_name TEXT NOT NULL,
+			password_hash TEXT NOT NULL,
+			role TEXT NOT NULL DEFAULT 'teacher',
+			is_active INTEGER NOT NULL DEFAULT 1,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE INDEX IF NOT EXISTS ix_teacher_users_username ON teacher_users (username);`,
+
+		`CREATE TABLE IF NOT EXISTS system_settings (
+			key TEXT PRIMARY KEY,
+			value_json TEXT NOT NULL DEFAULT '{}',
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);`,
+
+		`CREATE TABLE IF NOT EXISTS image_assets (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			sha256 TEXT NOT NULL UNIQUE,
+			original_filename TEXT NOT NULL,
+			original_size_bytes INTEGER NOT NULL,
+			archive_size_bytes INTEGER NOT NULL,
+			width INTEGER NOT NULL,
+			height INTEGER NOT NULL,
+			archive_path TEXT NOT NULL,
+			ocr_path TEXT NOT NULL,
+			preview_path TEXT NOT NULL,
+			thumb_path TEXT NOT NULL,
+			allowed_owner_ids_json TEXT NOT NULL DEFAULT '[]',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE INDEX IF NOT EXISTS ix_image_assets_sha256 ON image_assets (sha256);`,
+
+		`CREATE TABLE IF NOT EXISTS assignments (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			owner_id INTEGER NULL REFERENCES teacher_users(id),
+			title TEXT NOT NULL,
+			course_name TEXT NOT NULL DEFAULT '计算机组成原理 (408)',
+			total_score REAL NOT NULL DEFAULT 100.0,
+			roster_json TEXT NOT NULL DEFAULT '[]',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE INDEX IF NOT EXISTS ix_assignments_owner_id ON assignments (owner_id);`,
+
+		`CREATE TABLE IF NOT EXISTS assignment_questions (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			assignment_id INTEGER NOT NULL REFERENCES assignments(id) ON DELETE CASCADE,
+			order_index INTEGER NOT NULL DEFAULT 1,
+			question_no TEXT NOT NULL,
+			title TEXT NOT NULL,
+			capability_tier TEXT NOT NULL DEFAULT 'L1_TEXT',
+			max_score REAL NOT NULL DEFAULT 20.0,
+			reference_image_id INTEGER NULL REFERENCES image_assets(id),
+			diagram_as_scoring_point INTEGER NOT NULL DEFAULT 1,
+			verifier_plugin TEXT NULL,
+			verifier_params_json TEXT NOT NULL DEFAULT '{}',
+			checklist_items_json TEXT NOT NULL DEFAULT '[]',
+			rubric_flags_json TEXT NOT NULL DEFAULT '{}',
+			custom_prompt TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE INDEX IF NOT EXISTS ix_assignment_questions_assignment_id ON assignment_questions (assignment_id);`,
+
+		`CREATE TABLE IF NOT EXISTS submissions (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			assignment_id INTEGER NOT NULL REFERENCES assignments(id) ON DELETE CASCADE,
+			student_no TEXT NOT NULL,
+			student_name TEXT NOT NULL,
+			page_image_ids_json TEXT NOT NULL DEFAULT '[]',
+			review_status TEXT NOT NULL DEFAULT 'pending_ocr',
+			priority_score REAL NOT NULL DEFAULT 0.0,
+			priority_tags_json TEXT NOT NULL DEFAULT '[]',
+			ai_draft_total REAL NOT NULL DEFAULT 0.0,
+			final_total REAL NULL,
+			teacher_comment TEXT NOT NULL DEFAULT '',
+			confirmed_at DATETIME NULL,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			CONSTRAINT uq_assignment_student UNIQUE (assignment_id, student_no)
+		);`,
+		`CREATE INDEX IF NOT EXISTS ix_submissions_assignment_id ON submissions (assignment_id);`,
+		`CREATE INDEX IF NOT EXISTS ix_submissions_review_status ON submissions (review_status);`,
+
+		`CREATE TABLE IF NOT EXISTS submission_question_grades (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			submission_id INTEGER NOT NULL REFERENCES submissions(id) ON DELETE CASCADE,
+			question_id INTEGER NOT NULL REFERENCES assignment_questions(id) ON DELETE CASCADE,
+			extracted_content_json TEXT NOT NULL DEFAULT '{}',
+			verifier_diff_json TEXT NOT NULL DEFAULT '{}',
+			checklist_state_json TEXT NOT NULL DEFAULT '[]',
+			cropped_diagram_path TEXT NULL,
+			ai_draft_score REAL NOT NULL DEFAULT 0.0,
+			final_score REAL NULL,
+			needs_attention INTEGER NOT NULL DEFAULT 0,
+			attention_reason TEXT NOT NULL DEFAULT '',
+			feedback TEXT NOT NULL DEFAULT '',
+			teacher_adjusted INTEGER NOT NULL DEFAULT 0,
+			CONSTRAINT uq_submission_question UNIQUE (submission_id, question_id)
+		);`,
+		`CREATE INDEX IF NOT EXISTS ix_submission_question_grades_submission_id ON submission_question_grades (submission_id);`,
+		`CREATE INDEX IF NOT EXISTS ix_submission_question_grades_question_id ON submission_question_grades (question_id);`,
+	}
+
+	for _, stmt := range stmts {
+		if _, err := conn.Exec(stmt); err != nil {
+			return fmt.Errorf("exec migration statement: %w", err)
+		}
+	}
+	return nil
+}

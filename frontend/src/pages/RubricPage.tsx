@@ -13,7 +13,7 @@ interface RubricPageProps {
   selectedQuestionIdx: number;
   onSelectQuestionIdx: (idx: number) => void;
   busy: boolean;
-  onCreateQuestion: (payload: QuestionPayload) => Promise<void>;
+  onCreateQuestion: (payload: QuestionPayload) => Promise<boolean>;
   onUpdateQuestion: (questionId: number, payload: QuestionPayload) => Promise<void>;
   onDeleteQuestion: (questionId: number, title: string) => Promise<void>;
   onReverseRubric: (question: QuestionItem, file: File) => Promise<void>;
@@ -87,6 +87,11 @@ export function RubricPage({
   const activeQuestion = detail ? (detail.questions[safeQuestionIdx] ?? null) : null;
 
   useEffect(() => {
+    setCreatingNew(false);
+    setFormError('');
+  }, [detail?.id]);
+
+  useEffect(() => {
     if (!detail) {
       setForm(null);
       setCreatingNew(false);
@@ -135,7 +140,7 @@ export function RubricPage({
           label: `采分点 ${nextIdx}`,
           desc: '',
           points: 5,
-          mode: 'manual',
+          mode: 'human_visual',
         },
       ],
     });
@@ -189,8 +194,10 @@ export function RubricPage({
       custom_prompt: form.custom_prompt,
     };
     if (creatingNew) {
-      await onCreateQuestion(payload);
-      setCreatingNew(false);
+      const ok = await onCreateQuestion(payload);
+      if (ok) {
+        setCreatingNew(false);
+      }
     } else if (activeQuestion) {
       await onUpdateQuestion(activeQuestion.id, payload);
     }
@@ -461,7 +468,7 @@ export function RubricPage({
                   {form.checklist_items_json.map((item, idx) => (
                     <div
                       key={item.id || idx}
-                      className="grid grid-cols-1 gap-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3 md:grid-cols-[1.2fr_2fr_90px_110px_auto] md:items-center"
+                      className="grid grid-cols-1 gap-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3 md:grid-cols-[1.2fr_2fr_90px_148px_auto] md:items-center"
                     >
                       <input
                         value={item.label}
@@ -493,9 +500,10 @@ export function RubricPage({
                         aria-label="核查方式"
                         className="rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm"
                       >
-                        <option value="auto">自动核查</option>
-                        <option value="manual">人工核查</option>
-                        <option value="verifier">程序验算</option>
+                        <option value="ai_precheck">AI 预检</option>
+                        <option value="human_visual">人工目视核查</option>
+                        <option value="code_verify">代码确定性验算</option>
+                        <option value="l1_semantic">语义要点核查</option>
                       </select>
                       <button
                         type="button"

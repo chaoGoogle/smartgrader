@@ -1,0 +1,666 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"math"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+
+	"smartgrader/backend/internal/config"
+	"smartgrader/backend/internal/db"
+	"smartgrader/backend/internal/model"
+)
+
+func newTestServer(t *testing.T) *Server {
+	t.Helper()
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "test.db")
+	storageDir := filepath.Join(tmpDir, "storage")
+
+	cfg := &config.Config{
+		DatabaseURL:                "sqlite:///" + filepath.ToSlash(dbPath),
+		StorageDir:                 storageDir,
+		JWTSecretKey:               "test-secret-key-0123456789abcdef0123456789abcdef",
+		JWTExpireMinutes:           60,
+		CORSAllowOrigins:           "http://localhost:5173",
+		MaxUploadMB:                10,
+		MaxImagePixels:             40_000_000,
+		GradingConcurrency:         2,
+		PaddleOCRVLBaseURL:         "http://localhost:8080",
+		PaddleOCRVLMockMode:        true,
+		PaddleOCRVLUseOrientation:  true,
+		PaddleOCRVLUseUnwarping:    true,
+		PaddleOCRVLTimeoutSeconds:  10,
+		LLMAPIBaseURL:              "http://localhost:1234/v1",
+		LLMModelName:               "mmpro",
+		LLMMockMode:                true,
+		LLMTimeoutSeconds:          10,
+		MandatoryHumanReviewLocked: true,
+	}
+
+	conn, err := db.Open(cfg.DatabaseURL)
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	return New(cfg, conn)
+}
+
+func makeTestPNG(t *testing.T, w, h int, seed byte) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, color.RGBA{
+				R: byte((x + int(seed)) % 256),
+				G: byte((y + int(seed)*3) % 256),
+				B: byte((x + y + int(seed)*7) % 256),
+				A: 255,
+			})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func doJSON(t *testing.T, srv *Server, method, path, token string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var reader io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		reader = bytes.NewReader(b)
+	}
+	req := httptest.NewRequest(method, path, reader)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	return rec
+}
+
+func doMultipartUpload(t *testing.T, srv *Server, path, token, filename string, fileBytes []byte, extraFields map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for k, v := range extraFields {
+		if err := mw.WriteField(k, v); err != nil {
+			t.Fatalf("write field %s: %v", k, err)
+		}
+	}
+	part, err := mw.CreateFormFile("file", filename)
+	if err != nil {
+		t.Fatalf("create form file: %v", err)
+	}
+	if _, err := part.Write(fileBytes); err != nil {
+		t.Fatalf("write file bytes: %v", err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close multipart: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, path, &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	return rec
+}
+
+func registerUser(t *testing.T, srv *Server, username, displayName, password string) (string, TeacherProfile) {
+	t.Helper()
+	rec := doJSON(t, srv, http.MethodPost, "/api/auth/register", "", map[string]string{
+		"username":     username,
+		"display_name": displayName,
+		"password":     password,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("register %s failed (%d): %s", username, rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		User        TeacherProfile `json:"user"`
+		AccessToken string         `json:"access_token"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode register resp: %v", err)
+	}
+	return resp.AccessToken, resp.User
+}
+
+func TestAuthAndGuestFlow(t *testing.T) {
+	srv := newTestServer(t)
+
+	// Health check
+	rec := doJSON(t, srv, http.MethodGet, "/api/health", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("health status = %d", rec.Code)
+	}
+	var health map[string]string
+	_ = json.Unmarshal(rec.Body.Bytes(), &health)
+	if health["status"] != "ok" || health["engine"] != "go" {
+		t.Fatalf("unexpected health: %+v", health)
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff header")
+	}
+
+	// Unauthenticated /me -> 401
+	rec = doJSON(t, srv, http.MethodGet, "/api/auth/me", "", nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauth /me, got %d", rec.Code)
+	}
+
+	// Register first user -> admin
+	adminTok, adminUser := registerUser(t, srv, "admin_one", "管理员甲", "password123")
+	if adminUser.Role != "admin" {
+		t.Fatalf("first registered user role = %q, want admin", adminUser.Role)
+	}
+
+	// Duplicate username -> 409
+	rec = doJSON(t, srv, http.MethodPost, "/api/auth/register", "", map[string]string{
+		"username":     "admin_one",
+		"display_name": "重复",
+		"password":     "password123",
+	})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate register = %d, want 409", rec.Code)
+	}
+
+	// Register second user -> teacher
+	_, teacherUser := registerUser(t, srv, "teacher_two", "教师乙", "password123")
+	if teacherUser.Role != "teacher" {
+		t.Fatalf("second registered user role = %q, want teacher", teacherUser.Role)
+	}
+
+	// Login with valid & invalid password
+	rec = doJSON(t, srv, http.MethodPost, "/api/auth/login", "", map[string]string{
+		"username": "admin_one",
+		"password": "wrong-password",
+	})
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong password = %d, want 401", rec.Code)
+	}
+
+	rec = doJSON(t, srv, http.MethodPost, "/api/auth/login", "", map[string]string{
+		"username": "admin_one",
+		"password": "password123",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid login = %d, want 200", rec.Code)
+	}
+	if len(rec.Result().Cookies()) == 0 {
+		t.Fatalf("expected session cookie on login")
+	}
+
+	// /api/auth/me returns TeacherProfile directly
+	rec = doJSON(t, srv, http.MethodGet, "/api/auth/me", adminTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/me status = %d", rec.Code)
+	}
+	var me TeacherProfile
+	if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil {
+		t.Fatalf("decode /me: %v", err)
+	}
+	if me.ID != adminUser.ID || me.Username != "admin_one" || me.Role != "admin" {
+		t.Fatalf("unexpected /me: %+v", me)
+	}
+
+	// Guest idempotency
+	g1 := doJSON(t, srv, http.MethodPost, "/api/auth/guest", "", nil)
+	g2 := doJSON(t, srv, http.MethodPost, "/api/auth/guest", "", nil)
+	if g1.Code != http.StatusOK || g2.Code != http.StatusOK {
+		t.Fatalf("guest status: %d / %d", g1.Code, g2.Code)
+	}
+	var gr1, gr2 struct {
+		User TeacherProfile `json:"user"`
+	}
+	_ = json.Unmarshal(g1.Body.Bytes(), &gr1)
+	_ = json.Unmarshal(g2.Body.Bytes(), &gr2)
+	if gr1.User.ID != gr2.User.ID || gr1.User.Username != "teacher" || gr1.User.DisplayName != "默认教师" {
+		t.Fatalf("guest not idempotent: %+v vs %+v", gr1.User, gr2.User)
+	}
+}
+
+func TestSettingsAdminAndSecretPreservation(t *testing.T) {
+	srv := newTestServer(t)
+	adminTok, _ := registerUser(t, srv, "cfg_admin", "配置管理员", "password123")
+	teacherTok, _ := registerUser(t, srv, "cfg_teacher", "普通教师", "password123")
+
+	// Teacher can GET settings but cannot PUT or test
+	rec := doJSON(t, srv, http.MethodGet, "/api/settings", teacherTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("teacher GET settings = %d", rec.Code)
+	}
+	rec = doJSON(t, srv, http.MethodPut, "/api/settings", teacherTok, map[string]any{
+		"paddleocr_vl_base_url": "http://127.0.0.1:9000",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("teacher PUT settings = %d, want 403", rec.Code)
+	}
+	rec = doJSON(t, srv, http.MethodPost, "/api/settings/test-ocr", teacherTok, nil)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("teacher test-ocr = %d, want 403", rec.Code)
+	}
+
+	// Admin updates URL with leading/trailing spaces + real secrets
+	rec = doJSON(t, srv, http.MethodPut, "/api/settings", adminTok, map[string]any{
+		"paddleocr_vl_base_url": "  http://127.0.0.1:9000/layout-parsing  ",
+		"paddleocr_vl_token":    "ocr-secret-token-9876",
+		"llm_api_base_url":      "  http://127.0.0.1:1234/v1  ",
+		"llm_api_key":           "sk-live-secret-1234",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin PUT settings = %d: %s", rec.Code, rec.Body.String())
+	}
+	var masked model.RuntimeSettings
+	_ = json.Unmarshal(rec.Body.Bytes(), &masked)
+	if masked.PaddleOCRVLBaseURL != "http://127.0.0.1:9000/layout-parsing" {
+		t.Fatalf("URL not normalized: %q", masked.PaddleOCRVLBaseURL)
+	}
+	if masked.PaddleOCRVLToken != "ocr-****9876" {
+		t.Fatalf("OCR token not masked properly: %q", masked.PaddleOCRVLToken)
+	}
+	if masked.LLMAPIKey != "sk-l****1234" {
+		t.Fatalf("LLM key not masked properly: %q", masked.LLMAPIKey)
+	}
+	if !masked.MandatoryHumanReviewLocked || len(masked.VerifierPlugins) != 4 {
+		t.Fatalf("expected locked human review & 4 plugins, got %+v", masked)
+	}
+
+	// Admin saves again with masked placeholders -> real secrets must be preserved
+	rec = doJSON(t, srv, http.MethodPut, "/api/settings", adminTok, map[string]any{
+		"paddleocr_vl_token": "ocr-****9876",
+		"llm_api_key":        "sk-l****1234",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin second PUT settings = %d", rec.Code)
+	}
+	unmasked := srv.loadRuntimeSettings(true)
+	if unmasked.PaddleOCRVLToken != "ocr-secret-token-9876" || unmasked.LLMAPIKey != "sk-live-secret-1234" {
+		t.Fatalf("secrets were clobbered: ocr=%q llm=%q", unmasked.PaddleOCRVLToken, unmasked.LLMAPIKey)
+	}
+
+	// SSRF metadata URL rejected
+	rec = doJSON(t, srv, http.MethodPut, "/api/settings", adminTok, map[string]any{
+		"paddleocr_vl_base_url": "http://169.254.169.254/latest/meta-data",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("SSRF URL should be 400, got %d", rec.Code)
+	}
+
+	// Test OCR & LLM connectivity in mock mode
+	rec = doJSON(t, srv, http.MethodPost, "/api/settings/test-ocr", adminTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("test-ocr = %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(t, srv, http.MethodPost, "/api/settings/test-llm", adminTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("test-llm = %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestFullGradingWorkflowAndReviewGate(t *testing.T) {
+	srv := newTestServer(t)
+	tokA, _ := registerUser(t, srv, "teacher_a", "老师A", "password123")
+	tokB, _ := registerUser(t, srv, "teacher_b", "老师B", "password123")
+
+	// 1. Seed 408 demo skeleton
+	rec := doJSON(t, srv, http.MethodPost, "/api/assignments/seed-408-demo", tokA, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("seed-408-demo = %d: %s", rec.Code, rec.Body.String())
+	}
+	var seeded AssignmentSummary
+	_ = json.Unmarshal(rec.Body.Bytes(), &seeded)
+	if seeded.QuestionCount != 4 || seeded.SubmittedCount != 0 {
+		t.Fatalf("unexpected seeded summary: %+v", seeded)
+	}
+
+	// 2. Upload image & verify SHA-256 deduplication + ETag/304 + IDOR guard
+	imgBytes := makeTestPNG(t, 240, 320, 7)
+	u1 := doMultipartUpload(t, srv, "/api/images/upload", tokA, "page1.png", imgBytes, nil)
+	if u1.Code != http.StatusOK {
+		t.Fatalf("upload 1 = %d: %s", u1.Code, u1.Body.String())
+	}
+	var up1 map[string]any
+	_ = json.Unmarshal(u1.Body.Bytes(), &up1)
+	if up1["deduplicated"] != false {
+		t.Fatalf("first upload should not be deduplicated")
+	}
+	assetID := int64(up1["asset_id"].(float64))
+
+	u2 := doMultipartUpload(t, srv, "/api/images/upload", tokA, "page1_dup.png", imgBytes, nil)
+	if u2.Code != http.StatusOK {
+		t.Fatalf("upload 2 = %d", u2.Code)
+	}
+	var up2 map[string]any
+	_ = json.Unmarshal(u2.Body.Bytes(), &up2)
+	if up2["deduplicated"] != true || int64(up2["asset_id"].(float64)) != assetID {
+		t.Fatalf("second upload should deduplicate to asset %d, got %+v", assetID, up2)
+	}
+
+	// Image serving with ETag + 304 + cross-tenant 403
+	imgRec := doJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/images/%d/preview", assetID), tokA, nil)
+	if imgRec.Code != http.StatusOK || imgRec.Header().Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("serve image = %d ct=%s", imgRec.Code, imgRec.Header().Get("Content-Type"))
+	}
+	etag := imgRec.Header().Get("ETag")
+	if etag == "" {
+		t.Fatalf("expected ETag header")
+	}
+	req304 := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/images/%d/preview", assetID), nil)
+	req304.Header.Set("Authorization", "Bearer "+tokA)
+	req304.Header.Set("If-None-Match", etag)
+	rec304 := httptest.NewRecorder()
+	srv.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("expected 304, got %d", rec304.Code)
+	}
+
+	// Teacher B cannot access Teacher A's image (IDOR guard)
+	imgForbidden := doJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/images/%d/preview", assetID), tokB, nil)
+	if imgForbidden.Code != http.StatusForbidden {
+		t.Fatalf("cross-tenant image = %d, want 403", imgForbidden.Code)
+	}
+
+	// 3. Reverse rubric endpoint
+	revRec := doMultipartUpload(t, srv, "/api/questions/reverse-rubric", tokA, "ref.png", makeTestPNG(t, 120, 100, 19), map[string]string{
+		"capability_tier": model.TierL3CircuitDrawing,
+	})
+	if revRec.Code != http.StatusOK {
+		t.Fatalf("reverse-rubric = %d: %s", revRec.Code, revRec.Body.String())
+	}
+	var revResp map[string]any
+	_ = json.Unmarshal(revRec.Body.Bytes(), &revResp)
+	if revResp["reference_image_id"] == nil || revResp["draft"] == nil {
+		t.Fatalf("unexpected reverse-rubric resp: %+v", revResp)
+	}
+
+	// 4. Create 2 student submissions (one with uploaded image, one without)
+	s1Rec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/submissions", seeded.ID), tokA, map[string]any{
+		"student_no":     "202601",
+		"student_name":   "张小明",
+		"page_image_ids": []int64{assetID},
+	})
+	if s1Rec.Code != http.StatusOK {
+		t.Fatalf("create sub 1 = %d: %s", s1Rec.Code, s1Rec.Body.String())
+	}
+	var sub1 SubmissionDetail
+	_ = json.Unmarshal(s1Rec.Body.Bytes(), &sub1)
+
+	s2Rec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/submissions", seeded.ID), tokA, map[string]any{
+		"student_no":   "202629",
+		"student_name": "王雨桐",
+	})
+	if s2Rec.Code != http.StatusOK {
+		t.Fatalf("create sub 2 = %d: %s", s2Rec.Code, s2Rec.Body.String())
+	}
+
+	// Confirming pending_ocr submission must be rejected (400)
+	badConfirm := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/submissions/%d/confirm", sub1.ID), tokA, map[string]any{
+		"question_scores": []any{},
+		"teacher_comment": "premature",
+	})
+	if badConfirm.Code != http.StatusBadRequest {
+		t.Fatalf("confirm pending_ocr = %d, want 400", badConfirm.Code)
+	}
+
+	// 5. Trigger grading
+	gradeRec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/grade", seeded.ID), tokA, nil)
+	if gradeRec.Code != http.StatusOK {
+		t.Fatalf("grade = %d: %s", gradeRec.Code, gradeRec.Body.String())
+	}
+	var gradeResp struct {
+		ProcessedCount int               `json:"processed_count"`
+		Summary        AssignmentSummary `json:"summary"`
+	}
+	_ = json.Unmarshal(gradeRec.Body.Bytes(), &gradeResp)
+	if gradeResp.ProcessedCount != 2 || gradeResp.Summary.GradedCount != 2 || gradeResp.Summary.CanPublishOfficial {
+		t.Fatalf("unexpected grade response: %+v", gradeResp)
+	}
+
+	// 6. Review queue + cropped diagram
+	qRec := doJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/assignments/%d/review-queue", seeded.ID), tokA, nil)
+	if qRec.Code != http.StatusOK {
+		t.Fatalf("review-queue = %d", qRec.Code)
+	}
+	var queueResp struct {
+		Summary AssignmentSummary  `json:"summary"`
+		Items   []SubmissionDetail `json:"items"`
+	}
+	_ = json.Unmarshal(qRec.Body.Bytes(), &queueResp)
+	if len(queueResp.Items) != 2 {
+		t.Fatalf("queue items = %d, want 2", len(queueResp.Items))
+	}
+
+	// Find cropped diagram URL for sub1's L3 question
+	var cropURL string
+	for _, it := range queueResp.Items {
+		if it.ID == sub1.ID {
+			for _, g := range it.QuestionGrades {
+				if g.CroppedDiagramURL != nil {
+					cropURL = *g.CroppedDiagramURL
+				}
+			}
+		}
+	}
+	if cropURL == "" {
+		t.Fatalf("expected cropped_diagram_url on sub1 L3 grade")
+	}
+	cropRec := doJSON(t, srv, http.MethodGet, cropURL, tokA, nil)
+	if cropRec.Code != http.StatusOK || cropRec.Header().Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("cropped diagram = %d ct=%s", cropRec.Code, cropRec.Header().Get("Content-Type"))
+	}
+	// Cross-tenant cropped diagram -> 403
+	if doJSON(t, srv, http.MethodGet, cropURL, tokB, nil).Code != http.StatusForbidden {
+		t.Fatalf("cross-tenant cropped diagram should be 403")
+	}
+
+	// 7. Export draft (200) vs official (409 locked)
+	draftExp := doJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/assignments/%d/export?official=false", seeded.ID), tokA, nil)
+	if draftExp.Code != http.StatusOK || len(draftExp.Body.Bytes()) < 100 {
+		t.Fatalf("draft export failed: %d len=%d", draftExp.Code, len(draftExp.Body.Bytes()))
+	}
+	offLocked := doJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/assignments/%d/export?official=true", seeded.ID), tokA, nil)
+	if offLocked.Code != http.StatusConflict {
+		t.Fatalf("official export before confirm = %d, want 409", offLocked.Code)
+	}
+
+	// 8. Out-of-range confirm score rejected (400), then valid confirm for both submissions
+	firstItem := queueResp.Items[0]
+	badScoreRec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/submissions/%d/confirm", firstItem.ID), tokA, map[string]any{
+		"question_scores": []map[string]any{
+			{"question_id": firstItem.QuestionGrades[0].QuestionID, "final_score": 999.0},
+		},
+		"teacher_comment": "too high",
+	})
+	if badScoreRec.Code != http.StatusBadRequest {
+		t.Fatalf("out-of-range score = %d, want 400", badScoreRec.Code)
+	}
+
+	for _, item := range queueResp.Items {
+		scores := make([]map[string]any, 0, len(item.QuestionGrades))
+		for _, g := range item.QuestionGrades {
+			scores = append(scores, map[string]any{
+				"question_id": g.QuestionID,
+				"final_score": g.MaxScore - 2.0,
+			})
+		}
+		cRec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/submissions/%d/confirm", item.ID), tokA, map[string]any{
+			"question_scores": scores,
+			"teacher_comment": "已人工核验",
+		})
+		if cRec.Code != http.StatusOK {
+			t.Fatalf("confirm sub %d = %d: %s", item.ID, cRec.Code, cRec.Body.String())
+		}
+	}
+
+	// 9. Analytics + Official Export now succeeds (200)
+	anaRec := doJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/assignments/%d/analytics", seeded.ID), tokA, nil)
+	if anaRec.Code != http.StatusOK {
+		t.Fatalf("analytics = %d: %s", anaRec.Code, anaRec.Body.String())
+	}
+	var ana AnalyticsResponse
+	_ = json.Unmarshal(anaRec.Body.Bytes(), &ana)
+	if !ana.Summary.CanPublishOfficial || ana.ConfirmedAvgScore <= 0 || len(ana.QuestionStats) != 4 || len(ana.StudentRows) != 2 {
+		t.Fatalf("unexpected analytics: %+v", ana)
+	}
+
+	offOK := doJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/assignments/%d/export?official=true", seeded.ID), tokA, nil)
+	if offOK.Code != http.StatusOK || len(offOK.Body.Bytes()) < 100 {
+		t.Fatalf("official export after confirm = %d len=%d", offOK.Code, len(offOK.Body.Bytes()))
+	}
+}
+
+func TestCRUDDeleteQuestionRecalculationAndTenantIsolation(t *testing.T) {
+	srv := newTestServer(t)
+	tokA, _ := registerUser(t, srv, "crud_a", "教师A", "password123")
+	tokB, _ := registerUser(t, srv, "crud_b", "教师B", "password123")
+
+	// Create assignment
+	cRec := doJSON(t, srv, http.MethodPost, "/api/assignments", tokA, map[string]any{
+		"title":       "期中测试",
+		"course_name": "计组",
+		"total_score": 50.0,
+		"roster_json": []map[string]string{
+			{"student_no": "202601", "student_name": "张小明"},
+			{"student_no": "202602", "student_name": "李华"},
+		},
+	})
+	if cRec.Code != http.StatusOK {
+		t.Fatalf("create assignment = %d: %s", cRec.Code, cRec.Body.String())
+	}
+	var asg AssignmentSummary
+	_ = json.Unmarshal(cRec.Body.Bytes(), &asg)
+
+	// Patch assignment
+	pRec := doJSON(t, srv, http.MethodPatch, fmt.Sprintf("/api/assignments/%d", asg.ID), tokA, map[string]any{
+		"title": "期中测试（修订版）",
+	})
+	if pRec.Code != http.StatusOK {
+		t.Fatalf("patch assignment = %d", pRec.Code)
+	}
+
+	// Cross-tenant GET & PATCH -> 403
+	if doJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/assignments/%d", asg.ID), tokB, nil).Code != http.StatusForbidden {
+		t.Fatalf("cross-tenant GET assignment should be 403")
+	}
+	if doJSON(t, srv, http.MethodPatch, fmt.Sprintf("/api/assignments/%d", asg.ID), tokB, map[string]any{"title": "hack"}).Code != http.StatusForbidden {
+		t.Fatalf("cross-tenant PATCH assignment should be 403")
+	}
+
+	// Add 2 questions
+	q1Rec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/questions", asg.ID), tokA, map[string]any{
+		"order_index":     1,
+		"question_no":     "Q1",
+		"title":           "CISC vs RISC",
+		"capability_tier": model.TierL1Text,
+		"max_score":       20.0,
+	})
+	if q1Rec.Code != http.StatusOK {
+		t.Fatalf("create Q1 = %d: %s", q1Rec.Code, q1Rec.Body.String())
+	}
+	var q1 QuestionItem
+	_ = json.Unmarshal(q1Rec.Body.Bytes(), &q1)
+
+	q2Rec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/questions", asg.ID), tokA, map[string]any{
+		"order_index":     2,
+		"question_no":     "Q2",
+		"title":           "Cache 映射",
+		"capability_tier": model.TierL1DiagramCalc,
+		"max_score":       30.0,
+	})
+	if q2Rec.Code != http.StatusOK {
+		t.Fatalf("create Q2 = %d: %s", q2Rec.Code, q2Rec.Body.String())
+	}
+	var q2 QuestionItem
+	_ = json.Unmarshal(q2Rec.Body.Bytes(), &q2)
+
+	// Create submission, grade, and confirm
+	sRec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/submissions", asg.ID), tokA, map[string]any{
+		"student_no":   "202601",
+		"student_name": "张小明",
+	})
+	if sRec.Code != http.StatusOK {
+		t.Fatalf("create sub = %d", sRec.Code)
+	}
+	var sub SubmissionDetail
+	_ = json.Unmarshal(sRec.Body.Bytes(), &sub)
+
+	if doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/grade", asg.ID), tokA, nil).Code != http.StatusOK {
+		t.Fatalf("grade failed")
+	}
+	confirmRec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/submissions/%d/confirm", sub.ID), tokA, map[string]any{
+		"question_scores": []map[string]any{
+			{"question_id": q1.ID, "final_score": 15.0},
+			{"question_id": q2.ID, "final_score": 25.0},
+		},
+		"teacher_comment": "不错",
+	})
+	if confirmRec.Code != http.StatusOK {
+		t.Fatalf("confirm = %d: %s", confirmRec.Code, confirmRec.Body.String())
+	}
+
+	// Delete Q2 -> submission final_total MUST recalculate from 40.0 to 15.0!
+	delQRec := doJSON(t, srv, http.MethodDelete, fmt.Sprintf("/api/questions/%d", q2.ID), tokA, nil)
+	if delQRec.Code != http.StatusOK {
+		t.Fatalf("delete Q2 = %d: %s", delQRec.Code, delQRec.Body.String())
+	}
+
+	queueRec := doJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/assignments/%d/review-queue", asg.ID), tokA, nil)
+	var qr struct {
+		Items []SubmissionDetail `json:"items"`
+	}
+	_ = json.Unmarshal(queueRec.Body.Bytes(), &qr)
+	if len(qr.Items) != 1 || qr.Items[0].FinalTotal == nil {
+		t.Fatalf("unexpected queue after delete question: %+v", qr.Items)
+	}
+	if math.Abs(*qr.Items[0].FinalTotal-15.0) > 1e-6 {
+		t.Fatalf("final_total not recalculated after deleting Q2: got %.2f, want 15.0", *qr.Items[0].FinalTotal)
+	}
+	if len(qr.Items[0].QuestionGrades) != 1 {
+		t.Fatalf("expected 1 remaining question grade, got %d", len(qr.Items[0].QuestionGrades))
+	}
+	if math.Abs(qr.Items[0].AIDraftTotal-qr.Items[0].QuestionGrades[0].AIDraftScore) > 1e-6 {
+		t.Fatalf("ai_draft_total not recalculated: got %.2f, want %.2f", qr.Items[0].AIDraftTotal, qr.Items[0].QuestionGrades[0].AIDraftScore)
+	}
+
+	// Cross-tenant delete submission -> 403; owner delete submission -> 200
+	if doJSON(t, srv, http.MethodDelete, fmt.Sprintf("/api/submissions/%d", sub.ID), tokB, nil).Code != http.StatusForbidden {
+		t.Fatalf("cross-tenant delete submission should be 403")
+	}
+	if doJSON(t, srv, http.MethodDelete, fmt.Sprintf("/api/submissions/%d", sub.ID), tokA, nil).Code != http.StatusOK {
+		t.Fatalf("owner delete submission failed")
+	}
+
+	// Delete assignment
+	if doJSON(t, srv, http.MethodDelete, fmt.Sprintf("/api/assignments/%d", asg.ID), tokB, nil).Code != http.StatusForbidden {
+		t.Fatalf("cross-tenant delete assignment should be 403")
+	}
+	if doJSON(t, srv, http.MethodDelete, fmt.Sprintf("/api/assignments/%d", asg.ID), tokA, nil).Code != http.StatusOK {
+		t.Fatalf("owner delete assignment failed")
+	}
+	if doJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/assignments/%d", asg.ID), tokA, nil).Code != http.StatusNotFound {
+		t.Fatalf("deleted assignment should return 404")
+	}
+}

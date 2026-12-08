@@ -1,0 +1,483 @@
+package verifiers
+
+import (
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+)
+
+const (
+	SignMagMulPluginID   = "sign_mag_mul"
+	SignMagMulPluginName = "原码一位乘（双栏部分积 + 乘数丢失位）验算器"
+)
+
+// SignMagMulStepInput represents one student-transcribed round of sign-magnitude 1-bit multiplication.
+type SignMagMulStepInput struct {
+	Step                   int     `json:"step"`
+	MultiplierBit          *string `json:"multiplier_bit,omitempty"`
+	Operation              *string `json:"operation,omitempty"`
+	SumAfterAdd            *string `json:"sum_after_add,omitempty"`
+	ShiftedPartialProduct  *string `json:"shifted_partial_product,omitempty"`
+	ShiftedMultiplierLow   *string `json:"shifted_multiplier_low,omitempty"`
+	DroppedBit             *string `json:"dropped_bit,omitempty"`
+}
+
+// SignMagMulRequest holds the parameters and student steps for sign-magnitude multiplication verification.
+type SignMagMulRequest struct {
+	X                       string                `json:"x"`
+	Y                       string                `json:"y"`
+	GuardBits               int                   `json:"guard_bits"`
+	MaxScore                float64               `json:"max_score"`
+	AllowCarryOverTolerance bool                  `json:"allow_carry_over_tolerance"`
+	AllowOmitDroppedBit     bool                  `json:"allow_omit_dropped_bit"`
+	Steps                   []SignMagMulStepInput `json:"steps"`
+	FinalSignBit            *string               `json:"final_sign_bit,omitempty"`
+	FinalProduct            *string               `json:"final_product,omitempty"`
+}
+
+func defaultSignMagMulRequest() SignMagMulRequest {
+	return SignMagMulRequest{
+		GuardBits:               2,
+		MaxScore:                30.0,
+		AllowCarryOverTolerance: true,
+		AllowOmitDroppedBit:     true,
+	}
+}
+
+// SignMagMulStepDiff matches the frontend L2StepDiff JSON contract.
+type SignMagMulStepDiff struct {
+	Step               int         `json:"step"`
+	MultiplierBit      string      `json:"multiplier_bit"`
+	Operation          string      `json:"operation"`
+	ExpectedSum        string      `json:"expected_sum"`
+	ExpectedShiftedP   string      `json:"expected_shifted_p"`
+	ExpectedShiftedQ   string      `json:"expected_shifted_q"`
+	ExpectedDropped    string      `json:"expected_dropped"`
+	CarryOverExpectedP *string     `json:"carry_over_expected_p,omitempty"`
+	StudentShiftedP    string      `json:"student_shifted_p"`
+	StudentShiftedQ    string      `json:"student_shifted_q"`
+	Status             FieldStatus `json:"status"`
+	MismatchIndices    []int       `json:"mismatch_indices"`
+	DeductedPoints     float64     `json:"deducted_points"`
+	Note               string      `json:"note"`
+}
+
+// SignMagMulReport is the full verification report for sign-magnitude 1-bit multiplication.
+type SignMagMulReport struct {
+	PluginID                 string               `json:"plugin_id"`
+	PluginName               string               `json:"plugin_name"`
+	Passed                   bool                 `json:"passed"`
+	NeedsAttention           bool                 `json:"needs_attention"`
+	AttentionReason          string               `json:"attention_reason"`
+	TotalIndependentErrors   int                  `json:"total_independent_errors"`
+	TotalCarryOverExemptions int                  `json:"total_carry_over_exemptions"`
+	TotalScore               float64              `json:"total_score"`
+	SuggestedScore           float64              `json:"suggested_score"`
+	MaxScore                 float64              `json:"max_score"`
+	Summary                  string               `json:"summary"`
+	ExpectedSignBit          string               `json:"expected_sign_bit"`
+	ExpectedProduct          string               `json:"expected_product"`
+	StepDiffs                []SignMagMulStepDiff `json:"step_diffs"`
+	SignCheck                FieldCheckResult     `json:"sign_check"`
+	ProductCheck             FieldCheckResult     `json:"product_check"`
+}
+
+func normSignMagOp(raw *string) string {
+	if raw == nil || strings.TrimSpace(*raw) == "" {
+		return ""
+	}
+	s := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(*raw), " ", ""))
+	switch s {
+	case "+X", "+|X|", "|X|", "X":
+		return "+X"
+	case "+0", "0":
+		return "+0"
+	default:
+		return s
+	}
+}
+
+func normProductBits(raw string) (string, string, error) {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), " ", "")
+	if strings.HasPrefix(s, "+") || strings.HasPrefix(s, "-") {
+		sb, _, frac, err := ParseSignedFraction(s)
+		if err != nil {
+			return "", "", err
+		}
+		return strconv.Itoa(sb), frac, nil
+	}
+	if idx := strings.IndexByte(s, '.'); idx >= 0 {
+		left, err := NormalizeBits(s[:idx])
+		if err != nil {
+			return "", "", err
+		}
+		right, err := NormalizeBits(s[idx+1:])
+		if err != nil {
+			return "", "", err
+		}
+		return left[:1], right, nil
+	}
+	b, err := NormalizeBits(s)
+	if err != nil {
+		return "", "", err
+	}
+	return b[:1], b[1:], nil
+}
+
+// VerifySignMagMul verifies sign-magnitude 1-bit multiplication with carry-over tolerance.
+func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
+	if req.GuardBits != 1 && req.GuardBits != 2 {
+		return nil, fmt.Errorf("guard_bits 必须为 1 或 2，当前为 %d", req.GuardBits)
+	}
+	sx, xFrac, err := ParsePureFraction(req.X)
+	if err != nil {
+		return nil, err
+	}
+	sy, yFrac, err := ParsePureFraction(req.Y)
+	if err != nil {
+		return nil, err
+	}
+
+	n := len(yFrac)
+	pWidth := req.GuardBits + len(xFrac)
+	absX := strings.Repeat("0", req.GuardBits) + xFrac
+	zeroP := strings.Repeat("0", pWidth)
+
+	stdP := zeroP
+	stdQ := yFrac
+	coP := zeroP
+	coQ := yFrac
+
+	stepMap := make(map[int]SignMagMulStepInput, len(req.Steps))
+	for _, item := range req.Steps {
+		stepMap[item.Step] = item
+	}
+
+	stepDiffs := make([]SignMagMulStepDiff, 0, n)
+	independentErrors := 0
+	carryExemptions := 0
+	const perStepDeduct = 4.0
+
+	for stepIdx := 1; stepIdx <= n; stepIdx++ {
+		stdBit := stdQ[len(stdQ)-1:]
+		stdOp := "+0"
+		stdAdd := zeroP
+		if stdBit == "1" {
+			stdOp = "+X"
+			stdAdd = absX
+		}
+		stdSum, err := AddBinaryMod(stdP, stdAdd, pWidth)
+		if err != nil {
+			return nil, err
+		}
+		stdDrop := stdQ[len(stdQ)-1:]
+		stdNextQ := stdSum[len(stdSum)-1:] + stdQ[:len(stdQ)-1]
+		stdNextP := "0" + stdSum[:len(stdSum)-1]
+
+		coBit := coQ[len(coQ)-1:]
+		coAdd := zeroP
+		if coBit == "1" {
+			coAdd = absX
+		}
+		coSum, err := AddBinaryMod(coP, coAdd, pWidth)
+		if err != nil {
+			return nil, err
+		}
+		coNextQ := coSum[len(coSum)-1:] + coQ[:len(coQ)-1]
+		coNextP := "0" + coSum[:len(coSum)-1]
+
+		stu, exists := stepMap[stepIdx]
+		if !exists || stu.ShiftedPartialProduct == nil || strings.TrimSpace(*stu.ShiftedPartialProduct) == "" {
+			independentErrors++
+			stepDiffs = append(stepDiffs, SignMagMulStepDiff{
+				Step:             stepIdx,
+				MultiplierBit:    stdBit,
+				Operation:        stdOp,
+				ExpectedSum:      stdSum,
+				ExpectedShiftedP: stdNextP,
+				ExpectedShiftedQ: stdNextQ,
+				ExpectedDropped:  stdDrop,
+				Status:           StatusMissing,
+				MismatchIndices:  []int{},
+				DeductedPoints:   perStepDeduct,
+				Note:             fmt.Sprintf("第 %d 轮作答缺失", stepIdx),
+			})
+			stdP, stdQ = stdNextP, stdNextQ
+			coP, coQ = stdNextP, stdNextQ
+			continue
+		}
+
+		stuPNorm, err := NormalizeBits(*stu.ShiftedPartialProduct)
+		if err != nil {
+			return nil, err
+		}
+		stuQNorm := stdNextQ
+		if stu.ShiftedMultiplierLow != nil && strings.TrimSpace(*stu.ShiftedMultiplierLow) != "" {
+			stuQNorm, err = NormalizeBits(*stu.ShiftedMultiplierLow)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		diffStdP, err := DiffBits(stdNextP, stuPNorm)
+		if err != nil {
+			return nil, err
+		}
+		diffCoP, err := DiffBits(coNextP, stuPNorm)
+		if err != nil {
+			return nil, err
+		}
+
+		auxStdOK := true
+		auxCoOK := true
+		if stu.SumAfterAdd != nil && strings.TrimSpace(*stu.SumAfterAdd) != "" {
+			stuSum, err := NormalizeBits(*stu.SumAfterAdd)
+			if err != nil {
+				return nil, err
+			}
+			auxStdOK = stuSum == stdSum
+			auxCoOK = stuSum == coSum
+		}
+		if stu.DroppedBit != nil && strings.TrimSpace(*stu.DroppedBit) != "" {
+			stuDrop, err := NormalizeBits(*stu.DroppedBit)
+			if err != nil {
+				return nil, err
+			}
+			auxStdOK = auxStdOK && stuDrop == stdDrop
+			auxCoOK = auxCoOK && stuDrop == coQ[len(coQ)-1:]
+		}
+
+		qMatchesStd := stuQNorm == stdNextQ
+		qMatchesCo := stuQNorm == coNextQ
+		opOK := stu.Operation == nil || strings.TrimSpace(*stu.Operation) == "" || normSignMagOp(stu.Operation) == stdOp
+
+		var (
+			status     FieldStatus
+			deduct     float64
+			mismatches []int
+			note       string
+		)
+
+		if diffStdP.IsExactMatch && qMatchesStd && opOK && auxStdOK {
+			status = StatusExactMatch
+			deduct = 0.0
+			mismatches = []int{}
+			note = "本轮加法与右移完全准确"
+		} else if req.AllowCarryOverTolerance && coNextP != stdNextP && diffCoP.IsExactMatch && qMatchesCo && opOK && auxCoOK {
+			status = StatusCarryOverExempt
+			carryExemptions++
+			deduct = 0.0
+			mismatches = []int{}
+			note = fmt.Sprintf("按前轮错值连带推演一致（%s | %s），连带免扣", coNextP, coNextQ)
+		} else {
+			status = StatusIndependentError
+			independentErrors++
+			deduct = perStepDeduct
+			mismatches = diffStdP.MismatchIndices
+			if diffStdP.IsExactMatch && qMatchesStd && opOK {
+				note = fmt.Sprintf("第 %d 轮加后部分积/丢失位与标准不符（应为 %s / %s）", stepIdx, stdSum, stdDrop)
+			} else {
+				posText := "低位/操作"
+				if len(mismatches) > 0 {
+					parts := make([]string, len(mismatches))
+					for i, idx := range mismatches {
+						parts[i] = fmt.Sprintf("第%d位", idx+1)
+					}
+					posText = strings.Join(parts, "、")
+				}
+				note = fmt.Sprintf("第 %d 轮右移部分积错位（%s），标准值 %s", stepIdx, posText, stdNextP)
+			}
+		}
+
+		var coExpP *string
+		if coNextP != stdNextP {
+			coExpP = strPtr(coNextP)
+		}
+
+		stepDiffs = append(stepDiffs, SignMagMulStepDiff{
+			Step:               stepIdx,
+			MultiplierBit:      stdBit,
+			Operation:          stdOp,
+			ExpectedSum:        stdSum,
+			ExpectedShiftedP:   stdNextP,
+			ExpectedShiftedQ:   stdNextQ,
+			ExpectedDropped:    stdDrop,
+			CarryOverExpectedP: coExpP,
+			StudentShiftedP:    stuPNorm,
+			StudentShiftedQ:    stuQNorm,
+			Status:             status,
+			MismatchIndices:    mismatches,
+			DeductedPoints:     deduct,
+			Note:               note,
+		})
+
+		stdP, stdQ = stdNextP, stdNextQ
+		if len(stuPNorm) == pWidth {
+			coP = stuPNorm
+		} else {
+			coP = coNextP
+		}
+		if len(stuQNorm) == n {
+			coQ = stuQNorm
+		} else {
+			coQ = coNextQ
+		}
+	}
+
+	// Sign bit XOR check.
+	expSign := strconv.Itoa(sx ^ sy)
+	var (
+		signCheck  FieldCheckResult
+		signDeduct float64
+	)
+	if req.FinalSignBit == nil {
+		signCheck = FieldCheckResult{
+			FieldName:        "final_sign_bit",
+			Status:           StatusMissing,
+			ExpectedStandard: strPtr(expSign),
+			Deducted:         true,
+			Message:          fmt.Sprintf("未写符号位异或结果（应为 %s）", expSign),
+		}
+		independentErrors++
+		signDeduct = 2.0
+	} else {
+		stuSign, err := NormalizeBits(*req.FinalSignBit)
+		if err != nil {
+			return nil, err
+		}
+		if stuSign == expSign {
+			signCheck = FieldCheckResult{
+				FieldName:        "final_sign_bit",
+				Status:           StatusExactMatch,
+				ExpectedStandard: strPtr(expSign),
+				Actual:           strPtr(expSign),
+				Deducted:         false,
+				Message:          "符号位异或正确",
+			}
+			signDeduct = 0.0
+		} else {
+			signCheck = FieldCheckResult{
+				FieldName:        "final_sign_bit",
+				Status:           StatusIndependentError,
+				ExpectedStandard: strPtr(expSign),
+				Actual:           strPtr(*req.FinalSignBit),
+				Deducted:         true,
+				Message:          fmt.Sprintf("符号位错误，应为 %s", expSign),
+			}
+			independentErrors++
+			signDeduct = 2.0
+		}
+	}
+
+	// Final product check.
+	stdMag := stdP[req.GuardBits:] + stdQ
+	coMag := coP[req.GuardBits:] + coQ
+	signChar := "+"
+	if expSign == "1" {
+		signChar = "-"
+	}
+	expProdStr := fmt.Sprintf("%s0.%s", signChar, stdMag)
+	coProdStr := fmt.Sprintf("%s0.%s", signChar, coMag)
+
+	var (
+		productCheck FieldCheckResult
+		prodDeduct   float64
+	)
+	if req.FinalProduct == nil || strings.TrimSpace(*req.FinalProduct) == "" {
+		productCheck = FieldCheckResult{
+			FieldName:        "final_product",
+			Status:           StatusMissing,
+			ExpectedStandard: strPtr(expProdStr),
+			Deducted:         true,
+			Message:          fmt.Sprintf("未给出最终乘积（标准答案 %s）", expProdStr),
+		}
+		independentErrors++
+		prodDeduct = 4.0
+	} else {
+		stuSB, stuMag, err := normProductBits(*req.FinalProduct)
+		if err != nil {
+			return nil, err
+		}
+		if stuSB == expSign && stuMag == stdMag {
+			productCheck = FieldCheckResult{
+				FieldName:        "final_product",
+				Status:           StatusExactMatch,
+				ExpectedStandard: strPtr(expProdStr),
+				Actual:           strPtr(*req.FinalProduct),
+				Deducted:         false,
+				Message:          "最终乘积完全准确",
+			}
+			prodDeduct = 0.0
+		} else if req.AllowCarryOverTolerance && stuSB == expSign && stuMag == coMag && coMag != stdMag {
+			bd, err := DiffBits(stdMag, stuMag)
+			if err != nil {
+				return nil, err
+			}
+			productCheck = FieldCheckResult{
+				FieldName:         "final_product",
+				Status:            StatusCarryOverExempt,
+				ExpectedStandard:  strPtr(expProdStr),
+				ExpectedCarryOver: strPtr(coProdStr),
+				Actual:            strPtr(*req.FinalProduct),
+				BitDiff:           &bd,
+				Deducted:          false,
+				Message:           fmt.Sprintf("最终结果受前轮偏差连带影响（%s vs 标准 %s），扣减结果偏差分", *req.FinalProduct, expProdStr),
+			}
+			prodDeduct = 4.0
+		} else {
+			bd, err := DiffBits(stdMag, stuMag)
+			if err != nil {
+				return nil, err
+			}
+			productCheck = FieldCheckResult{
+				FieldName:        "final_product",
+				Status:           StatusIndependentError,
+				ExpectedStandard: strPtr(expProdStr),
+				Actual:           strPtr(*req.FinalProduct),
+				BitDiff:          &bd,
+				Deducted:         true,
+				Message:          fmt.Sprintf("最终乘积错误，标准答案应为 %s", expProdStr),
+			}
+			independentErrors++
+			prodDeduct = 4.0
+		}
+	}
+
+	totalDeduct := signDeduct + prodDeduct
+	for _, d := range stepDiffs {
+		totalDeduct += d.DeductedPoints
+	}
+	suggested := math.Max(0.0, round1(req.MaxScore-totalDeduct))
+	passed := independentErrors == 0 && prodDeduct == 0
+	attentionReason := ""
+	if !passed {
+		attentionReason = fmt.Sprintf("L2 竖式检出 %d 处错位", independentErrors)
+	}
+	summary := fmt.Sprintf(
+		"原码一位乘验算完成：独立错误 %d 处，连带免扣 %d 轮，建议得分 %s/%s。",
+		independentErrors,
+		carryExemptions,
+		formatFloatCompact(suggested),
+		formatFloatCompact(req.MaxScore),
+	)
+
+	return &SignMagMulReport{
+		PluginID:                 SignMagMulPluginID,
+		PluginName:               SignMagMulPluginName,
+		Passed:                   passed,
+		NeedsAttention:           !passed,
+		AttentionReason:          attentionReason,
+		TotalIndependentErrors:   independentErrors,
+		TotalCarryOverExemptions: carryExemptions,
+		TotalScore:               suggested,
+		SuggestedScore:           suggested,
+		MaxScore:                 req.MaxScore,
+		Summary:                  summary,
+		ExpectedSignBit:          expSign,
+		ExpectedProduct:          expProdStr,
+		StepDiffs:                stepDiffs,
+		SignCheck:                signCheck,
+		ProductCheck:             productCheck,
+	}, nil
+}

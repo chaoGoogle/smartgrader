@@ -1,0 +1,216 @@
+package server
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+
+	"smartgrader/backend/internal/model"
+	"smartgrader/backend/internal/security"
+	"smartgrader/backend/internal/service"
+	"smartgrader/backend/internal/verifiers"
+)
+
+const settingsKeyEngineConfig = "engine_config"
+
+type storedEngineConfig struct {
+	PaddleOCRVLBaseURL        *string `json:"paddleocr_vl_base_url,omitempty"`
+	PaddleOCRVLToken          *string `json:"paddleocr_vl_token,omitempty"`
+	PaddleOCRVLMockMode       *bool   `json:"paddleocr_vl_mock_mode,omitempty"`
+	PaddleOCRVLUseOrientation *bool   `json:"paddleocr_vl_use_orientation,omitempty"`
+	PaddleOCRVLUseUnwarping   *bool   `json:"paddleocr_vl_use_unwarping,omitempty"`
+	LLMAPIBaseURL             *string `json:"llm_api_base_url,omitempty"`
+	LLMAPIKey                 *string `json:"llm_api_key,omitempty"`
+	LLMModelName              *string `json:"llm_model_name,omitempty"`
+	LLMMockMode               *bool   `json:"llm_mock_mode,omitempty"`
+	ImageLosslessSlimEnabled  *bool   `json:"image_lossless_slim_enabled,omitempty"`
+}
+
+func (s *Server) loadRuntimeSettings(includeSecrets bool) model.RuntimeSettings {
+	rt := model.RuntimeSettings{
+		PaddleOCRVLBaseURL:         s.cfg.PaddleOCRVLBaseURL,
+		PaddleOCRVLToken:           s.cfg.PaddleOCRVLToken,
+		PaddleOCRVLMockMode:        s.cfg.PaddleOCRVLMockMode,
+		PaddleOCRVLUseOrientation:  s.cfg.PaddleOCRVLUseOrientation,
+		PaddleOCRVLUseUnwarping:    s.cfg.PaddleOCRVLUseUnwarping,
+		LLMAPIBaseURL:              s.cfg.LLMAPIBaseURL,
+		LLMAPIKey:                  s.cfg.LLMAPIKey,
+		LLMModelName:               s.cfg.LLMModelName,
+		LLMMockMode:                s.cfg.LLMMockMode,
+		ImageLosslessSlimEnabled:   true,
+		MandatoryHumanReviewLocked: true,
+	}
+
+	var raw string
+	err := s.db.QueryRow(`SELECT value_json FROM system_settings WHERE key = ?`, settingsKeyEngineConfig).Scan(&raw)
+	if err == nil && strings.TrimSpace(raw) != "" {
+		var saved storedEngineConfig
+		if json.Unmarshal([]byte(raw), &saved) == nil {
+			if saved.PaddleOCRVLBaseURL != nil {
+				rt.PaddleOCRVLBaseURL = *saved.PaddleOCRVLBaseURL
+			}
+			if saved.PaddleOCRVLToken != nil {
+				rt.PaddleOCRVLToken = *saved.PaddleOCRVLToken
+			}
+			if saved.PaddleOCRVLMockMode != nil {
+				rt.PaddleOCRVLMockMode = *saved.PaddleOCRVLMockMode
+			}
+			if saved.PaddleOCRVLUseOrientation != nil {
+				rt.PaddleOCRVLUseOrientation = *saved.PaddleOCRVLUseOrientation
+			}
+			if saved.PaddleOCRVLUseUnwarping != nil {
+				rt.PaddleOCRVLUseUnwarping = *saved.PaddleOCRVLUseUnwarping
+			}
+			if saved.LLMAPIBaseURL != nil {
+				rt.LLMAPIBaseURL = *saved.LLMAPIBaseURL
+			}
+			if saved.LLMAPIKey != nil {
+				rt.LLMAPIKey = *saved.LLMAPIKey
+			}
+			if saved.LLMModelName != nil {
+				rt.LLMModelName = *saved.LLMModelName
+			}
+			if saved.LLMMockMode != nil {
+				rt.LLMMockMode = *saved.LLMMockMode
+			}
+			if saved.ImageLosslessSlimEnabled != nil {
+				rt.ImageLosslessSlimEnabled = *saved.ImageLosslessSlimEnabled
+			}
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		// Keep config defaults on unexpected DB error.
+	}
+
+	rt.MandatoryHumanReviewLocked = true
+
+	plugins := verifiers.ListPlugins()
+	rt.VerifierPlugins = make([]model.VerifierPluginMeta, 0, len(plugins))
+	for _, p := range plugins {
+		rt.VerifierPlugins = append(rt.VerifierPlugins, model.VerifierPluginMeta{
+			PluginID: p.PluginID,
+			Name:     p.Name,
+			Enabled:  p.Enabled,
+		})
+	}
+
+	if !includeSecrets {
+		rt.PaddleOCRVLToken = security.MaskSecret(rt.PaddleOCRVLToken)
+		rt.LLMAPIKey = security.MaskSecret(rt.LLMAPIKey)
+	}
+	return rt
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.loadRuntimeSettings(false))
+}
+
+func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	var req storedEngineConfig
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	cur := s.loadRuntimeSettings(true)
+
+	if req.PaddleOCRVLBaseURL != nil {
+		canonical, err := security.ValidateOutboundURL(*req.PaddleOCRVLBaseURL, "OCR 服务地址")
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cur.PaddleOCRVLBaseURL = canonical
+	}
+	if req.LLMAPIBaseURL != nil {
+		canonical, err := security.ValidateOutboundURL(*req.LLMAPIBaseURL, "大模型服务地址")
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cur.LLMAPIBaseURL = canonical
+	}
+
+	if req.PaddleOCRVLToken != nil && !security.IsMaskedPlaceholder(*req.PaddleOCRVLToken) {
+		cur.PaddleOCRVLToken = strings.TrimSpace(*req.PaddleOCRVLToken)
+	}
+	if req.LLMAPIKey != nil && !security.IsMaskedPlaceholder(*req.LLMAPIKey) {
+		cur.LLMAPIKey = strings.TrimSpace(*req.LLMAPIKey)
+	}
+
+	if req.PaddleOCRVLMockMode != nil {
+		cur.PaddleOCRVLMockMode = *req.PaddleOCRVLMockMode
+	}
+	if req.PaddleOCRVLUseOrientation != nil {
+		cur.PaddleOCRVLUseOrientation = *req.PaddleOCRVLUseOrientation
+	}
+	if req.PaddleOCRVLUseUnwarping != nil {
+		cur.PaddleOCRVLUseUnwarping = *req.PaddleOCRVLUseUnwarping
+	}
+	if req.LLMModelName != nil {
+		if trimmed := strings.TrimSpace(*req.LLMModelName); trimmed != "" {
+			cur.LLMModelName = trimmed
+		}
+	}
+	if req.LLMMockMode != nil {
+		cur.LLMMockMode = *req.LLMMockMode
+	}
+	if req.ImageLosslessSlimEnabled != nil {
+		cur.ImageLosslessSlimEnabled = *req.ImageLosslessSlimEnabled
+	}
+
+	toStore := map[string]any{
+		"paddleocr_vl_base_url":         cur.PaddleOCRVLBaseURL,
+		"paddleocr_vl_token":            cur.PaddleOCRVLToken,
+		"paddleocr_vl_mock_mode":        cur.PaddleOCRVLMockMode,
+		"paddleocr_vl_use_orientation":  cur.PaddleOCRVLUseOrientation,
+		"paddleocr_vl_use_unwarping":    cur.PaddleOCRVLUseUnwarping,
+		"llm_api_base_url":              cur.LLMAPIBaseURL,
+		"llm_api_key":                   cur.LLMAPIKey,
+		"llm_model_name":                cur.LLMModelName,
+		"llm_mock_mode":                 cur.LLMMockMode,
+		"image_lossless_slim_enabled":   cur.ImageLosslessSlimEnabled,
+		"mandatory_human_review_locked": true,
+	}
+	encoded, err := json.Marshal(toStore)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "序列化设置失败")
+		return
+	}
+
+	_, err = s.db.Exec(
+		`INSERT INTO system_settings (key, value_json, updated_at)
+		 VALUES (?, ?, CURRENT_TIMESTAMP)
+		 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP`,
+		settingsKeyEngineConfig, string(encoded),
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "保存设置失败")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, s.loadRuntimeSettings(false))
+}
+
+func (s *Server) handleTestOCR(w http.ResponseWriter, r *http.Request) {
+	rt := s.loadRuntimeSettings(true)
+	if _, err := security.ValidateOutboundURL(rt.PaddleOCRVLBaseURL, "OCR 服务地址"); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	client := service.BuildOCRClientFromSettings(s.cfg, &rt)
+	res := client.HealthCheck(r.Context())
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleTestLLM(w http.ResponseWriter, r *http.Request) {
+	rt := s.loadRuntimeSettings(true)
+	if _, err := security.ValidateOutboundURL(rt.LLMAPIBaseURL, "大模型服务地址"); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	client := service.BuildLLMClientFromSettings(s.cfg, &rt)
+	res := client.HealthCheck(r.Context())
+	writeJSON(w, http.StatusOK, res)
+}

@@ -15,4 +15,7 @@ const result = spawnSync(process.execPath, [vitestEntry, ...process.argv.slice(2
   env: { ...process.env, INIT_CWD: canonicalCwd },
 });
 
+if (result.error) {
+  console.error(result.error);
+}
 process.exit(result.status ?? 1);

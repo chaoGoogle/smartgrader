@@ -1,11 +1,6 @@
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-venv/
-.pytest_cache/
-*.db
-*.sqlite3
+# Go 后端构建产物
+backend/smartgrader-server
+backend/*.exe
 
 # Node / Frontend
 frontend/node_modules/
@@ -25,4 +20,6 @@ data/*.db-wal
 data/*.db-shm
 # 后端运行态数据（含 e2e 独立库/存储，均相对 backend/ CWD）
 backend/data/
+*.db
+*.sqlite3
 .DS_Store

@@ -6,7 +6,7 @@ interface SettingsPageProps {
   currentUser: TeacherProfile;
   busy: boolean;
   onChangeSettings: (next: RuntimeSettings) => void;
-  onSaveSettings: (newOcrToken: string, newLlmKey: string) => Promise<void>;
+  onSaveSettings: (newOcrToken: string, newLlmKey: string) => Promise<boolean>;
   onTestOcr: () => Promise<void>;
   onTestLlm: () => Promise<void>;
 }
@@ -37,9 +37,11 @@ export function SettingsPage({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isAdmin) return;
-    await onSaveSettings(newOcrToken, newLlmKey);
-    setNewOcrToken('');
-    setNewLlmKey('');
+    const ok = await onSaveSettings(newOcrToken, newLlmKey);
+    if (ok) {
+      setNewOcrToken('');
+      setNewLlmKey('');
+    }
   };
 
   return (

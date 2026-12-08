@@ -1,0 +1,207 @@
+package verifiers
+
+import (
+	"testing"
+)
+
+func TestListPlugins(t *testing.T) {
+	plugins := ListPlugins()
+	if len(plugins) != 4 {
+		t.Fatalf("expected 4 plugins, got %d", len(plugins))
+	}
+	expected := []string{"sign_mag_mul", "booth_mul", "restoring_div", "cache_direct_map"}
+	for i, id := range expected {
+		if plugins[i].PluginID != id || !plugins[i].Enabled {
+			t.Errorf("plugin[%d] = %+v, want id=%s enabled=true", i, plugins[i], id)
+		}
+	}
+}
+
+func TestSignMagMulExactAndCarryOverAndError(t *testing.T) {
+	// X = +0.1101, Y = +0.1011
+	// Round 1 (y4=1, +X): 000000 + 001101 = 001101 -> shift: 000110 | 1101
+	// Round 2 (y3=1, +X): 000110 + 001101 = 010011 -> shift: 001001 | 1110
+	// Round 3 (y2=0, +0): 001001 + 000000 = 001001 -> shift: 000100 | 1111
+	// Round 4 (y1=1, +X): 000100 + 001101 = 010001 -> shift: 001000 | 1111
+	// Product = +0.10001111
+
+	// 1. Exact match via Router
+	exactParams := map[string]any{
+		"x": "+0.1101",
+		"y": "+0.1011",
+		"steps": []map[string]any{
+			{"step": 1, "operation": "+X", "shifted_partial_product": "000110", "shifted_multiplier_low": "1101"},
+			{"step": 2, "operation": "+X", "shifted_partial_product": "001001", "shifted_multiplier_low": "1110"},
+			{"step": 3, "operation": "+0", "shifted_partial_product": "000100", "shifted_multiplier_low": "1111"},
+			{"step": 4, "operation": "+X", "shifted_partial_product": "001000", "shifted_multiplier_low": "1111"},
+		},
+		"final_sign_bit": "0",
+		"final_product":  "+0.10001111",
+	}
+	res, err := Verify("sign_mag_mul", exactParams)
+	if err != nil {
+		t.Fatalf("Verify sign_mag_mul exact error: %v", err)
+	}
+	if res["passed"] != true || res["needs_attention"] != false {
+		t.Fatalf("expected passed=true, needs_attention=false, got %+v", res)
+	}
+	if res["total_score"] != 30.0 {
+		t.Fatalf("expected total_score=30.0, got %v", res["total_score"])
+	}
+
+	// 2. Round 2 has 1-bit independent error (001011 instead of 001001), Round 3 & 4 follow carry-over accurately!
+	// Round 3 carry-over: 001011 + 0 = 001011 -> shift: 000101 | 1110 (wait: q from round 2 was 1110, so q3 = 1 + 111 = 1111)
+	// Round 4 carry-over: 000101 + 001101 = 010010 -> shift: 001001 | 0111
+	carryParams := map[string]any{
+		"x": "+0.1101",
+		"y": "+0.1011",
+		"steps": []map[string]any{
+			{"step": 1, "operation": "+X", "shifted_partial_product": "000110", "shifted_multiplier_low": "1101"},
+			{"step": 2, "operation": "+X", "shifted_partial_product": "001011", "shifted_multiplier_low": "1110"},
+			{"step": 3, "operation": "+0", "shifted_partial_product": "000101", "shifted_multiplier_low": "1111"},
+			{"step": 4, "operation": "+X", "shifted_partial_product": "001001", "shifted_multiplier_low": "0111"},
+		},
+		"final_sign_bit": "0",
+		"final_product":  "+0.10010111",
+	}
+	res2, err := Verify("sign_mag_mul", carryParams)
+	if err != nil {
+		t.Fatalf("Verify sign_mag_mul carry-over error: %v", err)
+	}
+	if res2["total_independent_errors"].(float64) != 1 {
+		t.Fatalf("expected 1 independent error, got %v", res2["total_independent_errors"])
+	}
+	if res2["total_carry_over_exemptions"].(float64) != 2 {
+		t.Fatalf("expected 2 carry-over exemptions, got %v", res2["total_carry_over_exemptions"])
+	}
+	// 30 - 4 (step 2) - 4 (final product carry-over deduction) = 22
+	if res2["total_score"].(float64) != 22.0 {
+		t.Fatalf("expected total_score=22.0, got %v", res2["total_score"])
+	}
+	if res2["needs_attention"] != true {
+		t.Fatal("expected needs_attention=true")
+	}
+	diffs := res2["step_diffs"].([]any)
+	if diffs[1].(map[string]any)["status"] != string(StatusIndependentError) {
+		t.Errorf("step 2 status = %v, want independent_error", diffs[1].(map[string]any)["status"])
+	}
+	if diffs[2].(map[string]any)["status"] != string(StatusCarryOverExempt) {
+		t.Errorf("step 3 status = %v, want carry_over_exempt", diffs[2].(map[string]any)["status"])
+	}
+	if diffs[3].(map[string]any)["status"] != string(StatusCarryOverExempt) {
+		t.Errorf("step 4 status = %v, want carry_over_exempt", diffs[3].(map[string]any)["status"])
+	}
+}
+
+func TestBoothMulVerifier(t *testing.T) {
+	// First run with empty steps to verify standard expected steps, then pass exact steps.
+	baseRep, err := VerifyBoothMul(BoothMulRequest{
+		X:                       "-0.1101",
+		Y:                       "+0.1011",
+		MaxScore:                30.0,
+		AllowCarryOverTolerance: true,
+	})
+	if err != nil {
+		t.Fatalf("VerifyBoothMul base error: %v", err)
+	}
+	if len(baseRep.StepDiffs) != 5 {
+		t.Fatalf("expected 5 Booth steps for 4-bit y, got %d", len(baseRep.StepDiffs))
+	}
+
+	steps := make([]BoothStepInput, 0, len(baseRep.StepDiffs))
+	for _, sd := range baseRep.StepDiffs {
+		q := sd.ExpectedQ
+		steps = append(steps, BoothStepInput{
+			Step:       sd.Step,
+			AfterStepP: sd.ExpectedP,
+			AfterStepQ: &q,
+		})
+	}
+	exactRep, err := VerifyBoothMul(BoothMulRequest{
+		X:                       "-0.1101",
+		Y:                       "+0.1011",
+		MaxScore:                30.0,
+		AllowCarryOverTolerance: true,
+		Steps:                   steps,
+	})
+	if err != nil {
+		t.Fatalf("VerifyBoothMul exact error: %v", err)
+	}
+	if !exactRep.Passed || exactRep.TotalScore != 30.0 {
+		t.Fatalf("expected Booth exact pass with 30.0, got passed=%v score=%v", exactRep.Passed, exactRep.TotalScore)
+	}
+}
+
+func TestRestoringDivVerifier(t *testing.T) {
+	// X = +0.1011 (11/16), Y = +0.1101 (13/16) -> 11/13 ≈ 0.1101_2
+	res, err := Verify("restoring_div", map[string]any{
+		"x":              "+0.1011",
+		"y":              "+0.1101",
+		"mode":           "non_restoring",
+		"final_quotient": "+0.1101",
+		"steps": []map[string]any{
+			{"step": 0, "quotient_bit": "0"},
+			{"step": 1, "quotient_bit": "1"},
+			{"step": 2, "quotient_bit": "1"},
+			{"step": 3, "quotient_bit": "0"},
+			{"step": 4, "quotient_bit": "1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Verify restoring_div error: %v", err)
+	}
+	if res["passed"] != true || res["total_score"].(float64) != 25.0 {
+		t.Fatalf("expected passed=true score=25, got %+v", res)
+	}
+
+	// Overflow |X| >= |Y| must return an error
+	if _, err := Verify("restoring_div", map[string]any{"x": "+0.1101", "y": "+0.1011"}); err == nil {
+		t.Fatal("expected error when |X| >= |Y|")
+	}
+}
+
+func TestCacheDirectMapVerifier(t *testing.T) {
+	// Textbook Q18: 32-bit addr, 32-bit word, 4 words/block (16B -> 4b offset),
+	// 4K words -> 1024 lines (10b index), 18b tag, write-back -> 20b/line, total = 148K位 (18.5KB).
+	exactRes, err := Verify("cache_direct_map", map[string]any{
+		"student_boxes": []map[string]any{
+			{"label": "主存字块标记", "bits": 18},
+			{"label": "Cache字块标记", "bits": 10},
+			{"label": "字块内地址", "bits": 4},
+		},
+		"student_tag_entry_bits": 20,
+		"student_total_capacity": "18.5KB",
+	})
+	if err != nil {
+		t.Fatalf("Verify cache_direct_map exact error: %v", err)
+	}
+	if exactRes["passed"] != true || exactRes["total_score"].(float64) != 25.0 {
+		t.Fatalf("expected exact pass 25.0, got %+v", exactRes)
+	}
+	if exactRes["expected_tag_bits"].(float64) != 18 ||
+		exactRes["expected_index_bits"].(float64) != 10 ||
+		exactRes["expected_offset_bits"].(float64) != 4 {
+		t.Fatalf("unexpected bit widths: %+v", exactRes)
+	}
+
+	// Missed dirty bit (19 bits/line -> 147K位) triggers carry-over tolerance
+	carryRes, err := Verify("cache_direct_map", map[string]any{
+		"student_boxes": []map[string]any{
+			{"label": "Tag", "bits": 18},
+			{"label": "Index", "bits": 10},
+			{"label": "Offset", "bits": 4},
+		},
+		"student_tag_entry_bits": 19,
+		"student_total_capacity": "147K位",
+	})
+	if err != nil {
+		t.Fatalf("Verify cache_direct_map carry-over error: %v", err)
+	}
+	if carryRes["total_independent_errors"].(float64) != 1 || carryRes["total_carry_over_exemptions"].(float64) != 1 {
+		t.Fatalf("expected 1 independent error + 1 carry-over exemption, got %+v", carryRes)
+	}
+	// 25 - 4 (missed dirty bit) - 2 (carry-over total capacity) = 19
+	if carryRes["total_score"].(float64) != 19.0 {
+		t.Fatalf("expected score=19.0, got %v", carryRes["total_score"])
+	}
+}

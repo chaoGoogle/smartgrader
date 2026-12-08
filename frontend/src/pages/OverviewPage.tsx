@@ -10,7 +10,7 @@ interface OverviewPageProps {
     title: string;
     course_name: string;
     total_score: number;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
   onSeedDemo: () => Promise<void>;
   onDeleteAssignment: (assignmentId: number, title: string) => Promise<void>;
   onOpenAssignment: (assignmentId: number, targetPage: PageId) => Promise<void>;
@@ -57,15 +57,17 @@ export function OverviewPage({
       return;
     }
     setFormError('');
-    await onCreateAssignment({
+    const ok = await onCreateAssignment({
       title: cleanedTitle,
       course_name: cleanedCourse,
       total_score: score,
     });
-    setTitle('');
-    setCourseName('');
-    setTotalScore('100');
-    setModalOpen(false);
+    if (ok) {
+      setTitle('');
+      setCourseName('');
+      setTotalScore('100');
+      setModalOpen(false);
+    }
   };
 
   return (

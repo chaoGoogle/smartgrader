@@ -1,0 +1,977 @@
+package server
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"strings"
+
+	"smartgrader/backend/internal/model"
+	"smartgrader/backend/internal/security"
+	"smartgrader/backend/internal/service"
+)
+
+// PageRef represents one uploaded page image attached to a submission.
+type PageRef struct {
+	AssetID    int64  `json:"asset_id"`
+	PreviewURL string `json:"preview_url"`
+	ArchiveURL string `json:"archive_url"`
+	ThumbURL   string `json:"thumb_url"`
+}
+
+// SubmissionQuestionGradeItem matches frontend SubmissionQuestionGrade.
+type SubmissionQuestionGradeItem struct {
+	ID                   int64                 `json:"id"`
+	QuestionID           int64                 `json:"question_id"`
+	QuestionNo           string                `json:"question_no"`
+	QuestionTitle        string                `json:"question_title"`
+	CapabilityTier       string                `json:"capability_tier"`
+	MaxScore             float64               `json:"max_score"`
+	ReferenceImageURL    *string               `json:"reference_image_url"`
+	ExtractedContentJSON map[string]any        `json:"extracted_content_json"`
+	VerifierDiffJSON     map[string]any        `json:"verifier_diff_json"`
+	ChecklistStateJSON   []model.ChecklistItem `json:"checklist_state_json"`
+	CroppedDiagramURL    *string               `json:"cropped_diagram_url"`
+	AIDraftScore         float64               `json:"ai_draft_score"`
+	FinalScore           float64               `json:"final_score"`
+	NeedsAttention       bool                  `json:"needs_attention"`
+	AttentionReason      string                `json:"attention_reason"`
+	Feedback             string                `json:"feedback"`
+	TeacherAdjusted      bool                  `json:"teacher_adjusted"`
+}
+
+// SubmissionDetail matches frontend SubmissionDetail.
+type SubmissionDetail struct {
+	ID             int64                         `json:"id"`
+	AssignmentID   int64                         `json:"assignment_id"`
+	StudentNo      string                        `json:"student_no"`
+	StudentName    string                        `json:"student_name"`
+	ReviewStatus   string                        `json:"review_status"`
+	PriorityScore  float64                       `json:"priority_score"`
+	PriorityTags   []string                      `json:"priority_tags"`
+	AIDraftTotal   float64                       `json:"ai_draft_total"`
+	FinalTotal     *float64                      `json:"final_total"`
+	TeacherComment string                        `json:"teacher_comment"`
+	Pages          []PageRef                     `json:"pages"`
+	QuestionGrades []SubmissionQuestionGradeItem `json:"question_grades"`
+}
+
+// AnalyticsResponse matches frontend AnalyticsResponse.
+type AnalyticsResponse struct {
+	Summary           AssignmentSummary      `json:"summary"`
+	ConfirmedAvgScore float64                `json:"confirmed_avg_score"`
+	QuestionStats     []AnalyticsQuestionRow `json:"question_stats"`
+	StudentRows       []AnalyticsStudentRow  `json:"student_rows"`
+}
+
+type AnalyticsQuestionRow struct {
+	QuestionID     int64   `json:"question_id"`
+	QuestionNo     string  `json:"question_no"`
+	Title          string  `json:"title"`
+	CapabilityTier string  `json:"capability_tier"`
+	MaxScore       float64 `json:"max_score"`
+	AvgScore       float64 `json:"avg_score"`
+	ScoreRatePct   float64 `json:"score_rate_pct"`
+	Advice         string  `json:"advice"`
+}
+
+type AnalyticsStudentRow struct {
+	SubmissionID int64    `json:"submission_id"`
+	StudentNo    string   `json:"student_no"`
+	StudentName  string   `json:"student_name"`
+	AIDraftTotal float64  `json:"ai_draft_total"`
+	FinalTotal   *float64 `json:"final_total"`
+	ReviewStatus string   `json:"review_status"`
+}
+
+func (s *Server) handleUploadImage(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+
+	if err := r.ParseMultipartForm(s.cfg.MaxUploadBytes()); err != nil {
+		writeError(w, http.StatusBadRequest, "解析上传文件失败")
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "缺少上传文件字段 file")
+		return
+	}
+	defer file.Close()
+
+	rawBytes, err := io.ReadAll(io.LimitReader(file, s.cfg.MaxUploadBytes()+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "读取上传文件失败")
+		return
+	}
+
+	asset, dedup, err := service.IngestImage(s.db, user.ID, s.storageDir, rawBytes, header.Filename, s.cfg.MaxUploadBytes())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	savedRatio := 0.0
+	if asset.OriginalSizeBytes > 0 {
+		savedRatio = round2(1.0 - float64(asset.ArchiveSizeBytes)/float64(asset.OriginalSizeBytes))
+		if savedRatio < 0 {
+			savedRatio = 0
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"asset_id":      asset.ID,
+		"sha256":        asset.SHA256,
+		"deduplicated":  dedup,
+		"saved_ratio":   savedRatio,
+		"width":         asset.Width,
+		"height":        asset.Height,
+		"preview_url":   fmt.Sprintf("/api/images/%d/preview", asset.ID),
+		"archive_url":   fmt.Sprintf("/api/images/%d/archive", asset.ID),
+		"thumb_url":     fmt.Sprintf("/api/images/%d/thumb", asset.ID),
+		"original_size": asset.OriginalSizeBytes,
+		"archive_size":  asset.ArchiveSizeBytes,
+	})
+}
+
+func (s *Server) handleServeImage(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	assetID, err := parsePathID(r, "asset_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	variant := strings.TrimSpace(r.PathValue("variant"))
+
+	var sha, archivePath, ocrPath, previewPath, thumbPath, ownersRaw string
+	err = s.db.QueryRow(
+		`SELECT sha256, archive_path, ocr_path, preview_path, thumb_path, allowed_owner_ids_json
+		   FROM image_assets WHERE id = ?`,
+		assetID,
+	).Scan(&sha, &archivePath, &ocrPath, &previewPath, &thumbPath, &ownersRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "图片资产不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询图片资产失败")
+		return
+	}
+
+	var owners []int64
+	_ = json.Unmarshal([]byte(ownersRaw), &owners)
+	if !containsInt64(owners, user.ID) {
+		writeError(w, http.StatusForbidden, "无权访问该图片资产")
+		return
+	}
+
+	var targetPath string
+	switch variant {
+	case "archive":
+		targetPath = archivePath
+	case "ocr":
+		targetPath = ocrPath
+	case "preview":
+		targetPath = previewPath
+	case "thumb":
+		targetPath = thumbPath
+	default:
+		writeError(w, http.StatusBadRequest, "不支持的图片规格："+variant)
+		return
+	}
+
+	safePath, err := security.AssertSafeStoragePath(targetPath, s.storageDir)
+	if err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+
+	etag := fmt.Sprintf(`"%s-%s"`, sha, variant)
+	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && inm == etag {
+		w.Header().Set("ETag", etag)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	data, err := os.ReadFile(safePath)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "图片文件不存在")
+		return
+	}
+
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleServeCroppedDiagram(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	gradeID, err := parsePathID(r, "grade_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var ownerID sql.NullInt64
+	var croppedPath sql.NullString
+	err = s.db.QueryRow(
+		`SELECT a.owner_id, g.cropped_diagram_path
+		   FROM submission_question_grades g
+		   JOIN submissions sub ON sub.id = g.submission_id
+		   JOIN assignments a ON a.id = sub.assignment_id
+		  WHERE g.id = ?`,
+		gradeID,
+	).Scan(&ownerID, &croppedPath)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "评分记录不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询裁切图失败")
+		return
+	}
+	if !ownerID.Valid || ownerID.Int64 != user.ID {
+		writeError(w, http.StatusForbidden, "无权访问该裁切图")
+		return
+	}
+	if !croppedPath.Valid || strings.TrimSpace(croppedPath.String) == "" {
+		writeError(w, http.StatusNotFound, "该题暂无裁切图")
+		return
+	}
+
+	safePath, err := security.AssertSafeStoragePath(croppedPath.String, s.storageDir)
+	if err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+
+	info, err := os.Stat(safePath)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "裁切图文件不存在")
+		return
+	}
+	etag := fmt.Sprintf(`"crop-%d-%d-%d"`, gradeID, info.Size(), info.ModTime().Unix())
+	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && inm == etag {
+		w.Header().Set("ETag", etag)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	data, err := os.ReadFile(safePath)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "读取裁切图失败")
+		return
+	}
+
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+type upsertSubmissionRequest struct {
+	StudentNo    string  `json:"student_no"`
+	StudentName  string  `json:"student_name"`
+	PageImageIDs []int64 `json:"page_image_ids"`
+}
+
+func (s *Server) handleUpsertSubmission(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	assignmentID, err := parsePathID(r, "assignment_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, status, msg := s.loadOwnedAssignment(assignmentID, user.ID); status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+
+	var req upsertSubmissionRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	studentNo := strings.TrimSpace(req.StudentNo)
+	studentName := strings.TrimSpace(req.StudentName)
+	if studentNo == "" || studentName == "" {
+		writeError(w, http.StatusBadRequest, "学号和姓名不能为空")
+		return
+	}
+
+	pageIDs := req.PageImageIDs
+	if pageIDs == nil {
+		pageIDs = []int64{}
+	}
+	for _, pid := range pageIDs {
+		ok, err := s.userOwnsImageAsset(pid, user.ID)
+		if err != nil || !ok {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("包含无权访问或不存在的图片资产 ID: %d", pid))
+			return
+		}
+	}
+	pageBytes, _ := json.Marshal(pageIDs)
+
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "开启事务失败")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var subID int64
+	err = tx.QueryRow(
+		`SELECT id FROM submissions WHERE assignment_id = ? AND student_no = ?`,
+		assignmentID, studentNo,
+	).Scan(&subID)
+
+	if errors.Is(err, sql.ErrNoRows) {
+		res, err := tx.Exec(
+			`INSERT INTO submissions (
+				assignment_id, student_no, student_name, page_image_ids_json,
+				review_status, priority_score, priority_tags_json, ai_draft_total,
+				final_total, teacher_comment, confirmed_at
+			) VALUES (?, ?, ?, ?, ?, 0.0, '[]', 0.0, NULL, '', NULL)`,
+			assignmentID, studentNo, studentName, string(pageBytes), model.StatusPendingOCR,
+		)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "创建学生提交失败")
+			return
+		}
+		subID, _ = res.LastInsertId()
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询已有提交失败")
+		return
+	} else {
+		_, err := tx.Exec(
+			`UPDATE submissions
+			    SET student_name = ?, page_image_ids_json = ?,
+			        review_status = ?, priority_score = 0.0, priority_tags_json = '[]',
+			        ai_draft_total = 0.0, final_total = NULL, teacher_comment = '', confirmed_at = NULL
+			  WHERE id = ?`,
+			studentName, string(pageBytes), model.StatusPendingOCR, subID,
+		)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "更新学生提交失败")
+			return
+		}
+		if _, err := tx.Exec(`DELETE FROM submission_question_grades WHERE submission_id = ?`, subID); err != nil {
+			writeError(w, http.StatusInternalServerError, "清理历史评分记录失败")
+			return
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		writeError(w, http.StatusInternalServerError, "提交事务失败")
+		return
+	}
+
+	detail, err := s.buildSubmissionDetail(subID)
+	if err != nil || detail == nil {
+		writeError(w, http.StatusInternalServerError, "读取提交详情失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) handleDeleteSubmission(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	subID, err := parsePathID(r, "submission_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if _, status, msg := s.findSubmissionParentAssignment(subID, user.ID); status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+
+	if _, err := s.db.Exec(`DELETE FROM submissions WHERE id = ?`, subID); err != nil {
+		writeError(w, http.StatusInternalServerError, "删除学生提交失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"deleted_id": subID,
+	})
+}
+
+func (s *Server) handleGradeAssignment(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	assignmentID, err := parsePathID(r, "assignment_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, status, msg := s.loadOwnedAssignment(assignmentID, user.ID); status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+
+	rt := s.loadRuntimeSettings(true)
+	processed, err := service.GradeAssignmentConcurrently(
+		r.Context(), s.db, s.cfg, s.storageDir, assignmentID, &rt, nil, nil,
+	)
+	if err != nil {
+		var ocrErr *service.OCRError
+		if errors.As(err, &ocrErr) && ocrErr.HTTPStatus >= 400 && ocrErr.HTTPStatus < 600 {
+			writeError(w, ocrErr.HTTPStatus, ocrErr.Message)
+			return
+		}
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	sum, err := s.buildAssignmentSummary(assignmentID)
+	if err != nil || sum == nil {
+		writeError(w, http.StatusInternalServerError, "读取作业摘要失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"processed_count": processed,
+		"summary":         sum,
+	})
+}
+
+func (s *Server) handleReviewQueue(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	assignmentID, err := parsePathID(r, "assignment_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, status, msg := s.loadOwnedAssignment(assignmentID, user.ID); status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+
+	sum, err := s.buildAssignmentSummary(assignmentID)
+	if err != nil || sum == nil {
+		writeError(w, http.StatusInternalServerError, "读取作业摘要失败")
+		return
+	}
+
+	rows, err := s.db.Query(
+		`SELECT id FROM submissions
+		  WHERE assignment_id = ?
+		  ORDER BY CASE WHEN review_status = 'teacher_confirmed' THEN 1 ELSE 0 END ASC,
+		           priority_score DESC,
+		           id ASC`,
+		assignmentID,
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询复核队列失败")
+		return
+	}
+	var subIDs []int64
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil {
+			subIDs = append(subIDs, id)
+		}
+	}
+	_ = rows.Close()
+
+	items := make([]SubmissionDetail, 0, len(subIDs))
+	for _, id := range subIDs {
+		d, err := s.buildSubmissionDetail(id)
+		if err == nil && d != nil {
+			items = append(items, *d)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"summary": sum,
+		"items":   items,
+	})
+}
+
+type confirmQuestionScore struct {
+	QuestionID         int64                  `json:"question_id"`
+	FinalScore         float64                `json:"final_score"`
+	ChecklistStateJSON *[]model.ChecklistItem `json:"checklist_state_json,omitempty"`
+}
+
+type confirmSubmissionRequest struct {
+	QuestionScores []confirmQuestionScore `json:"question_scores"`
+	TeacherComment string                 `json:"teacher_comment"`
+}
+
+func (s *Server) handleConfirmSubmission(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	subID, err := parsePathID(r, "submission_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	assignmentID, status, msg := s.findSubmissionParentAssignment(subID, user.ID)
+	if status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+
+	var reviewStatus string
+	if err := s.db.QueryRow(`SELECT review_status FROM submissions WHERE id = ?`, subID).Scan(&reviewStatus); err != nil {
+		writeError(w, http.StatusNotFound, "学生提交不存在")
+		return
+	}
+	if reviewStatus == model.StatusPendingOCR {
+		writeError(w, http.StatusBadRequest, "答卷尚未完成 OCR 初评，无法终审确认")
+		return
+	}
+
+	var req confirmSubmissionRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// Load existing grades joined with question max_score.
+	type gradeMeta struct {
+		gradeID      int64
+		questionID   int64
+		maxScore     float64
+		aiDraftScore float64
+		finalScore   *float64
+	}
+	rows, err := s.db.Query(
+		`SELECT g.id, g.question_id, q.max_score, g.ai_draft_score, g.final_score
+		   FROM submission_question_grades g
+		   JOIN assignment_questions q ON q.id = g.question_id
+		  WHERE g.submission_id = ?`,
+		subID,
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询分题评分失败")
+		return
+	}
+	gradeByQ := make(map[int64]*gradeMeta)
+	for rows.Next() {
+		var gm gradeMeta
+		var fs sql.NullFloat64
+		if err := rows.Scan(&gm.gradeID, &gm.questionID, &gm.maxScore, &gm.aiDraftScore, &fs); err == nil {
+			if fs.Valid {
+				v := fs.Float64
+				gm.finalScore = &v
+			}
+			gradeByQ[gm.questionID] = &gm
+		}
+	}
+	_ = rows.Close()
+
+	// Validate all incoming scores before mutating DB.
+	for _, item := range req.QuestionScores {
+		gm, exists := gradeByQ[item.QuestionID]
+		if !exists {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("题目 %d 不属于当前答卷", item.QuestionID))
+			return
+		}
+		if math.IsNaN(item.FinalScore) || math.IsInf(item.FinalScore, 0) {
+			writeError(w, http.StatusBadRequest, "分数必须为有效数值")
+			return
+		}
+		if item.FinalScore < 0 || item.FinalScore > gm.maxScore+1e-9 {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("题目 %d 分数 %.1f 超出允许范围 [0, %.1f]", item.QuestionID, item.FinalScore, gm.maxScore))
+			return
+		}
+	}
+
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "开启事务失败")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	updatedQs := make(map[int64]float64, len(req.QuestionScores))
+	for _, item := range req.QuestionScores {
+		gm := gradeByQ[item.QuestionID]
+		score := round1(item.FinalScore)
+		adjusted := 0
+		if math.Abs(score-gm.aiDraftScore) > 1e-6 {
+			adjusted = 1
+		}
+		if item.ChecklistStateJSON != nil {
+			cl := *item.ChecklistStateJSON
+			if cl == nil {
+				cl = []model.ChecklistItem{}
+			}
+			clBytes, _ := json.Marshal(cl)
+			_, err = tx.Exec(
+				`UPDATE submission_question_grades
+				    SET final_score = ?, teacher_adjusted = ?, checklist_state_json = ?
+				  WHERE id = ?`,
+				score, adjusted, string(clBytes), gm.gradeID,
+			)
+		} else {
+			_, err = tx.Exec(
+				`UPDATE submission_question_grades
+				    SET final_score = ?, teacher_adjusted = ?
+				  WHERE id = ?`,
+				score, adjusted, gm.gradeID,
+			)
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "更新分题终审分失败")
+			return
+		}
+		updatedQs[item.QuestionID] = score
+	}
+
+	// Fill any untouched grades with their existing final_score or ai_draft_score and compute total.
+	finalTotal := 0.0
+	for qid, gm := range gradeByQ {
+		if sc, ok := updatedQs[qid]; ok {
+			finalTotal += sc
+			continue
+		}
+		sc := gm.aiDraftScore
+		if gm.finalScore != nil {
+			sc = *gm.finalScore
+		} else {
+			if _, err := tx.Exec(
+				`UPDATE submission_question_grades SET final_score = ? WHERE id = ?`,
+				sc, gm.gradeID,
+			); err != nil {
+				writeError(w, http.StatusInternalServerError, "补全未修改题终审分失败")
+				return
+			}
+		}
+		finalTotal += sc
+	}
+	finalTotal = round1(finalTotal)
+
+	_, err = tx.Exec(
+		`UPDATE submissions
+		    SET final_total = ?, teacher_comment = ?, review_status = ?, confirmed_at = CURRENT_TIMESTAMP
+		  WHERE id = ?`,
+		finalTotal, req.TeacherComment, model.StatusTeacherConfirmed, subID,
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "更新答卷终审状态失败")
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		writeError(w, http.StatusInternalServerError, "提交终审确认失败")
+		return
+	}
+
+	detail, err := s.buildSubmissionDetail(subID)
+	if err != nil || detail == nil {
+		writeError(w, http.StatusInternalServerError, "读取答卷详情失败")
+		return
+	}
+	sum, err := s.buildAssignmentSummary(assignmentID)
+	if err != nil || sum == nil {
+		writeError(w, http.StatusInternalServerError, "读取作业摘要失败")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"submission": detail,
+		"summary":    sum,
+	})
+}
+
+func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	assignmentID, err := parsePathID(r, "assignment_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, status, msg := s.loadOwnedAssignment(assignmentID, user.ID); status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+
+	sum, err := s.buildAssignmentSummary(assignmentID)
+	if err != nil || sum == nil {
+		writeError(w, http.StatusInternalServerError, "读取作业摘要失败")
+		return
+	}
+
+	questions, err := s.listQuestionItems(assignmentID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取题目列表失败")
+		return
+	}
+
+	// Load student rows.
+	subRows, err := s.db.Query(
+		`SELECT id, student_no, student_name, ai_draft_total, final_total, review_status
+		   FROM submissions
+		  WHERE assignment_id = ?
+		  ORDER BY student_no ASC, id ASC`,
+		assignmentID,
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询答卷学情失败")
+		return
+	}
+	studentRows := make([]AnalyticsStudentRow, 0)
+	confirmedSum := 0.0
+	confirmedCnt := 0
+	for subRows.Next() {
+		var sr AnalyticsStudentRow
+		var ft sql.NullFloat64
+		if err := subRows.Scan(&sr.SubmissionID, &sr.StudentNo, &sr.StudentName, &sr.AIDraftTotal, &ft, &sr.ReviewStatus); err == nil {
+			if ft.Valid {
+				v := round1(ft.Float64)
+				sr.FinalTotal = &v
+			}
+			sr.AIDraftTotal = round1(sr.AIDraftTotal)
+			if sr.ReviewStatus == model.StatusTeacherConfirmed && sr.FinalTotal != nil {
+				confirmedSum += *sr.FinalTotal
+				confirmedCnt++
+			}
+			studentRows = append(studentRows, sr)
+		}
+	}
+	_ = subRows.Close()
+
+	confirmedAvg := 0.0
+	if confirmedCnt > 0 {
+		confirmedAvg = round2(confirmedSum / float64(confirmedCnt))
+	}
+
+	// Aggregate per-question averages across all graded submissions.
+	qSum := make(map[int64]float64, len(questions))
+	qCnt := make(map[int64]int, len(questions))
+	gRows, err := s.db.Query(
+		`SELECT g.question_id, COALESCE(g.final_score, g.ai_draft_score)
+		   FROM submission_question_grades g
+		   JOIN submissions sub ON sub.id = g.submission_id
+		  WHERE sub.assignment_id = ?`,
+		assignmentID,
+	)
+	if err == nil {
+		for gRows.Next() {
+			var qid int64
+			var sc float64
+			if gRows.Scan(&qid, &sc) == nil {
+				qSum[qid] += sc
+				qCnt[qid]++
+			}
+		}
+		_ = gRows.Close()
+	}
+
+	qStats := make([]AnalyticsQuestionRow, 0, len(questions))
+	for _, q := range questions {
+		avg := 0.0
+		if qCnt[q.ID] > 0 {
+			avg = qSum[q.ID] / float64(qCnt[q.ID])
+		}
+		rate := 0.0
+		if q.MaxScore > 0 {
+			rate = (avg / q.MaxScore) * 100.0
+		}
+		advice := "掌握良好"
+		if rate < 70.0 {
+			advice = "重点板书精讲"
+		} else if rate < 85.0 {
+			advice = "易错点辨析"
+		}
+		qStats = append(qStats, AnalyticsQuestionRow{
+			QuestionID:     q.ID,
+			QuestionNo:     q.QuestionNo,
+			Title:          q.Title,
+			CapabilityTier: q.CapabilityTier,
+			MaxScore:       q.MaxScore,
+			AvgScore:       round2(avg),
+			ScoreRatePct:   round1(rate),
+			Advice:         advice,
+		})
+	}
+
+	writeJSON(w, http.StatusOK, AnalyticsResponse{
+		Summary:           *sum,
+		ConfirmedAvgScore: confirmedAvg,
+		QuestionStats:     qStats,
+		StudentRows:       studentRows,
+	})
+}
+
+func (s *Server) handleExportExcel(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	assignmentID, err := parsePathID(r, "assignment_id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, status, msg := s.loadOwnedAssignment(assignmentID, user.ID); status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+
+	officialParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("official")))
+	official := officialParam == "true" || officialParam == "1"
+
+	xlsxBytes, filename, err := service.ExportAssignmentExcel(s.db, assignmentID, official)
+	if err != nil {
+		if errors.Is(err, service.ErrReviewGateLocked) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(xlsxBytes)
+}
+
+// Submission & ImageAsset DB helpers
+
+func (s *Server) userOwnsImageAsset(assetID, userID int64) (bool, error) {
+	var ownersRaw string
+	err := s.db.QueryRow(`SELECT allowed_owner_ids_json FROM image_assets WHERE id = ?`, assetID).Scan(&ownersRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var owners []int64
+	_ = json.Unmarshal([]byte(ownersRaw), &owners)
+	return containsInt64(owners, userID), nil
+}
+
+func (s *Server) findSubmissionParentAssignment(subID, userID int64) (int64, int, string) {
+	var assignmentID int64
+	var ownerID sql.NullInt64
+	err := s.db.QueryRow(
+		`SELECT s.assignment_id, a.owner_id
+		   FROM submissions s
+		   JOIN assignments a ON a.id = s.assignment_id
+		  WHERE s.id = ?`,
+		subID,
+	).Scan(&assignmentID, &ownerID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, http.StatusNotFound, "学生提交不存在"
+	}
+	if err != nil {
+		return 0, http.StatusInternalServerError, "查询学生提交失败"
+	}
+	if !ownerID.Valid || ownerID.Int64 != userID {
+		return 0, http.StatusForbidden, "无权操作该学生提交"
+	}
+	return assignmentID, 0, ""
+}
+
+func (s *Server) buildSubmissionDetail(subID int64) (*SubmissionDetail, error) {
+	var d SubmissionDetail
+	var pagesRaw, tagsRaw string
+	var finalTotal sql.NullFloat64
+	err := s.db.QueryRow(
+		`SELECT id, assignment_id, student_no, student_name, page_image_ids_json,
+		        review_status, priority_score, priority_tags_json, ai_draft_total,
+		        final_total, teacher_comment
+		   FROM submissions WHERE id = ?`,
+		subID,
+	).Scan(
+		&d.ID, &d.AssignmentID, &d.StudentNo, &d.StudentName, &pagesRaw,
+		&d.ReviewStatus, &d.PriorityScore, &tagsRaw, &d.AIDraftTotal,
+		&finalTotal, &d.TeacherComment,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	d.AIDraftTotal = round1(d.AIDraftTotal)
+	if finalTotal.Valid {
+		v := round1(finalTotal.Float64)
+		d.FinalTotal = &v
+	}
+
+	var pageIDs []int64
+	_ = json.Unmarshal([]byte(pagesRaw), &pageIDs)
+	d.Pages = make([]PageRef, 0, len(pageIDs))
+	for _, pid := range pageIDs {
+		d.Pages = append(d.Pages, PageRef{
+			AssetID:    pid,
+			PreviewURL: fmt.Sprintf("/api/images/%d/preview", pid),
+			ArchiveURL: fmt.Sprintf("/api/images/%d/archive", pid),
+			ThumbURL:   fmt.Sprintf("/api/images/%d/thumb", pid),
+		})
+	}
+
+	d.PriorityTags = []string{}
+	_ = json.Unmarshal([]byte(tagsRaw), &d.PriorityTags)
+
+	rows, err := s.db.Query(
+		`SELECT g.id, g.question_id, q.question_no, q.title, q.capability_tier,
+		        q.max_score, q.reference_image_id, g.extracted_content_json,
+		        g.verifier_diff_json, g.checklist_state_json, g.cropped_diagram_path,
+		        g.ai_draft_score, g.final_score, g.needs_attention,
+		        g.attention_reason, g.feedback, g.teacher_adjusted
+		   FROM submission_question_grades g
+		   JOIN assignment_questions q ON q.id = g.question_id
+		  WHERE g.submission_id = ?
+		  ORDER BY q.order_index ASC, q.id ASC`,
+		subID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	d.QuestionGrades = make([]SubmissionQuestionGradeItem, 0)
+	for rows.Next() {
+		var g SubmissionQuestionGradeItem
+		var refID sql.NullInt64
+		var extractedRaw, diffRaw, checklistRaw string
+		var croppedPath sql.NullString
+		var finalScore sql.NullFloat64
+		var needsAttnInt, adjustedInt int
+		if err := rows.Scan(
+			&g.ID, &g.QuestionID, &g.QuestionNo, &g.QuestionTitle, &g.CapabilityTier,
+			&g.MaxScore, &refID, &extractedRaw, &diffRaw, &checklistRaw, &croppedPath,
+			&g.AIDraftScore, &finalScore, &needsAttnInt,
+			&g.AttentionReason, &g.Feedback, &adjustedInt,
+		); err != nil {
+			return nil, err
+		}
+		if refID.Valid {
+			u := fmt.Sprintf("/api/images/%d/preview", refID.Int64)
+			g.ReferenceImageURL = &u
+		}
+		g.ExtractedContentJSON = map[string]any{}
+		_ = json.Unmarshal([]byte(extractedRaw), &g.ExtractedContentJSON)
+		g.VerifierDiffJSON = map[string]any{}
+		_ = json.Unmarshal([]byte(diffRaw), &g.VerifierDiffJSON)
+		g.ChecklistStateJSON = []model.ChecklistItem{}
+		_ = json.Unmarshal([]byte(checklistRaw), &g.ChecklistStateJSON)
+		if croppedPath.Valid && strings.TrimSpace(croppedPath.String) != "" {
+			u := fmt.Sprintf("/api/grades/%d/cropped-diagram", g.ID)
+			g.CroppedDiagramURL = &u
+		}
+		g.AIDraftScore = round1(g.AIDraftScore)
+		if finalScore.Valid {
+			g.FinalScore = round1(finalScore.Float64)
+		} else {
+			g.FinalScore = g.AIDraftScore
+		}
+		g.NeedsAttention = needsAttnInt != 0
+		g.TeacherAdjusted = adjustedInt != 0
+		d.QuestionGrades = append(d.QuestionGrades, g)
+	}
+	return &d, rows.Err()
+}

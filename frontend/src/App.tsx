@@ -199,7 +199,7 @@ export default function App(): React.ReactElement {
     title: string;
     course_name: string;
     total_score: number;
-  }) => {
+  }): Promise<boolean> => {
     setBusy(true);
     try {
       const created = await createAssignment(payload);
@@ -210,8 +210,10 @@ export default function App(): React.ReactElement {
       await refreshActiveAssignment(created.id);
       setStatusMsg(`已创建作业任务「${created.title}」。`);
       setPage('rubric');
+      return true;
     } catch (err) {
       setStatusMsg(`创建任务失败：${(err as Error).message}`);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -256,8 +258,8 @@ export default function App(): React.ReactElement {
     }
   };
 
-  const handleCreateQuestion = async (payload: QuestionPayload) => {
-    if (!activeId) return;
+  const handleCreateQuestion = async (payload: QuestionPayload): Promise<boolean> => {
+    if (!activeId) return false;
     setBusy(true);
     try {
       await createQuestion(activeId, payload);
@@ -265,8 +267,10 @@ export default function App(): React.ReactElement {
       setAssignments(await fetchAssignments());
       setSelectedQuestionIdx((detail?.questions.length ?? 0));
       setStatusMsg(`已添加题目「${payload.question_no} · ${payload.title}」。`);
+      return true;
     } catch (err) {
       setStatusMsg(`新增题目失败：${(err as Error).message}`);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -339,8 +343,8 @@ export default function App(): React.ReactElement {
     studentName: string,
     files: File[],
     autoGrade: boolean,
-  ) => {
-    if (files.length === 0 || !activeId) return;
+  ): Promise<boolean> => {
+    if (files.length === 0 || !activeId) return false;
     setBusy(true);
     try {
       const assetIds: number[] = [];
@@ -369,8 +373,10 @@ export default function App(): React.ReactElement {
           ? `已上传 ${studentName} 的答卷并完成初评。`
           : `已上传 ${studentName} 的答卷。`,
       );
+      return true;
     } catch (err) {
       setStatusMsg(`上传或初评失败：${(err as Error).message}`);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -432,7 +438,14 @@ export default function App(): React.ReactElement {
   };
 
   const handleConfirmCurrent = useCallback(async () => {
-    if (!currentSub || !activeId) return;
+    if (
+      !currentSub ||
+      !activeId ||
+      currentSub.review_status === 'pending_ocr' ||
+      currentSub.question_grades.length === 0
+    ) {
+      return;
+    }
     setBusy(true);
     try {
       const payload = currentSub.question_grades.map((g) => ({
@@ -470,8 +483,11 @@ export default function App(): React.ReactElement {
     }
   }, [activeId, checklistEdits, currentSub, scoreEdits, teacherComment]);
 
-  const handleSaveSettings = async (newOcrToken: string, newLlmKey: string) => {
-    if (!runtimeSettings) return;
+  const handleSaveSettings = async (
+    newOcrToken: string,
+    newLlmKey: string,
+  ): Promise<boolean> => {
+    if (!runtimeSettings) return false;
     setBusy(true);
     try {
       const payload: Partial<RuntimeSettings> = {
@@ -489,8 +505,10 @@ export default function App(): React.ReactElement {
       const saved = await saveSettings(payload);
       setRuntimeSettings(saved);
       setStatusMsg('已保存服务配置。');
+      return true;
     } catch (err) {
       setStatusMsg(`保存配置失败：${(err as Error).message}`);
+      return false;
     } finally {
       setBusy(false);
     }

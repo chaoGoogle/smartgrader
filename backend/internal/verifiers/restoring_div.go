@@ -1,0 +1,267 @@
+package verifiers
+
+import (
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+)
+
+const (
+	RestoringDivPluginID   = "restoring_div"
+	RestoringDivPluginName = "原码恢复余数除 / 加减交替除逐位验算器"
+)
+
+// DivStepInput represents one student-transcribed division step.
+type DivStepInput struct {
+	Step        int     `json:"step"`
+	QuotientBit string  `json:"quotient_bit"`
+	Remainder   *string `json:"remainder,omitempty"`
+}
+
+// RestoringDivRequest holds parameters for restoring / non-restoring sign-magnitude division.
+type RestoringDivRequest struct {
+	X             string         `json:"x"`
+	Y             string         `json:"y"`
+	Mode          string         `json:"mode"`
+	MaxScore      float64        `json:"max_score"`
+	Steps         []DivStepInput `json:"steps"`
+	FinalQuotient *string        `json:"final_quotient,omitempty"`
+}
+
+func defaultRestoringDivRequest() RestoringDivRequest {
+	return RestoringDivRequest{
+		Mode:     "non_restoring",
+		MaxScore: 25.0,
+	}
+}
+
+// DivStepDiff represents a per-step comparison for division verification.
+type DivStepDiff struct {
+	Step              int         `json:"step"`
+	ExpectedQBit      string      `json:"expected_q_bit"`
+	StudentQBit       string      `json:"student_q_bit"`
+	ExpectedRemainder string      `json:"expected_remainder"`
+	StudentRemainder  string      `json:"student_remainder"`
+	Status            FieldStatus `json:"status"`
+	Note              string      `json:"note"`
+}
+
+// RestoringDivReport is the full verification report for restoring / non-restoring division.
+type RestoringDivReport struct {
+	PluginID                 string        `json:"plugin_id"`
+	PluginName               string        `json:"plugin_name"`
+	Passed                   bool          `json:"passed"`
+	NeedsAttention           bool          `json:"needs_attention"`
+	AttentionReason          string        `json:"attention_reason"`
+	TotalIndependentErrors   int           `json:"total_independent_errors"`
+	TotalCarryOverExemptions int           `json:"total_carry_over_exemptions"`
+	TotalScore               float64       `json:"total_score"`
+	SuggestedScore           float64       `json:"suggested_score"`
+	MaxScore                 float64       `json:"max_score"`
+	Summary                  string        `json:"summary"`
+	ExpectedSignBit          string        `json:"expected_sign_bit"`
+	ExpectedQuotient         string        `json:"expected_quotient"`
+	StepDiffs                []DivStepDiff `json:"step_diffs"`
+}
+
+// VerifyRestoringDiv verifies fixed-point sign-magnitude division (restoring or non_restoring).
+func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
+	if req.Mode != "restoring" && req.Mode != "non_restoring" {
+		return nil, fmt.Errorf("mode 必须为 restoring 或 non_restoring，当前为 %q", req.Mode)
+	}
+	sx, xFrac, err := ParsePureFraction(req.X)
+	if err != nil {
+		return nil, err
+	}
+	sy, yFrac, err := ParsePureFraction(req.Y)
+	if err != nil {
+		return nil, err
+	}
+
+	n := len(xFrac)
+	scale := len(xFrac)
+	if len(yFrac) > scale {
+		scale = len(yFrac)
+	}
+	xRaw, err := strconv.ParseInt(xFrac, 2, 64)
+	if err != nil {
+		return nil, err
+	}
+	yRaw, err := strconv.ParseInt(yFrac, 2, 64)
+	if err != nil {
+		return nil, err
+	}
+	absX := xRaw << (scale - len(xFrac))
+	absY := yRaw << (scale - len(yFrac))
+	if absY == 0 {
+		return nil, fmt.Errorf("除数不能为 0")
+	}
+	if absX >= absY {
+		return nil, fmt.Errorf("定点小数原码除法要求 |X| < |Y| 才不溢出")
+	}
+
+	rem := absX - absY
+	expectedQBits := make([]string, 0, n+1)
+	expectedRems := make([]string, 0, n+1)
+	expectedQBits = append(expectedQBits, "0")
+	expectedRems = append(expectedRems, IntToTwos(rem, scale+1))
+
+	if req.Mode == "restoring" {
+		rem += absY
+		for i := 0; i < n; i++ {
+			rem = (rem << 1) - absY
+			if rem >= 0 {
+				expectedQBits = append(expectedQBits, "1")
+			} else {
+				expectedQBits = append(expectedQBits, "0")
+				rem += absY
+			}
+			expectedRems = append(expectedRems, IntToTwos(rem, scale+1))
+		}
+	} else {
+		for i := 0; i < n; i++ {
+			if rem < 0 {
+				rem = (rem << 1) + absY
+			} else {
+				rem = (rem << 1) - absY
+			}
+			if rem >= 0 {
+				expectedQBits = append(expectedQBits, "1")
+			} else {
+				expectedQBits = append(expectedQBits, "0")
+			}
+			expectedRems = append(expectedRems, IntToTwos(rem, scale+1))
+		}
+	}
+
+	stepMap := make(map[int]DivStepInput, len(req.Steps))
+	for _, s := range req.Steps {
+		stepMap[s.Step] = s
+	}
+
+	stepDiffs := make([]DivStepDiff, 0, len(expectedQBits))
+	independentErrors := 0
+
+	for idx, expQ := range expectedQBits {
+		expR := expectedRems[idx]
+		stu, exists := stepMap[idx]
+		if !exists {
+			if len(req.Steps) > 0 {
+				independentErrors++
+				stepDiffs = append(stepDiffs, DivStepDiff{
+					Step:              idx,
+					ExpectedQBit:      expQ,
+					ExpectedRemainder: expR,
+					Status:            StatusMissing,
+					Note:              fmt.Sprintf("第 %d 轮商位缺失（应为 %s）", idx, expQ),
+				})
+			}
+			continue
+		}
+
+		stuQ, err := NormalizeBits(stu.QuotientBit)
+		if err != nil {
+			return nil, err
+		}
+		remOK := true
+		stuR := ""
+		hasRem := stu.Remainder != nil && strings.TrimSpace(*stu.Remainder) != ""
+		if hasRem {
+			stuR, err = NormalizeBits(*stu.Remainder)
+			if err != nil {
+				return nil, err
+			}
+			remOK = stuR == expR
+		}
+		if stuQ == expQ && remOK {
+			note := "商位正确"
+			if hasRem {
+				note = "商位与余数均正确"
+			}
+			stepDiffs = append(stepDiffs, DivStepDiff{
+				Step:              idx,
+				ExpectedQBit:      expQ,
+				StudentQBit:       stuQ,
+				ExpectedRemainder: expR,
+				StudentRemainder:  stuR,
+				Status:            StatusExactMatch,
+				Note:              note,
+			})
+		} else {
+			independentErrors++
+			var note string
+			if stuQ == expQ {
+				note = fmt.Sprintf("第 %d 轮余数错（应为 %s，实填 %s）", idx, expR, stuR)
+			} else {
+				note = fmt.Sprintf("第 %d 轮商位错（应为 %s，实填 %s）", idx, expQ, stuQ)
+			}
+			stepDiffs = append(stepDiffs, DivStepDiff{
+				Step:              idx,
+				ExpectedQBit:      expQ,
+				StudentQBit:       stuQ,
+				ExpectedRemainder: expR,
+				StudentRemainder:  stuR,
+				Status:            StatusIndependentError,
+				Note:              note,
+			})
+		}
+	}
+
+	expSign := strconv.Itoa(sx ^ sy)
+	signChar := "+"
+	if expSign == "1" {
+		signChar = "-"
+	}
+	fracQ := strings.Join(expectedQBits[1:], "")
+	expQuot := fmt.Sprintf("%s0.%s", signChar, fracQ)
+
+	if req.FinalQuotient != nil && strings.TrimSpace(*req.FinalQuotient) != "" {
+		sClean := strings.TrimSpace(*req.FinalQuotient)
+		var ok bool
+		if strings.HasPrefix(sClean, "+") || strings.HasPrefix(sClean, "-") {
+			fs, _, ff, err := ParseSignedFraction(sClean)
+			if err != nil {
+				return nil, err
+			}
+			bd, err := DiffBits(fracQ, ff)
+			if err != nil {
+				return nil, err
+			}
+			ok = strconv.Itoa(fs) == expSign && bd.IsExactMatch
+		} else {
+			bd, err := DiffBits(expSign+fracQ, sClean)
+			if err != nil {
+				return nil, err
+			}
+			ok = bd.IsExactMatch
+		}
+		if !ok {
+			independentErrors++
+		}
+	}
+
+	suggested := math.Max(0.0, round1(req.MaxScore-float64(independentErrors)*4.0))
+	passed := independentErrors == 0
+	attentionReason := ""
+	if !passed {
+		attentionReason = fmt.Sprintf("L2 竖式检出 %d 处错位", independentErrors)
+	}
+
+	return &RestoringDivReport{
+		PluginID:                 RestoringDivPluginID,
+		PluginName:               RestoringDivPluginName,
+		Passed:                   passed,
+		NeedsAttention:           !passed,
+		AttentionReason:          attentionReason,
+		TotalIndependentErrors:   independentErrors,
+		TotalCarryOverExemptions: 0,
+		TotalScore:               suggested,
+		SuggestedScore:           suggested,
+		MaxScore:                 req.MaxScore,
+		Summary:                  fmt.Sprintf("原码除法验算完成：标准商 %s，独立错误 %d 处。", expQuot, independentErrors),
+		ExpectedSignBit:          expSign,
+		ExpectedQuotient:         expQuot,
+		StepDiffs:                stepDiffs,
+	}, nil
+}

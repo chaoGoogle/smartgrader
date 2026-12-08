@@ -1,9 +1,9 @@
 ﻿# =============================================================================
-# SmartGrader 一键启动开发环境
-#   后端 uvicorn(:8000, --reload) + 前端 vite(:5173)，各自独立窗口
+# SmartGrader 一键启动开发环境（纯 Go 后端 + React 前端）
+#   后端 Go(:8000) + 前端 vite(:5173)，各自独立窗口
 #
 # 用法：
-#   .\start-dev.ps1              启动（venv / node_modules / .env 缺失时自动补齐；已占端口跳过）
+#   .\start-dev.ps1              启动（自动编译 Go 后端、补齐 node_modules / .env；已占端口跳过）
 #   .\start-dev.ps1 -Stop        停止前后端
 #   .\start-dev.ps1 -NoBrowser   启动后不自动打开浏览器
 # 双击入口：start-dev.cmd（停止：start-dev.cmd -Stop）
@@ -17,6 +17,7 @@ $ErrorActionPreference = "Stop"
 $Root = $PSScriptRoot
 $Backend = Join-Path $Root "backend"
 $Frontend = Join-Path $Root "frontend"
+$BackendBin = Join-Path $Backend "smartgrader-server.exe"
 $BackendUrl = "http://127.0.0.1:8000"
 $FrontendUrl = "http://localhost:5173"
 
@@ -42,7 +43,8 @@ if ($Stop) {
     $kill = @()
     $kill += @(Get-NetTCPConnection -LocalPort 8000, 5173 -State Listen -ErrorAction SilentlyContinue).OwningProcess
     $kill += @(Get-CimInstance Win32_Process | Where-Object {
-            $_.CommandLine -match "uvicorn app\.main:app" -or
+            $_.CommandLine -match "smartgrader-server" -or
+            $_.CommandLine -match "cmd/server" -or
             $_.CommandLine -match "node.*vite" -or
             $_.CommandLine -match "npm.*run dev"
         }).ProcessId
@@ -53,16 +55,16 @@ if ($Stop) {
 }
 
 # ---------------------------------------------------------------- 前置补齐
-$py = if (Get-Command py -ErrorAction SilentlyContinue) { "py" } else { "python" }
-
-if (-not (Test-Path (Join-Path $Backend ".venv\Scripts\python.exe"))) {
-    Write-Host "[bootstrap] 创建 backend venv 并安装依赖（首次较慢）..."
-    & $py -m venv (Join-Path $Backend ".venv")
-    & (Join-Path $Backend ".venv\Scripts\python.exe") -m pip install -q -r (Join-Path $Backend "requirements.txt")
-}
 if (-not (Test-Path (Join-Path $Backend ".env"))) {
     Copy-Item (Join-Path $Root ".env.example") (Join-Path $Backend ".env")
-    Write-Host "[bootstrap] 已生成 backend/.env（实接 LM Studio 改 LLM_MOCK_MODE=false）"
+    Write-Host "[bootstrap] 已生成 backend/.env（实接本地 LM Studio 可在前端引擎设置页或 .env 修改）"
+}
+if (-not (Test-Path $BackendBin)) {
+    Write-Host "[bootstrap] 编译 Go 后端 smartgrader-server.exe ..."
+    Push-Location $Backend
+    $env:CGO_ENABLED = "0"
+    go build -o $BackendBin ./cmd/server
+    Pop-Location
 }
 if (-not (Test-Path (Join-Path $Frontend "node_modules"))) {
     Write-Host "[bootstrap] npm install ..."
@@ -77,7 +79,7 @@ if (Test-PortListener 8000) {
 }
 else {
     Start-Process powershell -ArgumentList "-NoExit", "-Command",
-        "`$host.UI.RawUI.WindowTitle='SmartGrader backend'; Set-Location '$Backend'; .venv\Scripts\python -m uvicorn app.main:app --reload --port 8000"
+        "`$host.UI.RawUI.WindowTitle='SmartGrader backend (Go)'; Set-Location '$Backend'; .\smartgrader-server.exe"
 }
 if (Test-PortListener 5173) {
     Write-Host "[skip] 前端 :5173 已在运行"

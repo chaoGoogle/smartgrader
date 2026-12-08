@@ -1,0 +1,260 @@
+package server
+
+import (
+	"database/sql"
+	"errors"
+	"net/http"
+	"strings"
+
+	"smartgrader/backend/internal/auth"
+	"smartgrader/backend/internal/model"
+)
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":  "ok",
+		"service": "smartgrader",
+		"engine":  "go",
+	})
+}
+
+type registerRequest struct {
+	Username    string `json:"username"`
+	Password    string `json:"password"`
+	DisplayName string `json:"display_name"`
+}
+
+func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	var req registerRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	username := strings.TrimSpace(req.Username)
+	displayName := strings.TrimSpace(req.DisplayName)
+	password := req.Password
+
+	if !auth.ValidateUsername(username) {
+		writeError(w, http.StatusBadRequest, "用户名需为 3~64 位字母、数字或 _@.-+ 字符")
+		return
+	}
+	if len(password) < 8 {
+		writeError(w, http.StatusBadRequest, "密码长度至少需要 8 位")
+		return
+	}
+	if displayName == "" {
+		writeError(w, http.StatusBadRequest, "显示名称不能为空")
+		return
+	}
+
+	rlKey := "reg:" + clientIP(r) + ":" + strings.ToLower(username)
+	if !s.authRL.Allow(rlKey) {
+		writeError(w, http.StatusTooManyRequests, "请求过于频繁，请稍后再试")
+		return
+	}
+
+	existing, err := s.findUserByUsername(username)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询用户失败")
+		return
+	}
+	if existing != nil {
+		writeError(w, http.StatusConflict, "用户名已存在")
+		return
+	}
+
+	var totalUsers int
+	if err := s.db.QueryRow(`SELECT COUNT(1) FROM teacher_users`).Scan(&totalUsers); err != nil {
+		writeError(w, http.StatusInternalServerError, "查询用户总数失败")
+		return
+	}
+	role := "teacher"
+	if totalUsers == 0 {
+		role = "admin"
+	}
+
+	hash, err := auth.HashPassword(password)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "密码加密失败")
+		return
+	}
+
+	res, err := s.db.Exec(
+		`INSERT INTO teacher_users (username, display_name, password_hash, role, is_active) VALUES (?, ?, ?, ?, 1)`,
+		username, displayName, hash, role,
+	)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			writeError(w, http.StatusConflict, "用户名已存在")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "创建用户失败")
+		return
+	}
+
+	uid, _ := res.LastInsertId()
+	user := &model.TeacherUser{
+		ID:          uid,
+		Username:    username,
+		DisplayName: displayName,
+		Role:        role,
+		IsActive:    true,
+	}
+
+	tok, err := auth.CreateAccessToken(user.ID, user.Role, s.cfg.JWTSecretKey, s.cfg.JWTExpireMinutes)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "签发会话令牌失败")
+		return
+	}
+	s.setSessionCookie(w, tok)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":         toTeacherProfile(user),
+		"access_token": tok,
+	})
+}
+
+type loginRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var req loginRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	username := strings.TrimSpace(req.Username)
+	rlKey := "login:" + clientIP(r) + ":" + strings.ToLower(username)
+	if !s.authRL.Allow(rlKey) {
+		writeError(w, http.StatusTooManyRequests, "登录尝试过于频繁，请稍后再试")
+		return
+	}
+
+	user, err := s.findUserByUsername(username)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询用户失败")
+		return
+	}
+	if user == nil || !auth.VerifyPassword(req.Password, user.PasswordHash) {
+		writeError(w, http.StatusUnauthorized, "用户名或密码错误")
+		return
+	}
+	if !user.IsActive {
+		writeError(w, http.StatusForbidden, "账号已被停用")
+		return
+	}
+
+	tok, err := auth.CreateAccessToken(user.ID, user.Role, s.cfg.JWTSecretKey, s.cfg.JWTExpireMinutes)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "签发会话令牌失败")
+		return
+	}
+	s.setSessionCookie(w, tok)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":         toTeacherProfile(user),
+		"access_token": tok,
+	})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, _ *http.Request) {
+	auth.ClearSessionCookie(w)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleGuest(w http.ResponseWriter, _ *http.Request) {
+	const guestUsername = "teacher"
+	const guestDisplayName = "默认教师"
+
+	user, err := s.findUserByUsername(guestUsername)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询默认教师账号失败")
+		return
+	}
+
+	if user == nil {
+		var adminCount int
+		_ = s.db.QueryRow(`SELECT COUNT(1) FROM teacher_users WHERE role = 'admin'`).Scan(&adminCount)
+		role := "admin"
+		if adminCount > 0 {
+			role = "teacher"
+		}
+		hash, err := auth.HashPassword("guest-teacher-default-pass")
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "初始化默认教师账号失败")
+			return
+		}
+		res, err := s.db.Exec(
+			`INSERT INTO teacher_users (username, display_name, password_hash, role, is_active) VALUES (?, ?, ?, ?, 1)`,
+			guestUsername, guestDisplayName, hash, role,
+		)
+		if err != nil {
+			// Handle concurrent guest creation race.
+			user, err = s.findUserByUsername(guestUsername)
+			if err != nil || user == nil {
+				writeError(w, http.StatusInternalServerError, "创建默认教师账号失败")
+				return
+			}
+		} else {
+			uid, _ := res.LastInsertId()
+			user = &model.TeacherUser{
+				ID:          uid,
+				Username:    guestUsername,
+				DisplayName: guestDisplayName,
+				Role:        role,
+				IsActive:    true,
+			}
+		}
+	}
+
+	tok, err := auth.CreateAccessToken(user.ID, user.Role, s.cfg.JWTSecretKey, s.cfg.JWTExpireMinutes)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "签发访客令牌失败")
+		return
+	}
+	s.setSessionCookie(w, tok)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":         toTeacherProfile(user),
+		"access_token": tok,
+	})
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	writeJSON(w, http.StatusOK, toTeacherProfile(user))
+}
+
+func (s *Server) findUserByID(id int64) (*model.TeacherUser, error) {
+	row := s.db.QueryRow(
+		`SELECT id, username, display_name, password_hash, role, is_active FROM teacher_users WHERE id = ?`,
+		id,
+	)
+	return scanTeacherUser(row)
+}
+
+func (s *Server) findUserByUsername(username string) (*model.TeacherUser, error) {
+	row := s.db.QueryRow(
+		`SELECT id, username, display_name, password_hash, role, is_active FROM teacher_users WHERE username = ?`,
+		username,
+	)
+	return scanTeacherUser(row)
+}
+
+func scanTeacherUser(row *sql.Row) (*model.TeacherUser, error) {
+	var u model.TeacherUser
+	var active int
+	err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.PasswordHash, &u.Role, &active)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	u.IsActive = active != 0
+	return &u, nil
+}

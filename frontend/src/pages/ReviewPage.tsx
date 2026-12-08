@@ -72,7 +72,13 @@ export function ReviewPage({
   const [centerView, setCenterView] = useState<CenterView>('image');
   const [l3Idx, setL3Idx] = useState(0);
 
-  const currentSub = reviewQueue[reviewIdx] ?? reviewQueue[0] ?? null;
+  const safeIdx = reviewQueue[reviewIdx] ? reviewIdx : 0;
+  const currentSub = reviewQueue[safeIdx] ?? null;
+  const isPendingOcr = currentSub?.review_status === 'pending_ocr';
+  const canConfirm =
+    Boolean(currentSub) &&
+    !isPendingOcr &&
+    (currentSub?.question_grades.length ?? 0) > 0;
 
   // 切换学生时重置页码、缩放和 L3 题索引
   useEffect(() => {
@@ -114,7 +120,7 @@ export function ReviewPage({
   // 复核台快捷键：仅在整卷模式且非输入元素聚焦时，按 Enter 确认终审并切换下一份
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (reviewMode !== 'paper' || !currentSub || busy) return;
+      if (reviewMode !== 'paper' || !canConfirm || busy) return;
       const el = e.target as HTMLElement | null;
       const tag = el?.tagName;
       if (
@@ -133,7 +139,7 @@ export function ReviewPage({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [busy, currentSub, onConfirmCurrent, reviewMode]);
+  }, [busy, canConfirm, onConfirmCurrent, reviewMode]);
 
   if (!detail) {
     return (
@@ -268,7 +274,7 @@ export function ReviewPage({
                 <div className="py-8 text-center text-sm text-slate-400">暂无匹配学生</div>
               ) : (
                 filteredQueue.map(({ item: s, originalIdx }) => {
-                  const selected = originalIdx === reviewIdx;
+                  const selected = originalIdx === safeIdx;
                   const confirmed = s.review_status === 'teacher_confirmed';
                   return (
                     <button
@@ -562,20 +568,25 @@ export function ReviewPage({
             </div>
 
             {/* 粘性底部确认栏 */}
-            <div className="flex shrink-0 items-center justify-between border-t border-slate-200 bg-white px-4 py-3">
-              <div className="text-sm text-slate-700">
-                终审总分：
-                <strong className="text-lg font-bold text-indigo-700">{currentTotal}</strong> /{' '}
-                {detail.total_score}
+            <div className="flex shrink-0 flex-col gap-1.5 border-t border-slate-200 bg-white px-4 py-3">
+              {isPendingOcr && (
+                <p className="text-xs text-amber-700">请先在收图页执行批量初评后再终审</p>
+              )}
+              <div className="flex items-center justify-between">
+                <div className="text-sm text-slate-700">
+                  终审总分：
+                  <strong className="text-lg font-bold text-indigo-700">{currentTotal}</strong> /{' '}
+                  {detail.total_score}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void onConfirmCurrent()}
+                  disabled={busy || !canConfirm}
+                  className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  确认终审并切换下一份
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => void onConfirmCurrent()}
-                disabled={busy}
-                className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
-              >
-                确认终审并切换下一份
-              </button>
             </div>
           </div>
         </div>

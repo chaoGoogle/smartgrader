@@ -1,0 +1,274 @@
+package service
+
+import (
+	"bytes"
+	"database/sql"
+	"errors"
+	"fmt"
+	"math"
+
+	"github.com/xuri/excelize/v2"
+
+	"smartgrader/backend/internal/model"
+	"smartgrader/backend/internal/security"
+)
+
+// ErrReviewGateLocked is returned when an official export is attempted while any submission is not teacher_confirmed.
+var ErrReviewGateLocked = errors.New("存在未完成人工终审确认的答卷，禁止导出正式成绩单")
+
+// ExportAssignmentExcel builds a 2-sheet XLSX gradebook ("成绩总表" + "分题明细") for assignmentID.
+// When official is true, every submission must be in status teacher_confirmed (and at least 1 submission must exist),
+// otherwise ErrReviewGateLocked is returned.
+func ExportAssignmentExcel(conn *sql.DB, assignmentID int64, official bool) ([]byte, string, error) {
+	var title, courseName string
+	var totalScore float64
+	err := conn.QueryRow(
+		`SELECT title, course_name, total_score FROM assignments WHERE id = ?`,
+		assignmentID,
+	).Scan(&title, &courseName, &totalScore)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", fmt.Errorf("作业任务 %d 不存在", assignmentID)
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("查询作业任务失败：%w", err)
+	}
+
+	questions, err := loadAssignmentQuestions(conn, assignmentID)
+	if err != nil {
+		return nil, "", err
+	}
+
+	subs, err := loadAllSubmissions(conn, assignmentID)
+	if err != nil {
+		return nil, "", err
+	}
+
+	unconfirmed := 0
+	for _, s := range subs {
+		if s.ReviewStatus != model.StatusTeacherConfirmed {
+			unconfirmed++
+		}
+	}
+	if official && (len(subs) == 0 || unconfirmed > 0) {
+		return nil, "", ErrReviewGateLocked
+	}
+
+	gradeMapBySub, err := loadGradesByAssignment(conn, assignmentID)
+	if err != nil {
+		return nil, "", err
+	}
+
+	f := excelize.NewFile()
+	defer func() { _ = f.Close() }()
+
+	const summarySheet = "成绩总表"
+	const detailSheet = "分题明细"
+
+	defaultSheet := f.GetSheetName(0)
+	if err := f.SetSheetName(defaultSheet, summarySheet); err != nil {
+		return nil, "", fmt.Errorf("rename summary sheet: %w", err)
+	}
+	if _, err := f.NewSheet(detailSheet); err != nil {
+		return nil, "", fmt.Errorf("create detail sheet: %w", err)
+	}
+
+	headerStyle, _ := f.NewStyle(&excelize.Style{
+		Fill: excelize.Fill{
+			Type:    "pattern",
+			Color:   []string{"#1D4ED8"},
+			Pattern: 1,
+		},
+		Font: &excelize.Font{
+			Bold:  true,
+			Color: "#FFFFFF",
+		},
+		Alignment: &excelize.Alignment{
+			Horizontal: "center",
+			Vertical:   "center",
+		},
+	})
+
+	// Sheet 1: 成绩总表
+	titlePrefix := "【正式签发成绩单】"
+	if !official {
+		titlePrefix = "【草案预览 - 尚未完成全量人工终审】"
+	}
+	banner := security.SanitizeExcelCell(fmt.Sprintf("%s %s（%s）", titlePrefix, title, courseName))
+	_ = f.SetCellValue(summarySheet, "A1", banner)
+
+	headers := make([]string, 0, len(questions)+6)
+	headers = append(headers, "学号", "姓名")
+	for _, q := range questions {
+		headers = append(headers, fmt.Sprintf("%s (%g分)", q.QuestionNo, q.MaxScore))
+	}
+	headers = append(headers, "AI初评草案", "教师终审总分", "复核状态", "教师评语")
+
+	for colIdx, h := range headers {
+		cell, _ := excelize.CoordinatesToCellName(colIdx+1, 3)
+		_ = f.SetCellValue(summarySheet, cell, security.SanitizeExcelCell(h))
+		_ = f.SetCellStyle(summarySheet, cell, cell, headerStyle)
+	}
+
+	qSum := make(map[int64]float64, len(questions))
+	qCnt := make(map[int64]int, len(questions))
+
+	for rowOffset, sub := range subs {
+		rowNum := 4 + rowOffset
+		subGrades := gradeMapBySub[sub.ID]
+
+		col := 1
+		setSummaryCell := func(val any) {
+			cell, _ := excelize.CoordinatesToCellName(col, rowNum)
+			_ = f.SetCellValue(summarySheet, cell, val)
+			col++
+		}
+
+		setSummaryCell(security.SanitizeExcelCell(sub.StudentNo))
+		setSummaryCell(security.SanitizeExcelCell(sub.StudentName))
+
+		for _, q := range questions {
+			g, ok := subGrades[q.ID]
+			if !ok {
+				setSummaryCell(0.0)
+				continue
+			}
+			val := g.AIDraftScore
+			if g.FinalScore != nil {
+				val = *g.FinalScore
+			}
+			setSummaryCell(math.Round(val*10) / 10)
+			qSum[q.ID] += val
+			qCnt[q.ID]++
+		}
+
+		setSummaryCell(math.Round(sub.AIDraftTotal*10) / 10)
+		if sub.FinalTotal != nil {
+			setSummaryCell(math.Round(*sub.FinalTotal*10) / 10)
+		} else {
+			setSummaryCell("待终审")
+		}
+		statusLabel := "待人工复核(草案)"
+		if sub.ReviewStatus == model.StatusTeacherConfirmed {
+			statusLabel = "已人工终审"
+		}
+		setSummaryCell(statusLabel)
+		setSummaryCell(security.SanitizeExcelCell(sub.TeacherComment))
+	}
+
+	// Sheet 2: 分题明细
+	detailHeaders := []string{"题号", "题目与能力分级", "满分", "班级平均分", "平均得分率", "课堂讲评建议"}
+	for colIdx, h := range detailHeaders {
+		cell, _ := excelize.CoordinatesToCellName(colIdx+1, 1)
+		_ = f.SetCellValue(detailSheet, cell, security.SanitizeExcelCell(h))
+		_ = f.SetCellStyle(detailSheet, cell, cell, headerStyle)
+	}
+
+	for idx, q := range questions {
+		rowNum := 2 + idx
+		cnt := qCnt[q.ID]
+		avg := 0.0
+		if cnt > 0 {
+			avg = qSum[q.ID] / float64(cnt)
+		}
+		rate := 0.0
+		if q.MaxScore > 0 {
+			rate = (avg / q.MaxScore) * 100.0
+		}
+		advice := "掌握良好"
+		if rate < 70.0 {
+			advice = "重点板书精讲"
+		} else if rate < 85.0 {
+			advice = "易错点辨析"
+		}
+
+		rowVals := []any{
+			security.SanitizeExcelCell(q.QuestionNo),
+			security.SanitizeExcelCell(fmt.Sprintf("%s [%s]", q.Title, q.CapabilityTier)),
+			q.MaxScore,
+			math.Round(avg*100) / 100,
+			fmt.Sprintf("%.1f%%", rate),
+			advice,
+		}
+		for cIdx, v := range rowVals {
+			cell, _ := excelize.CoordinatesToCellName(cIdx+1, rowNum)
+			_ = f.SetCellValue(detailSheet, cell, v)
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := f.Write(&buf); err != nil {
+		return nil, "", fmt.Errorf("导出 Excel 失败：%w", err)
+	}
+
+	suffix := "draft"
+	if official {
+		suffix = "official"
+	}
+	filename := fmt.Sprintf("smartgrader_assignment_%d_%s.xlsx", assignmentID, suffix)
+	return buf.Bytes(), filename, nil
+}
+
+func loadAllSubmissions(conn *sql.DB, assignmentID int64) ([]model.Submission, error) {
+	rows, err := conn.Query(
+		`SELECT id, assignment_id, student_no, student_name, review_status,
+		        ai_draft_total, final_total, teacher_comment
+		   FROM submissions
+		  WHERE assignment_id = ?
+		  ORDER BY student_no ASC, id ASC`,
+		assignmentID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query submissions: %w", err)
+	}
+	defer rows.Close()
+
+	var out []model.Submission
+	for rows.Next() {
+		var s model.Submission
+		var finalTotal sql.NullFloat64
+		if err := rows.Scan(
+			&s.ID, &s.AssignmentID, &s.StudentNo, &s.StudentName, &s.ReviewStatus,
+			&s.AIDraftTotal, &finalTotal, &s.TeacherComment,
+		); err != nil {
+			return nil, fmt.Errorf("scan submission: %w", err)
+		}
+		if finalTotal.Valid {
+			v := finalTotal.Float64
+			s.FinalTotal = &v
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func loadGradesByAssignment(conn *sql.DB, assignmentID int64) (map[int64]map[int64]model.SubmissionQuestionGrade, error) {
+	rows, err := conn.Query(
+		`SELECT g.id, g.submission_id, g.question_id, g.ai_draft_score, g.final_score, g.feedback
+		   FROM submission_question_grades g
+		   JOIN submissions s ON s.id = g.submission_id
+		  WHERE s.assignment_id = ?`,
+		assignmentID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query grades: %w", err)
+	}
+	defer rows.Close()
+
+	res := make(map[int64]map[int64]model.SubmissionQuestionGrade)
+	for rows.Next() {
+		var g model.SubmissionQuestionGrade
+		var finalScore sql.NullFloat64
+		if err := rows.Scan(&g.ID, &g.SubmissionID, &g.QuestionID, &g.AIDraftScore, &finalScore, &g.Feedback); err != nil {
+			return nil, fmt.Errorf("scan grade: %w", err)
+		}
+		if finalScore.Valid {
+			v := finalScore.Float64
+			g.FinalScore = &v
+		}
+		if res[g.SubmissionID] == nil {
+			res[g.SubmissionID] = make(map[int64]model.SubmissionQuestionGrade)
+		}
+		res[g.SubmissionID][g.QuestionID] = g
+	}
+	return res, rows.Err()
+}
