@@ -392,6 +392,15 @@ export function ReviewPage({
                       <pre className="whitespace-pre-wrap font-mono text-sm leading-relaxed text-slate-700">
                         {g.extracted_content_json.ocr_text || '暂无 OCR 识别文本'}
                       </pre>
+                      {(() => {
+                        const std = detail?.questions.find((x) => x.id === g.question_id)?.standard_answer;
+                        return std ? (
+                          <div className="mt-2 rounded-lg border border-indigo-200 bg-indigo-50/60 px-3 py-2">
+                            <div className="text-xs font-semibold text-indigo-700">标准答案</div>
+                            <pre className="whitespace-pre-wrap font-mono text-xs leading-relaxed text-slate-700">{std}</pre>
+                          </div>
+                        ) : null;
+                      })()}
                     </Card>
                   ))}
                 </div>

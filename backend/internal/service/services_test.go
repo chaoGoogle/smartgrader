@@ -160,22 +160,17 @@ func TestIngestImageAndDedupAndValidation(t *testing.T) {
 func TestOCRClientMockAndOpenAIVision(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. ModeMock standard & "29" suffix variant
-	mockClient := NewOCRClient(OCRConfig{Mode: ModeMock}, nil)
-	hc := mockClient.HealthCheck(ctx)
-	if ok, _ := hc["ok"].(bool); !ok {
-		t.Fatalf("mock health check should be ok=true")
-	}
-	resStd, err := mockClient.ParseImageBytes(ctx, []byte("mock"), "20230001")
-	if err != nil || len(resStd.Pages) != 1 || len(resStd.Pages[0].ParsingResList) != 4 {
-		t.Fatalf("unexpected mock response: err=%v resp=%+v", err, resStd)
+	// 1. Canned fallback: standard & "29" suffix variants
+	resStd := buildMockOCRResponse("20230001")
+	if len(resStd.Pages) != 1 || len(resStd.Pages[0].ParsingResList) != 4 {
+		t.Fatalf("unexpected mock response: resp=%+v", resStd)
 	}
 	if !strings.Contains(resStd.Pages[0].ParsingResList[0].BlockContent, "CISC") {
 		t.Fatalf("expected CISC in standard mock response")
 	}
-	res29, err := mockClient.ParseImageBytes(ctx, []byte("mock"), "20230029")
-	if err != nil {
-		t.Fatalf("mock 29 failed: %v", err)
+	res29 := buildMockOCRResponse("20230029")
+	if res29 == nil {
+		t.Fatalf("29 variant nil")
 	}
 	if !strings.Contains(res29.Pages[0].ParsingResList[0].BlockContent, "LRU") {
 		t.Fatalf("expected LRU variant for student_no ending with 29")
@@ -269,16 +264,6 @@ func TestOCRClientMockAndOpenAIVision(t *testing.T) {
 func TestLLMClientMockAndLocalAndFallback(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Mock mode
-	mockLLM := NewLLMClient(LLMConfig{Mode: LLMModeMock}, nil)
-	if ok, _ := mockLLM.HealthCheck(ctx)["ok"].(bool); !ok {
-		t.Fatalf("expected mock LLM health check ok=true")
-	}
-	score, fb, degraded := mockLLM.RefineL1Text(ctx, "CISC vs RISC", "严格检查寄存器", "学生作答", 15.0, 20.0, "基准反馈")
-	if degraded || score != 15.0 || fb != "基准反馈" {
-		t.Fatalf("unexpected mock refinement: score=%v fb=%q degraded=%v", score, fb, degraded)
-	}
-
 	// 2. Local mode via httptest
 	var capturedPrompt string
 	force500 := false
@@ -325,7 +310,7 @@ func TestLLMClientMockAndLocalAndFallback(t *testing.T) {
 		t.Fatalf("expected local LLM health check ok=true")
 	}
 
-	score, fb, degraded = localLLM.RefineL1Text(ctx, "CISC vs RISC", "重点核查硬布线控制器", "RISC采用硬布线", 15.0, 20.0, "基准反馈")
+	score, fb, degraded := localLLM.RefineL1Text(ctx, "CISC vs RISC", "重点核查硬布线控制器", "", "RISC采用硬布线", 15.0, 20.0, "基准反馈")
 	if degraded {
 		t.Fatalf("expected degraded=false on valid response")
 	}
@@ -338,7 +323,7 @@ func TestLLMClientMockAndLocalAndFallback(t *testing.T) {
 
 	// 3. Fallback on server error
 	force500 = true
-	score, fb, degraded = localLLM.RefineL1Text(ctx, "CISC vs RISC", "", "RISC", 14.0, 20.0, "基准反馈")
+	score, fb, degraded = localLLM.RefineL1Text(ctx, "CISC vs RISC", "", "", "RISC", 14.0, 20.0, "基准反馈")
 	if !degraded || score != 14.0 || fb != "基准反馈" {
 		t.Fatalf("expected graceful degradation to baseline, got score=%v fb=%q degraded=%v", score, fb, degraded)
 	}
@@ -412,8 +397,6 @@ func TestGradeAssignmentConcurrentlyAndExcelExport(t *testing.T) {
 
 	cfg := config.Load()
 	cfg.StorageDir = storageDir
-	cfg.LLMMockMode = true
-	cfg.LLMMockMode = true
 
 	graded, err := GradeAssignmentConcurrently(ctx, conn, cfg, storageDir, assignmentID, nil, nil, nil)
 	if err != nil {

@@ -136,7 +136,8 @@ func Migrate(conn *sql.DB) error {
 			verifier_params_json TEXT NOT NULL DEFAULT '{}',
 			checklist_items_json TEXT NOT NULL DEFAULT '[]',
 			rubric_flags_json TEXT NOT NULL DEFAULT '{}',
-			custom_prompt TEXT NOT NULL DEFAULT ''
+			custom_prompt TEXT NOT NULL DEFAULT '',
+			standard_answer TEXT NOT NULL DEFAULT ''
 		);`,
 		`CREATE INDEX IF NOT EXISTS ix_assignment_questions_assignment_id ON assignment_questions (assignment_id);`,
 
@@ -182,6 +183,28 @@ func Migrate(conn *sql.DB) error {
 	for _, stmt := range stmts {
 		if _, err := conn.Exec(stmt); err != nil {
 			return fmt.Errorf("exec migration statement: %w", err)
+		}
+	}
+
+	// 幂等补列：旧库 assignment_questions 缺 standard_answer（标准答案）
+	cols, err := conn.Query(`PRAGMA table_info(assignment_questions)`)
+	if err != nil {
+		return fmt.Errorf("pragma table_info(assignment_questions): %w", err)
+	}
+	hasStandard := false
+	for cols.Next() {
+		var cid, notnull, pk int
+		var name string
+		var typ string
+		var dflt any
+		if scanErr := cols.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); scanErr == nil && name == "standard_answer" {
+			hasStandard = true
+		}
+	}
+	cols.Close()
+	if !hasStandard {
+		if _, err := conn.Exec(`ALTER TABLE assignment_questions ADD COLUMN standard_answer TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("alter assignment_questions: %w", err)
 		}
 	}
 	return nil

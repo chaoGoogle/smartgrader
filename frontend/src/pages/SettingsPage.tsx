@@ -192,16 +192,6 @@ export function SettingsPage({
               />
             </div>
 
-            <div className="flex items-center justify-between pt-1 text-sm text-slate-700">
-              <span>启用大模型离线仿真（Mock）模式</span>
-              <Switch
-                disabled={disabled}
-                checked={runtimeSettings.llm_mock_mode}
-                onChange={(checked) =>
-                  onChangeSettings({ ...runtimeSettings, llm_mock_mode: checked })
-                }
-              />
-            </div>
           </div>
         </Card>
       </div>

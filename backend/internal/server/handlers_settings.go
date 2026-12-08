@@ -20,7 +20,6 @@ type storedEngineConfig struct {
 	LLMAPIBaseURL             *string `json:"llm_api_base_url,omitempty"`
 	LLMAPIKey                 *string `json:"llm_api_key,omitempty"`
 	LLMModelName              *string `json:"llm_model_name,omitempty"`
-	LLMMockMode               *bool   `json:"llm_mock_mode,omitempty"`
 	ImageLosslessSlimEnabled  *bool   `json:"image_lossless_slim_enabled,omitempty"`
 }
 
@@ -29,7 +28,6 @@ func (s *Server) loadRuntimeSettings(includeSecrets bool) model.RuntimeSettings 
 		LLMAPIBaseURL:              s.cfg.LLMAPIBaseURL,
 		LLMAPIKey:                  s.cfg.LLMAPIKey,
 		LLMModelName:               s.cfg.LLMModelName,
-		LLMMockMode:                s.cfg.LLMMockMode,
 		ImageLosslessSlimEnabled:   true,
 		MandatoryHumanReviewLocked: true,
 	}
@@ -50,9 +48,6 @@ func (s *Server) loadRuntimeSettings(includeSecrets bool) model.RuntimeSettings 
 			}
 			if saved.LLMModelName != nil {
 				rt.LLMModelName = *saved.LLMModelName
-			}
-			if saved.LLMMockMode != nil {
-				rt.LLMMockMode = *saved.LLMMockMode
 			}
 			if saved.ImageLosslessSlimEnabled != nil {
 				rt.ImageLosslessSlimEnabled = *saved.ImageLosslessSlimEnabled
@@ -114,9 +109,6 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			cur.LLMModelName = trimmed
 		}
 	}
-	if req.LLMMockMode != nil {
-		cur.LLMMockMode = *req.LLMMockMode
-	}
 	if req.ImageLosslessSlimEnabled != nil {
 		cur.ImageLosslessSlimEnabled = *req.ImageLosslessSlimEnabled
 	}
@@ -126,7 +118,6 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		"llm_api_base_url":              cur.LLMAPIBaseURL,
 		"llm_api_key":                   cur.LLMAPIKey,
 		"llm_model_name":                cur.LLMModelName,
-		"llm_mock_mode":                 cur.LLMMockMode,
 		"image_lossless_slim_enabled":   cur.ImageLosslessSlimEnabled,
 		"mandatory_human_review_locked": true,
 	}

@@ -42,6 +42,7 @@ interface QuestionFormState {
   verifier_params_json: Record<string, unknown>;
   checklist_items_json: ChecklistItemDraft[];
   custom_prompt: string;
+  standard_answer: string;
 }
 
 function questionToForm(q: QuestionItem): QuestionFormState {
@@ -57,6 +58,7 @@ function questionToForm(q: QuestionItem): QuestionFormState {
     verifier_params_json: q.verifier_params_json || {},
     checklist_items_json: (q.checklist_items_json || []).map((item) => ({ ...item })),
     custom_prompt: q.custom_prompt || '',
+    standard_answer: q.standard_answer || '',
   };
 }
 
@@ -73,6 +75,7 @@ function makeBlankForm(nextIndex: number): QuestionFormState {
     verifier_params_json: {},
     checklist_items_json: [],
     custom_prompt: '',
+    standard_answer: '',
   };
 }
 
@@ -208,6 +211,7 @@ export function RubricPage({
       verifier_params_json: form.verifier_params_json,
       checklist_items_json: form.checklist_items_json,
       custom_prompt: form.custom_prompt,
+      standard_answer: form.standard_answer,
     };
     if (creatingNew) {
       const ok = await onCreateQuestion(payload);
@@ -414,6 +418,17 @@ export function RubricPage({
                 value={form.custom_prompt}
                 onChange={(e) => setForm({ ...form, custom_prompt: e.target.value })}
                 placeholder="可选：补充等效表达容错规则、扣分细则或参考答案要点"
+              />
+            </div>
+
+            {/* 标准答案（选填，语义判分对照） */}
+            <div>
+              <label className="mb-1 block text-sm font-medium text-slate-700">标准答案（选填，语义判分对照）</label>
+              <Input.TextArea
+                rows={3}
+                value={form.standard_answer}
+                onChange={(e) => setForm({ ...form, standard_answer: e.target.value })}
+                placeholder="教师手写的标准答案要点；LLM 语义精修对照与复核台展示。"
               />
             </div>
 

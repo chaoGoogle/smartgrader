@@ -153,6 +153,7 @@ describe('api/client requestJson 与端点封装', () => {
       verifier_params_json: {},
       checklist_items_json: [],
       custom_prompt: '',
+      standard_answer: '',
     });
     expect(qMock).toHaveBeenLastCalledWith(
       '/api/assignments/1/questions',

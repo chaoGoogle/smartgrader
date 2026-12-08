@@ -88,6 +88,7 @@ function makeQuestion(id: number, no: string, title: string) {
     verifier_params_json: {},
     checklist_items_json: [],
     custom_prompt: '',
+    standard_answer: '',
   };
 }
 
@@ -143,7 +144,6 @@ const settings: RuntimeSettings = {
   llm_api_base_url: '',
   llm_api_key: '',
   llm_model_name: '',
-  llm_mock_mode: true,
   image_lossless_slim_enabled: true,
   mandatory_human_review_locked: true,
   verifier_plugins: [],

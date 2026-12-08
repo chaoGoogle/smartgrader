@@ -17,7 +17,6 @@ import (
 type LLMMode string
 
 const (
-	LLMModeMock  LLMMode = "mock"
 	LLMModeLocal LLMMode = "local"
 )
 
@@ -33,7 +32,7 @@ type LLMConfig struct {
 
 func (c LLMConfig) withDefaults() LLMConfig {
 	if c.Mode == "" {
-		c.Mode = LLMModeMock
+		c.Mode = LLMModeLocal
 	}
 	if strings.TrimSpace(c.BaseURL) == "" {
 		c.BaseURL = "http://localhost:1234/v1"
@@ -119,18 +118,18 @@ func extractJSONObject(content string) (map[string]any, error) {
 }
 
 // RefineL1Text refines an L1 text question's baseline score and feedback via the configured LLM.
-// In mock mode, it returns (baseScore, baseFeedback, false) without network I/O.
 // On any error in local mode, it gracefully degrades to (baseScore, baseFeedback, true).
 func (c *LLMClient) RefineL1Text(
 	ctx context.Context,
 	questionTitle string,
 	customPrompt string,
+	standardAnswer string,
 	ocrText string,
 	baseScore float64,
 	maxScore float64,
 	baseFeedback string,
 ) (float64, string, bool) {
-	if c == nil || c.Config.Mode == LLMModeMock {
+	if c == nil {
 		return baseScore, baseFeedback, false
 	}
 
@@ -138,9 +137,13 @@ func (c *LLMClient) RefineL1Text(
 	if trimmed := strings.TrimSpace(customPrompt); trimmed != "" {
 		customSection = "\n教师补充评分要求：" + trimmed
 	}
+	standardSection := ""
+	if trimmed := strings.TrimSpace(standardAnswer); trimmed != "" {
+		standardSection = "\n标准答案：\n" + truncateStr(standardAnswer, 1000)
+	}
 	userPrompt := fmt.Sprintf(
-		"题目：%s\n满分：%g\n基准初评分：%g（%s）%s\n学生作答：\n%s",
-		questionTitle, maxScore, baseScore, baseFeedback, customSection, truncateStr(ocrText, 2000),
+		"题目：%s\n满分：%g\n基准初评分：%g（%s）%s%s\n学生作答：\n%s",
+		questionTitle, maxScore, baseScore, baseFeedback, customSection, standardSection, truncateStr(ocrText, 2000),
 	)
 
 	payload := map[string]any{
@@ -215,16 +218,6 @@ func (c *LLMClient) RefineL1Text(
 
 // HealthCheck probes GET {base}/models for OpenAI-compatible LLM readiness.
 func (c *LLMClient) HealthCheck(ctx context.Context) map[string]any {
-	if c.Config.Mode == LLMModeMock {
-		return map[string]any{
-			"ok":       true,
-			"mode":     string(c.Config.Mode),
-			"endpoint": c.Config.ModelsURL(),
-			"models":   []string{},
-			"detail":   "当前为离线 Mock 模式，语义精修不发真实请求",
-		}
-	}
-
 	url := c.Config.ModelsURL()
 	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()

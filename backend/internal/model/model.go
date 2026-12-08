@@ -112,6 +112,7 @@ type AssignmentQuestion struct {
 	ChecklistItems        []ChecklistItem `json:"checklist_items_json"`
 	RubricFlags           map[string]any `json:"rubric_flags_json,omitempty"`
 	CustomPrompt          string         `json:"custom_prompt"`
+	StandardAnswer        string         `json:"standard_answer"`
 }
 
 // Submission represents one student's homework submission and review gate state.
@@ -167,7 +168,6 @@ type RuntimeSettings struct {
 	LLMAPIBaseURL              string               `json:"llm_api_base_url"`
 	LLMAPIKey                  string               `json:"llm_api_key"`
 	LLMModelName               string               `json:"llm_model_name"`
-	LLMMockMode                bool                 `json:"llm_mock_mode"`
 	ImageLosslessSlimEnabled   bool                 `json:"image_lossless_slim_enabled"`
 	MandatoryHumanReviewLocked bool                 `json:"mandatory_human_review_locked"`
 	VerifierPlugins            []VerifierPluginMeta `json:"verifier_plugins"`

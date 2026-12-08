@@ -38,7 +38,6 @@ func newTestServer(t *testing.T) *Server {
 		GradingConcurrency:         2,
 		LLMAPIBaseURL:              "http://localhost:1234/v1",
 		LLMModelName:               "mmpro",
-		LLMMockMode:                true,
 		LLMTimeoutSeconds:          10,
 		MandatoryHumanReviewLocked: true,
 	}
@@ -371,6 +370,7 @@ func createDemoAssignment(t *testing.T, srv *Server, tok string) AssignmentSumma
 			"verifier_params_json":     draft["verifier_params"],
 			"checklist_items_json":     draft["checklist_items"],
 			"custom_prompt":            "",
+		"standard_answer":          "CISC 变长、微程序控制器；RISC 定长、硬布线控制器",
 		}
 		if plugin, ok := draft["verifier_plugin"].(string); ok && plugin != "" {
 			payload["verifier_plugin"] = plugin

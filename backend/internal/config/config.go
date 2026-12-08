@@ -40,7 +40,6 @@ type Config struct {
 	LLMAPIBaseURL     string
 	LLMAPIKey         string
 	LLMModelName      string
-	LLMMockMode       bool
 	LLMTimeoutSeconds float64
 
 	ImageArchiveMaxEdge int
@@ -97,7 +96,6 @@ func Load() *Config {
 		LLMAPIBaseURL:     getEnvString("LLM_API_BASE_URL", defaultLLMAPIBaseURL),
 		LLMAPIKey:         getEnvString("LLM_API_KEY", ""),
 		LLMModelName:      getEnvString("LLM_MODEL_NAME", defaultLLMModelName),
-		LLMMockMode:       getEnvBool("LLM_MOCK_MODE", false),
 		LLMTimeoutSeconds: getEnvFloat("LLM_TIMEOUT_SECONDS", defaultLLMTimeoutSeconds),
 
 		ImageArchiveMaxEdge: getEnvInt("IMAGE_ARCHIVE_MAX_EDGE", 2560),

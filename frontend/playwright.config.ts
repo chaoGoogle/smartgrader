@@ -50,7 +50,6 @@ export default defineConfig({
         PORT: '8000',
         SMARTGRADER_DATABASE_URL: 'sqlite:///./data/e2e.db',
         SMARTGRADER_STORAGE_DIR: './data/e2e-storage',
-        LLM_MOCK_MODE: 'true',
         JWT_SECRET_KEY: 'e2e-fixed-secret-key',
       },
     },

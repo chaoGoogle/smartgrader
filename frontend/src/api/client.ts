@@ -44,6 +44,7 @@ export interface QuestionPayload {
   verifier_params_json: Record<string, unknown>;
   checklist_items_json: ChecklistItemDraft[];
   custom_prompt: string;
+  standard_answer: string;
 }
 
 export interface QuestionItem {
@@ -61,6 +62,7 @@ export interface QuestionItem {
   verifier_params_json: Record<string, unknown>;
   checklist_items_json: ChecklistItemDraft[];
   custom_prompt: string;
+  standard_answer: string;
 }
 
 export interface AnalyticsResponse {
@@ -156,7 +158,6 @@ export interface RuntimeSettings {
   llm_api_base_url: string;
   llm_api_key: string;
   llm_model_name: string;
-  llm_mock_mode: boolean;
   image_lossless_slim_enabled: boolean;
   mandatory_human_review_locked: boolean;
   verifier_plugins: Array<{ plugin_id: string; name: string; enabled: boolean }>;

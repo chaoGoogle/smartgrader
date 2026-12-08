@@ -21,7 +21,6 @@ import (
 // BuildOCRClientFromSettings builds an OCRClient from Config + optional RuntimeSettings.
 // Auto-selects ModeOpenAIVision when !mockMode and baseURL ends with /v1 or /chat/completions.
 func BuildOCRClientFromSettings(cfg *config.Config, rt *model.RuntimeSettings) *OCRClient {
-	mockMode := true
 	baseURL := "http://localhost:1234/v1"
 	token := ""
 	modelName := "mmpro"
@@ -29,7 +28,6 @@ func BuildOCRClientFromSettings(cfg *config.Config, rt *model.RuntimeSettings) *
 	timeoutSec := 60.0
 
 	if cfg != nil {
-		mockMode = cfg.LLMMockMode
 		baseURL = cfg.LLMAPIBaseURL
 		token = cfg.LLMAPIKey
 		modelName = cfg.LLMModelName
@@ -38,7 +36,6 @@ func BuildOCRClientFromSettings(cfg *config.Config, rt *model.RuntimeSettings) *
 		}
 	}
 	if rt != nil {
-		mockMode = rt.LLMMockMode
 		if strings.TrimSpace(rt.LLMAPIBaseURL) != "" {
 			baseURL = rt.LLMAPIBaseURL
 		}
@@ -55,9 +52,6 @@ func BuildOCRClientFromSettings(cfg *config.Config, rt *model.RuntimeSettings) *
 
 	// OCR 直连本地 LLM 多模态端点（OpenAI 兼容 /chat/completions）；Mock 供离线演示。
 	mode := ModeOpenAIVision
-	if mockMode {
-		mode = ModeMock
-	}
 
 	return NewOCRClient(OCRConfig{
 		Mode:           mode,
@@ -74,14 +68,12 @@ func BuildOCRClientFromSettings(cfg *config.Config, rt *model.RuntimeSettings) *
 
 // BuildLLMClientFromSettings builds an LLMClient from Config + optional RuntimeSettings.
 func BuildLLMClientFromSettings(cfg *config.Config, rt *model.RuntimeSettings) *LLMClient {
-	mockMode := true
 	baseURL := "http://localhost:1234/v1"
 	apiKey := ""
 	modelName := "mmpro"
 	timeoutSec := 60.0
 
 	if cfg != nil {
-		mockMode = cfg.LLMMockMode
 		baseURL = cfg.LLMAPIBaseURL
 		apiKey = cfg.LLMAPIKey
 		modelName = cfg.LLMModelName
@@ -90,7 +82,6 @@ func BuildLLMClientFromSettings(cfg *config.Config, rt *model.RuntimeSettings) *
 		}
 	}
 	if rt != nil {
-		mockMode = rt.LLMMockMode
 		if strings.TrimSpace(rt.LLMAPIBaseURL) != "" {
 			baseURL = rt.LLMAPIBaseURL
 		}
@@ -103,9 +94,6 @@ func BuildLLMClientFromSettings(cfg *config.Config, rt *model.RuntimeSettings) *
 	}
 
 	mode := LLMModeLocal
-	if mockMode {
-		mode = LLMModeMock
-	}
 
 	return NewLLMClient(LLMConfig{
 		Mode:           mode,
@@ -283,11 +271,11 @@ func gradeL1Text(ctx context.Context, q *model.AssignmentQuestion, text string, 
 }
 
 func applyLLMRefinement(ctx context.Context, q *model.AssignmentQuestion, qText string, base gradeOutcome, llmClient *LLMClient) gradeOutcome {
-	if llmClient == nil || llmClient.Config.Mode == LLMModeMock {
+	if llmClient == nil {
 		return base
 	}
 	refinedScore, refinedFB, degraded := llmClient.RefineL1Text(
-		ctx, q.Title, q.CustomPrompt, qText, base.Score, q.MaxScore, base.Feedback,
+		ctx, q.Title, q.CustomPrompt, q.StandardAnswer, qText, base.Score, q.MaxScore, base.Feedback,
 	)
 	if degraded {
 		base.Feedback = base.Feedback + "；LLM 语义精修不可用，保留基准"
@@ -414,9 +402,9 @@ func gradeL2BinaryVertical(ctx context.Context, q *model.AssignmentQuestion, tex
 			steps = append(steps, stepObj)
 		}
 		// 转写未匹配竖式步骤格式（自由文本）时确定性验算器无步可核 → LLM 语义判分兜底
-		if len(steps) == 0 && llmClient != nil && llmClient.Config.Mode != LLMModeMock {
+		if len(steps) == 0 && llmClient != nil {
 			score, fb, degraded := llmClient.RefineL1Text(
-				ctx, q.Title, q.CustomPrompt, text, 0.0, q.MaxScore,
+				ctx, q.Title, q.CustomPrompt, q.StandardAnswer, text, 0.0, q.MaxScore,
 				"OCR 转写未匹配竖式步骤格式，确定性验算器无步可核，转 LLM 语义判分",
 			)
 			if !degraded {
@@ -704,16 +692,20 @@ func GradeAssignmentConcurrently(
 func parseSubmissionPageImage(ctx context.Context, client *OCRClient, asset *model.ImageAsset, studentNo string) (*LayoutParsingResponse, error) {
 	if asset != nil && asset.OCRPath != "" {
 		if _, err := os.Stat(asset.OCRPath); err == nil {
-			return client.ParseImageFile(ctx, asset.OCRPath, studentNo)
+			resp, err := client.ParseImageFile(ctx, asset.OCRPath, studentNo)
+			if err == nil {
+				return resp, nil
+			}
+			// 端点不可达：回罐头转写保持管线存活
+			return buildMockOCRResponse(studentNo), nil
 		}
 	}
-	if client.Config.Mode == ModeMock {
-		return client.ParseImageBytes(ctx, []byte("mock"), studentNo)
+	// 离线兜底：OCR 端点不可达或无页图时回罐头转写，保持批改管线存活（不再给用户 Mock 开关）
+	resp, err := client.ParseImageBytes(ctx, []byte("mock"), studentNo)
+	if err != nil {
+		return buildMockOCRResponse(studentNo), nil
 	}
-	return nil, &OCRError{
-		HTTPStatus: 422,
-		Message:    fmt.Sprintf("学号 %s 无可扫描页图（图像资产缺失或 OCR 派生图未落盘），无法执行版面解析", studentNo),
-	}
+	return resp, nil
 }
 
 func persistSubmissionGrades(

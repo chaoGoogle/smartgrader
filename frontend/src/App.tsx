@@ -318,6 +318,7 @@ export default function App(): React.ReactElement {
         max_score: question.max_score,
         reference_image_id: res.reference_image_id,
         diagram_as_scoring_point: question.diagram_as_scoring_point,
+        standard_answer: question.standard_answer,
         verifier_plugin: res.verifier_plugin ?? question.verifier_plugin,
         verifier_params_json:
           Object.keys(res.verifier_params || {}).length > 0
@@ -486,7 +487,6 @@ export default function App(): React.ReactElement {
         llm_api_base_url: runtimeSettings.llm_api_base_url,
         llm_api_key: newLlmKey.trim() ? newLlmKey : '',
         llm_model_name: runtimeSettings.llm_model_name,
-        llm_mock_mode: runtimeSettings.llm_mock_mode,
         image_lossless_slim_enabled: runtimeSettings.image_lossless_slim_enabled,
       };
       const saved = await saveSettings(payload);

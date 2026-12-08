@@ -45,6 +45,7 @@ type QuestionItem struct {
 	VerifierParamsJSON    map[string]any        `json:"verifier_params_json"`
 	ChecklistItemsJSON    []model.ChecklistItem `json:"checklist_items_json"`
 	CustomPrompt          string                `json:"custom_prompt"`
+	StandardAnswer        string                `json:"standard_answer"`
 }
 
 // AssignmentDetail matches frontend AssignmentDetail.
@@ -302,6 +303,7 @@ type questionPayloadRequest struct {
 	VerifierParamsJSON    map[string]any        `json:"verifier_params_json"`
 	ChecklistItemsJSON    []model.ChecklistItem `json:"checklist_items_json"`
 	CustomPrompt          string                `json:"custom_prompt"`
+	StandardAnswer        string                `json:"standard_answer"`
 }
 
 func (s *Server) validateQuestionPayload(req *questionPayloadRequest, ownerID int64) (int, string) {
@@ -379,11 +381,11 @@ func (s *Server) handleCreateQuestion(w http.ResponseWriter, r *http.Request) {
 		`INSERT INTO assignment_questions (
 			assignment_id, order_index, question_no, title, capability_tier,
 			max_score, reference_image_id, diagram_as_scoring_point, verifier_plugin,
-			verifier_params_json, checklist_items_json, rubric_flags_json, custom_prompt
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?)`,
+			verifier_params_json, checklist_items_json, rubric_flags_json, custom_prompt, standard_answer
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?)`,
 		assignmentID, req.OrderIndex, req.QuestionNo, req.Title, req.CapabilityTier,
 		req.MaxScore, req.ReferenceImageID, diagInt, req.VerifierPlugin,
-		string(paramsBytes), string(checklistBytes), req.CustomPrompt,
+		string(paramsBytes), string(checklistBytes), req.CustomPrompt, req.StandardAnswer,
 	)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "创建题目失败")
@@ -435,12 +437,12 @@ func (s *Server) handleUpdateQuestion(w http.ResponseWriter, r *http.Request) {
 		    SET order_index = ?, question_no = ?, title = ?, capability_tier = ?,
 		        max_score = ?, reference_image_id = ?, diagram_as_scoring_point = ?,
 		        verifier_plugin = ?, verifier_params_json = ?, checklist_items_json = ?,
-		        custom_prompt = ?
+		        custom_prompt = ?, standard_answer = ?
 		  WHERE id = ?`,
 		req.OrderIndex, req.QuestionNo, req.Title, req.CapabilityTier,
 		req.MaxScore, req.ReferenceImageID, diagInt,
 		req.VerifierPlugin, string(paramsBytes), string(checklistBytes),
-		req.CustomPrompt, questionID,
+		req.CustomPrompt, req.StandardAnswer, questionID,
 	)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "更新题目失败")
@@ -704,7 +706,7 @@ func (s *Server) listQuestionItems(assignmentID int64) ([]QuestionItem, error) {
 	rows, err := s.db.Query(
 		`SELECT id, assignment_id, order_index, question_no, title, capability_tier,
 		        max_score, reference_image_id, diagram_as_scoring_point, verifier_plugin,
-		        verifier_params_json, checklist_items_json, custom_prompt
+		        verifier_params_json, checklist_items_json, custom_prompt, standard_answer
 		   FROM assignment_questions
 		  WHERE assignment_id = ?
 		  ORDER BY order_index ASC, id ASC`,
@@ -730,7 +732,7 @@ func (s *Server) getQuestionItem(questionID int64) (*QuestionItem, error) {
 	rows, err := s.db.Query(
 		`SELECT id, assignment_id, order_index, question_no, title, capability_tier,
 		        max_score, reference_image_id, diagram_as_scoring_point, verifier_plugin,
-		        verifier_params_json, checklist_items_json, custom_prompt
+		        verifier_params_json, checklist_items_json, custom_prompt, standard_answer
 		   FROM assignment_questions
 		  WHERE id = ?`,
 		questionID,
@@ -758,7 +760,7 @@ func scanQuestionItem(rows *sql.Rows) (QuestionItem, error) {
 	if err := rows.Scan(
 		&q.ID, &q.AssignmentID, &q.OrderIndex, &q.QuestionNo, &q.Title, &q.CapabilityTier,
 		&q.MaxScore, &refID, &diagInt, &plugin,
-		&paramsRaw, &checklistRaw, &q.CustomPrompt,
+		&paramsRaw, &checklistRaw, &q.CustomPrompt, &q.StandardAnswer,
 	); err != nil {
 		return q, err
 	}

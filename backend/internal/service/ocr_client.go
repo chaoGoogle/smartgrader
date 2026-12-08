@@ -32,7 +32,6 @@ const (
 type DeploymentMode string
 
 const (
-	ModeMock         DeploymentMode = "mock"
 	ModeOpenAIVision DeploymentMode = "openai_vision"
 )
 
@@ -176,12 +175,7 @@ func NewOCRClient(cfg OCRConfig, httpClient *http.Client) *OCRClient {
 
 // ParseImageBytes runs OCR on in-memory image bytes.
 func (c *OCRClient) ParseImageBytes(ctx context.Context, rawBytes []byte, hintStudentNo string) (*LayoutParsingResponse, error) {
-	switch c.Config.Mode {
-	case ModeMock:
-		return buildMockOCRResponse(hintStudentNo), nil
-	default:
-		return c.postOpenAIVisionOCR(ctx, rawBytes)
-	}
+	return c.postOpenAIVisionOCR(ctx, rawBytes)
 }
 
 // ParseImageFile reads an image file from disk and invokes ParseImageBytes.
@@ -195,15 +189,6 @@ func (c *OCRClient) ParseImageFile(ctx context.Context, path string, hintStudent
 
 // HealthCheck probes OCR service reachability.
 func (c *OCRClient) HealthCheck(ctx context.Context) map[string]any {
-	if c.Config.Mode == ModeMock {
-		return map[string]any{
-			"ok":       true,
-			"mode":     string(c.Config.Mode),
-			"endpoint": c.Config.EndpointURL(),
-			"detail":   "当前为离线 Mock 模式，可直接演示与测试完整 L1/L2/L3 流程",
-		}
-	}
-
 	url := c.Config.ModelsURL()
 	method := http.MethodGet
 
