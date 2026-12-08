@@ -63,6 +63,26 @@ async function setup(width, tag) {
     const qr = await page.request.post(`/api/assignments/${asg.id}/questions`, { data: q });
     if (!qr.ok()) throw new Error(`question ${qr.status()}`);
   }
+  // 压力态：补到 12 题，验证题目列表内部滚动不撑破布局
+  for (let i = 3; i <= 12; i += 1) {
+    const qr = await page.request.post(`/api/assignments/${asg.id}/questions`, {
+      data: {
+        order_index: i,
+        question_no: `第 ${i} 题`,
+        title: `压力测试题目 ${i}（Cache 直接映射与位宽推导）`,
+        capability_tier: 'L1_TEXT',
+        max_score: 10,
+        reference_image_id: null,
+        diagram_as_scoring_point: false,
+        verifier_plugin: null,
+        verifier_params_json: {},
+        checklist_items_json: [],
+        custom_prompt: '',
+        standard_answer: '',
+      },
+    });
+    if (!qr.ok()) throw new Error(`question ${i} ${qr.status()}`);
+  }
   const img = await page.evaluate(async (b64) => {
     const bin = atob(b64);
     const bytes = new Uint8Array(bin.length);
@@ -127,12 +147,23 @@ const MEASURE = `(() => {
       }
     }
   }
-  return issues.slice(0, 12);
+  // 信息项：内部纵向滚动容器（题目列表压力态应在此出现，属预期）
+  const scrolls = [...document.querySelectorAll('main *')]
+    .filter((el) => {
+      const st = getComputedStyle(el);
+      return (st.overflowY === 'auto' || st.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 4;
+    })
+    .map(
+      (el) =>
+        el.tagName + '.' + String(el.className).slice(0, 36) + ' (' + el.scrollHeight + '>' + el.clientHeight + ')',
+    )
+    .slice(0, 6);
+  return { issues: issues.slice(0, 12), scrolls };
 })()`;
 
 async function audit(page, label, width) {
-  const issues = await page.evaluate(MEASURE);
-  report.push({ width, label, issues });
+  const res = await page.evaluate(MEASURE);
+  report.push({ width, label, issues: res.issues, scrolls: res.scrolls });
 }
 
 for (const width of [1440, 1280, 1024]) {
@@ -202,5 +233,6 @@ for (const r of report) {
   } else {
     console.log(`✓ ${r.width}px ${r.label}`);
   }
+  for (const s of r.scrolls) console.log(`    · 内部滚动 ${s}`);
 }
 console.log(bad === 0 ? '全部 UI 无溢出/重叠' : `${bad} 处待修`);

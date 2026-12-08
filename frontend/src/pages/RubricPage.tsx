@@ -290,11 +290,11 @@ export function RubricPage({
 
   return (
     <div className="flex flex-col gap-5 lg:flex-row lg:items-start">
-      {/* 左侧题目列表 */}
+      {/* 左侧题目列表：题目多时列表内部滚动，卡片 sticky 跟随视口，不撑破布局 */}
       <Card
         bordered
         style={{ borderRadius: 14 }}
-        className="w-full shrink-0 lg:w-72"
+        className="w-full shrink-0 lg:sticky lg:top-20 lg:w-72"
         bodyStyle={{ padding: 16 }}
         title={<span>题目列表 ({detail.questions.length})</span>}
         extra={
@@ -306,7 +306,7 @@ export function RubricPage({
         {detail.questions.length === 0 ? (
           <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无题目，请点击上方「+ 新增题目」" />
         ) : (
-          <div className="space-y-2">
+          <div className="space-y-2 lg:max-h-[calc(100vh-12rem)] lg:overflow-y-auto lg:pr-1">
             {detail.questions.map((q, idx) => {
               const selected = !creatingNew && idx === safeQuestionIdx;
               return (
