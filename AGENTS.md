@@ -8,6 +8,10 @@
 > 本机没有 `python`/`python3`，只有 `py`（Python 3.12）；PowerShell 不支持 `&&`，用 `;` 分隔。
 
 ```bash
+# 一键启动 / 停止（仓库根；ps1 存为 UTF-8 BOM，PS 5.1 才读得动中文）
+.\start-dev.cmd              # 补齐 venv/.env/node_modules 后双窗口拉 8000+5173 并等就绪；-NoBrowser 不开浏览器
+.\start-dev.ps1 -Stop        # 停止前后端
+
 # 后端环境（backend/ 下）
 py -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
