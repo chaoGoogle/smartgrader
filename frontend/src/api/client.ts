@@ -141,6 +141,20 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       const parsed = JSON.parse(text) as { detail?: unknown };
       if (typeof parsed.detail === 'string' && parsed.detail) {
         message = parsed.detail;
+      } else if (Array.isArray(parsed.detail)) {
+        // 422 校验错误数组：逐条拼「字段: msg」，不再把整坨 JSON 甩给用户
+        const joined = parsed.detail
+          .map((item) => {
+            const rec = item as { loc?: unknown[]; msg?: unknown };
+            const field = Array.isArray(rec.loc)
+              ? rec.loc.filter((x) => x !== "body").join(".")
+              : "";
+            const msg = String(rec.msg ?? "");
+            return field ? `${field}: ${msg}` : msg;
+          })
+          .filter(Boolean)
+          .join("；");
+        if (joined) message = joined;
       }
     } catch {
       // 非 JSON 响应保持原文本

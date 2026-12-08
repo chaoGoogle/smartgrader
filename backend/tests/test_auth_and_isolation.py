@@ -60,6 +60,25 @@ def _setup_isolated_db(tmp_path: Path, monkeypatch):
     return Sess
 
 
+def test_register_email_style_username_accepted(tmp_path: Path, monkeypatch) -> None:
+    """邮箱式用户名（3102663816@qq.com）可注册并登录：username pattern 兼容 @/./-/+。"""
+    _setup_isolated_db(tmp_path, monkeypatch)
+    client = TestClient(app, raise_server_exceptions=False)
+    try:
+        reg = client.post(
+            "/api/auth/register",
+            json={"username": "3102663816@qq.com", "display_name": "邮箱教师", "password": "StrongPassword123"},
+        )
+        assert reg.status_code == 200, reg.text
+        login = client.post(
+            "/api/auth/login",
+            json={"username": "3102663816@qq.com", "password": "StrongPassword123"},
+        )
+        assert login.status_code == 200, login.text
+    finally:
+        app.dependency_overrides.clear()
+
+
 def test_password_hashing_and_jwt_tamper_resistance():
     """验证 PBKDF2 随机盐哈希与 HS256 JWT 对 alg:none、签名篡改和过期令牌的严格拒绝。"""
     h1 = hash_password("MySecurePass!2026")

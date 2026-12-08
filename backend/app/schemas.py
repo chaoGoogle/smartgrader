@@ -19,9 +19,9 @@ def _require_non_blank(value: str) -> str:
 
 
 class RegisterRequest(BaseModel):
-    """教师账号注册请求体（用户名 3~32 位字母数字下划线，密码至少 8 位）。"""
+    """教师账号注册请求体（用户名 3~32 位字母数字下划线 @ . - +，兼容邮箱式用户名，密码至少 8 位）。"""
 
-    username: str = Field(..., min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_]+$")
+    username: str = Field(..., min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_.@+-]+$")
     display_name: str = Field(..., min_length=1, max_length=100)
     password: str = Field(..., min_length=8, max_length=128)
 
