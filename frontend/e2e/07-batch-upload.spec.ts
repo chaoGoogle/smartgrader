@@ -20,6 +20,12 @@ test('批量上传:导入名单 + 多学生绑定 + 排队上传一键判分', a
 
   // 1. 粘贴名单 2 人 + Excel 导入再合并 2 人（同学号覆盖、去重）
   await page.getByRole('button', { name: '导入 / 更新名单' }).click();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  // 取消响应：弹窗关闭（回归——此前缺 onCancel，取消/右上角×/遮罩均无响应）
+  await page.getByRole('button', { name: /取\s*消/ }).click();
+  await expect(page.getByRole('dialog')).toBeHidden();
+  await page.getByRole('button', { name: '导入 / 更新名单' }).click();
+  await expect(page.getByRole('dialog')).toBeVisible();
   await page.getByPlaceholder(/每行：学号,姓名/).fill('202614,李思远\n202615,王五');
   await page.locator('input[type="file"][accept*=".xlsx"]').setInputFiles(ROSTER_XLSX);
   await expect(page.getByText(/解析到 2 名学生/)).toBeVisible();

@@ -531,6 +531,10 @@ export function UploadPage({
         okText="保存名单"
         cancelText="取消"
         confirmLoading={busy}
+        onCancel={() => {
+          setRosterModalOpen(false);
+          setRosterError('');
+        }}
         onOk={async () => {
           const parsed = parseRosterText(rosterDraft);
           if (parsed.length === 0) {
