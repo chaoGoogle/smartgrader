@@ -408,7 +408,7 @@ export default function App(): React.ReactElement {
           </div>
           <form onSubmit={handleAuthSubmit} className="space-y-3 text-xs">
             <div>
-              <label className="mb-1 block font-semibold text-slate-700">用户名（字母/数字/下划线）</label>
+              <label className="mb-1 block font-semibold text-slate-700">用户名（字母/数字/下划线/@/./-/+）</label>
               <input
                 required
                 value={authUsername}

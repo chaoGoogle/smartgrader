@@ -3,6 +3,6 @@
 @tailwind utilities;
 
 body {
-  /* 仅使用系统内置商业安全字体，不引入任何未授权第三方字体文件 */
-  font-family: "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+  /* 企业通用字体栈：拉丁字形走 Segoe UI / 系统 sans，中文走雅黑 / 苹方 / 思源；全部系统内置，零外部字体文件 */
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Source Han Sans SC", "Noto Sans CJK SC", "WenQuanYi Micro Hei", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji";
 }
