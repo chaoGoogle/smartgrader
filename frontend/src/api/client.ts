@@ -519,6 +519,35 @@ export function importRoster(
   });
 }
 
+export interface RubricAnalyzePayload {
+  question_no: string;
+  title: string;
+  capability_tier: string;
+  max_score: number;
+  custom_prompt: string;
+  standard_answer: string;
+  reference_image_id: number | null;
+  checklist_items_json: ChecklistItemDraft[];
+}
+
+export interface RubricAnalyzeResult {
+  checklist_items: ChecklistItemDraft[];
+  note: string;
+  degraded: boolean;
+}
+
+/**
+ * 一键 AI 分析采分点：由题目/标准答案/（可选）标准参考图推导采分核查清单。
+ * 不落库：题目与标准页回填清单编辑器，教师复核确认后随「保存修改」落库。
+ */
+export function analyzeRubric(payload: RubricAnalyzePayload): Promise<RubricAnalyzeResult> {
+  return requestJson('/api/questions/analyze-rubric', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
 export function testOcrConnection(): Promise<ConnectionProbe> {
   return requestJson('/api/settings/test-ocr', { method: 'POST' });
 }

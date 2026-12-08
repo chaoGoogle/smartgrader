@@ -497,6 +497,54 @@ func TestImportRosterEndpoint(t *testing.T) {
 	}
 }
 
+// TestAnalyzeRubricEndpoint 验证一键 AI 分析采分点路由：返回清单草案（不可达端点降级预置）；
+// 标题/标准答案/参考图全空时 400。
+func TestAnalyzeRubricEndpoint(t *testing.T) {
+	srv := newTestServer(t)
+	tok, _ := registerUser(t, srv, "analyze_admin", "分析管理员", "password123")
+	asg := createDemoAssignment(t, srv, tok)
+	_ = asg
+
+	rec := doJSON(t, srv, http.MethodPost, "/api/questions/analyze-rubric", tok, map[string]any{
+		"question_no": "第1题", "title": "CISC 与 RISC 对比", "capability_tier": "L1_TEXT",
+		"max_score": 20, "custom_prompt": "", "standard_answer": "CISC 变长、微程序；RISC 定长、硬布线",
+		"reference_image_id": nil, "checklist_items_json": []any{},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("analyze-rubric = %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		ChecklistItems []struct {
+			ID     string  `json:"id"`
+			Label  string  `json:"label"`
+			Points float64 `json:"points"`
+			Mode   string  `json:"mode"`
+		} `json:"checklist_items"`
+		Note     string `json:"note"`
+		Degraded bool   `json:"degraded"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode analyze-rubric: %s", rec.Body.String())
+	}
+	// 测试服务器端点不可达 → 降级 L1 预置 4 项清单
+	if !resp.Degraded || len(resp.ChecklistItems) != 4 {
+		t.Fatalf("expected degraded 4-item preset, got %+v", resp)
+	}
+	if resp.Note == "" {
+		t.Fatalf("expected fallback note")
+	}
+
+	// 标题/标准答案/参考图全空 → 400
+	bad := doJSON(t, srv, http.MethodPost, "/api/questions/analyze-rubric", tok, map[string]any{
+		"question_no": "第1题", "title": "  ", "capability_tier": "L1_TEXT",
+		"max_score": 20, "custom_prompt": "", "standard_answer": "",
+		"reference_image_id": nil, "checklist_items_json": []any{},
+	})
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on empty content, got %d: %s", bad.Code, bad.Body.String())
+	}
+}
+
 func createDemoAssignment(t *testing.T, srv *Server, tok string) AssignmentSummary {
 	t.Helper()
 	rec := doJSON(t, srv, http.MethodPost, "/api/assignments", tok, map[string]any{

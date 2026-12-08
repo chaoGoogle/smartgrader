@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -193,52 +194,8 @@ func (c *LLMClient) RefineL1Text(
 		questionTitle, maxScore, baseScore, baseFeedback, customSection, standardSection, checklistSection, truncateStr(ocrText, 2000),
 	)
 
-	payload := map[string]any{
-		"model": c.Config.ModelName,
-		"messages": []map[string]string{
-			{"role": "system", "content": l1RefineSystemPrompt},
-			{"role": "user", "content": userPrompt},
-		},
-		"temperature": c.Config.Temperature,
-		"stream":      false,
-	}
-
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return llmRefineResult{Score: baseScore, Feedback: baseFeedback, Degraded: true}
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Config.EndpointURL(), bytes.NewReader(bodyBytes))
-	if err != nil {
-		return llmRefineResult{Score: baseScore, Feedback: baseFeedback, Degraded: true}
-	}
-	req.Header = c.Config.BuildHeaders()
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return llmRefineResult{Score: baseScore, Feedback: baseFeedback, Degraded: true}
-	}
-	defer resp.Body.Close()
-
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return llmRefineResult{Score: baseScore, Feedback: baseFeedback, Degraded: true}
-	}
-
-	var chatResp struct {
-		Choices []struct {
-			Message struct {
-				Content any `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(respBytes, &chatResp); err != nil || len(chatResp.Choices) == 0 {
-		return llmRefineResult{Score: baseScore, Feedback: baseFeedback, Degraded: true}
-	}
-
-	content := extractOpenAIMessageText(chatResp.Choices[0].Message.Content)
-	parsed, err := extractJSONObject(content)
-	if err != nil {
+	parsed, ok := c.chatJSON(ctx, l1RefineSystemPrompt, userPrompt)
+	if !ok {
 		return llmRefineResult{Score: baseScore, Feedback: baseFeedback, Degraded: true}
 	}
 
@@ -271,6 +228,205 @@ func (c *LLMClient) RefineL1Text(
 		Matched:  asStringSlice(parsed["matched_dimensions"]),
 		Missed:   asStringSlice(parsed["missed_dimensions"]),
 	}
+}
+
+// chatJSON 发送 system+user 消息（userContent 可为字符串或多模态片段数组），
+// 解析回复中的首个 JSON 对象；任一步失败返回 ok=false 由调用方降级。
+func (c *LLMClient) chatJSON(ctx context.Context, systemPrompt string, userContent any) (map[string]any, bool) {
+	payload := map[string]any{
+		"model": c.Config.ModelName,
+		"messages": []map[string]any{
+			{"role": "system", "content": systemPrompt},
+			{"role": "user", "content": userContent},
+		},
+		"temperature": c.Config.Temperature,
+		"stream":      false,
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Config.EndpointURL(), bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, false
+	}
+	req.Header = c.Config.BuildHeaders()
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, false
+	}
+	var chatResp struct {
+		Choices []struct {
+			Message struct {
+				Content any `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(respBytes, &chatResp); err != nil || len(chatResp.Choices) == 0 {
+		return nil, false
+	}
+	content := extractOpenAIMessageText(chatResp.Choices[0].Message.Content)
+	parsed, err := extractJSONObject(content)
+	if err != nil {
+		return nil, false
+	}
+	return parsed, true
+}
+
+// RubricAnalysisInput 是一键 AI 分析采分点的输入：题目、满分、标准答案、
+// 教师补充要求、现有清单（可优化）与选填的标准参考图字节（多模态分析）。
+type RubricAnalysisInput struct {
+	QuestionNo     string
+	Title          string
+	CapabilityTier string
+	MaxScore       float64
+	CustomPrompt   string
+	StandardAnswer string
+	CurrentItems   []model.ChecklistItem
+	ImageBytes     []byte
+}
+
+const analyzeChecklistSystemPrompt = "你是高校《计算机组成原理》课程的命题与阅卷助手。根据题目信息、满分值、标准答案与（可选）标准参考图，" +
+	"推导本题的采分核查清单：逐项给出 label（采分点名称，简短）、desc（判定说明，含标准要点）、" +
+	"points（分值，全部项合计约等于满分）、mode（ai_precheck=器件/标注预检、human_visual=连线目视核查、" +
+	"code_verify=确定性代码验算、l1_semantic=语义要点核查）。" +
+	`只输出一个 JSON 对象：{"checklist_items": [{"label": 字符串, "desc": 字符串, "points": 数值, "mode": 字符串}], "note": 字符串}。`
+
+// defaultChecklistMode 按题型给出清单缺省核查方式。
+func defaultChecklistMode(tier string) string {
+	switch tier {
+	case model.TierL2BinaryVertical, model.TierL1DiagramCalc:
+		return "code_verify"
+	case model.TierL3CircuitDrawing:
+		return "human_visual"
+	default:
+		return "l1_semantic"
+	}
+}
+
+// AnalyzeChecklist 由题目内容与（可选）标准参考图一键推导采分核查清单：
+// 分值按比例归一到满分、核查方式校验、生成 a1..an 稳定 ID；
+// LLM 不可用或输出异常时回退题型预置清单（degraded=true）供人工调整。
+func (c *LLMClient) AnalyzeChecklist(ctx context.Context, in RubricAnalysisInput) ([]model.ChecklistItem, string, bool) {
+	preset := func() ([]model.ChecklistItem, string) {
+		items, _ := ReverseEngineerRubricFromTier(in.CapabilityTier)["checklist_items"].([]model.ChecklistItem)
+		if items == nil {
+			items = []model.ChecklistItem{}
+		}
+		return items, "LLM 语义分析不可用，已用题型预置清单兜底，请人工调整分值与核查方式。"
+	}
+	if c == nil {
+		items, note := preset()
+		return items, note, true
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "题号：%s\n题目：%s\n题型：%s\n满分：%g\n", in.QuestionNo, in.Title, in.CapabilityTier, in.MaxScore)
+	if trimmed := strings.TrimSpace(in.CustomPrompt); trimmed != "" {
+		fmt.Fprintf(&sb, "教师补充评分要求：%s\n", trimmed)
+	}
+	if trimmed := strings.TrimSpace(in.StandardAnswer); trimmed != "" {
+		fmt.Fprintf(&sb, "标准答案：\n%s\n", truncateStr(trimmed, 1200))
+	}
+	if len(in.CurrentItems) > 0 {
+		sb.WriteString("现有清单（可优化或合并，勿照抄）：\n")
+		for _, it := range in.CurrentItems {
+			fmt.Fprintf(&sb, "- %s（%g 分）\n", it.Label, it.Points)
+		}
+	}
+	userText := sb.String()
+
+	var userContent any = userText
+	if len(in.ImageBytes) > 0 {
+		userContent = []map[string]any{
+			{"type": "text", "text": userText},
+			{"type": "image_url", "image_url": map[string]string{
+				"url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(in.ImageBytes),
+			}},
+		}
+	}
+
+	parsed, ok := c.chatJSON(ctx, analyzeChecklistSystemPrompt, userContent)
+	if !ok {
+		items, note := preset()
+		return items, note, true
+	}
+	list, _ := parsed["checklist_items"].([]any)
+	if len(list) == 0 {
+		items, note := preset()
+		return items, note, true
+	}
+
+	items := make([]model.ChecklistItem, 0, len(list))
+	sum := 0.0
+	for _, raw := range list {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		label := strings.TrimSpace(fmt.Sprint(m["label"]))
+		if label == "" || label == "<nil>" {
+			continue
+		}
+		desc, _ := m["desc"].(string)
+		points := safeFloat(m["points"], 0)
+		mode, _ := m["mode"].(string)
+		sum += points
+		items = append(items, model.ChecklistItem{
+			ID:     fmt.Sprintf("a%d", len(items)+1),
+			Label:  label,
+			Desc:   strings.TrimSpace(desc),
+			Points: points,
+			Mode:   mode,
+		})
+	}
+	if len(items) == 0 {
+		presetItems, note := preset()
+		return presetItems, note, true
+	}
+
+	// 分值归一：按比例缩放到满分（合计≈满分），缺省/非正值按均分兜底。
+	scale := 1.0
+	if sum > 0 && in.MaxScore > 0 {
+		scale = in.MaxScore / sum
+	}
+	fallback := 0.5
+	if in.MaxScore > 0 {
+		fallback = math.Round(in.MaxScore/float64(len(items))*10) / 10
+		if fallback <= 0 {
+			fallback = 0.5
+		}
+	}
+	for i := range items {
+		pts := math.Round(items[i].Points*scale*10) / 10
+		if pts <= 0 {
+			pts = fallback
+		}
+		items[i].Points = pts
+		if !validChecklistMode(items[i].Mode) {
+			items[i].Mode = defaultChecklistMode(in.CapabilityTier)
+		}
+	}
+	note, _ := parsed["note"].(string)
+	if strings.TrimSpace(note) == "" {
+		note = "已按题目内容与标准答案推导出采分核查清单，请人工复核分值。"
+	}
+	return items, strings.TrimSpace(note), false
+}
+
+func validChecklistMode(mode string) bool {
+	switch mode {
+	case "ai_precheck", "human_visual", "code_verify", "l1_semantic":
+		return true
+	}
+	return false
 }
 
 // HealthCheck probes GET {base}/models for OpenAI-compatible LLM readiness.

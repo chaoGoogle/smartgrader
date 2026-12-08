@@ -8,9 +8,11 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
 	"strings"
 
 	"smartgrader/backend/internal/model"
+	"smartgrader/backend/internal/security"
 	"smartgrader/backend/internal/service"
 )
 
@@ -254,6 +256,76 @@ func (s *Server) handleImportRoster(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"roster_json": entries,
 		"count":       len(entries),
+	})
+}
+
+// analyzeRubricRequest 是一键 AI 分析采分点的请求体：
+// 题目内容（含未保存的新增表单）+ 选填参考图 ID + 现有清单。
+type analyzeRubricRequest struct {
+	QuestionNo       string                `json:"question_no"`
+	Title            string                `json:"title"`
+	CapabilityTier   string                `json:"capability_tier"`
+	MaxScore         float64               `json:"max_score"`
+	CustomPrompt     string                `json:"custom_prompt"`
+	StandardAnswer   string                `json:"standard_answer"`
+	ReferenceImageID *int64                `json:"reference_image_id"`
+	ChecklistItems   []model.ChecklistItem `json:"checklist_items_json"`
+}
+
+// handleAnalyzeRubric 一键 AI 分析采分点：由题目/标准答案/（可选）参考图
+// 推导采分核查清单草案返回（不落库），前端回填清单编辑器供教师确认保存。
+func (s *Server) handleAnalyzeRubric(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	var req analyzeRubricRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Title) == "" && strings.TrimSpace(req.StandardAnswer) == "" &&
+		req.ReferenceImageID == nil {
+		writeError(w, http.StatusBadRequest, "请先填写题目标题或标准答案（或上传参考图），再分析采分点")
+		return
+	}
+
+	var imageBytes []byte
+	if req.ReferenceImageID != nil {
+		owned, err := s.userOwnsImageAsset(*req.ReferenceImageID, user.ID)
+		if err == nil && owned {
+			var ocrPath, archivePath string
+			if err := s.db.QueryRow(
+				`SELECT ocr_path, archive_path FROM image_assets WHERE id = ?`, *req.ReferenceImageID,
+			).Scan(&ocrPath, &archivePath); err == nil {
+				path := strings.TrimSpace(ocrPath)
+				if path == "" {
+					path = strings.TrimSpace(archivePath)
+				}
+				if path != "" {
+					if safePath, err := security.AssertSafeStoragePath(path, s.storageDir); err == nil {
+						if data, err := os.ReadFile(safePath); err == nil {
+							imageBytes = data
+						}
+					}
+				}
+			}
+		}
+	}
+
+	rt := s.loadRuntimeSettings(true)
+	llmClient := service.BuildLLMClientFromSettings(s.cfg, &rt)
+	items, note, degraded := llmClient.AnalyzeChecklist(r.Context(), service.RubricAnalysisInput{
+		QuestionNo:     req.QuestionNo,
+		Title:          req.Title,
+		CapabilityTier: req.CapabilityTier,
+		MaxScore:       req.MaxScore,
+		CustomPrompt:   req.CustomPrompt,
+		StandardAnswer: req.StandardAnswer,
+		CurrentItems:   req.ChecklistItems,
+		ImageBytes:     imageBytes,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"checklist_items": items,
+		"note":            note,
+		"degraded":        degraded,
 	})
 }
 

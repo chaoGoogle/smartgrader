@@ -10,8 +10,15 @@ import {
   Switch,
   Upload,
 } from 'antd';
-import { UploadOutlined, PlusOutlined, DeleteOutlined } from '@ant-design/icons';
-import type { AssignmentDetail, ChecklistItemDraft, QuestionItem, QuestionPayload } from '../api/client';
+import { UploadOutlined, PlusOutlined, DeleteOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import type {
+  AssignmentDetail,
+  ChecklistItemDraft,
+  QuestionItem,
+  QuestionPayload,
+  RubricAnalyzePayload,
+  RubricAnalyzeResult,
+} from '../api/client';
 import { EmptyState } from '../components/EmptyState';
 import { TIER_OPTIONS, getTierLabel } from '../types';
 
@@ -32,6 +39,7 @@ interface RubricPageProps {
     file: File,
     overrides?: Partial<QuestionPayload>,
   ) => Promise<void>;
+  onAnalyzeRubric: (payload: RubricAnalyzePayload) => Promise<RubricAnalyzeResult | null>;
   onClearReferenceImage: (question: QuestionItem) => Promise<void>;
   onGoOverview: () => void;
 }
@@ -94,12 +102,15 @@ export function RubricPage({
   onUpdateQuestion,
   onDeleteQuestion,
   onReverseRubric,
+  onAnalyzeRubric,
   onClearReferenceImage,
   onGoOverview,
 }: RubricPageProps): React.ReactElement {
   const [creatingNew, setCreatingNew] = useState(false);
   const [form, setForm] = useState<QuestionFormState | null>(null);
   const [formError, setFormError] = useState('');
+  const [analyzing, setAnalyzing] = useState(false);
+  const [analyzeNote, setAnalyzeNote] = useState('');
   // 「自定义」下拉模式：显式选过之后保持手写输入，
   // 不因为输入的数值恰好等于某个预置项（如 10 分）就自动跳回下拉。
   const [customScoreMode, setCustomScoreMode] = useState(false);
@@ -122,6 +133,7 @@ export function RubricPage({
       return;
     }
     if (creatingNew) return;
+    setAnalyzeNote('');
     if (activeQuestion) {
       const next = questionToForm(activeQuestion);
       setForm(next);
@@ -203,6 +215,39 @@ export function RubricPage({
       ...form,
       checklist_items_json: form.checklist_items_json.filter((_, i) => i !== idx),
     });
+  };
+
+  // 一键 AI 分析采分点：题目/标准答案/（可选）参考图 → 推导清单回填编辑器（不落库，随保存生效）。
+  const handleAnalyzeChecklist = async () => {
+    if (!form || analyzing) return;
+    const title = form.title.trim();
+    const std = form.standard_answer.trim();
+    if (!title && !std && !form.reference_image_id) {
+      setFormError('请先填写题目标题或标准答案（或上传参考图），再点「AI 分析采分点」');
+      return;
+    }
+    setFormError('');
+    setAnalyzing(true);
+    try {
+      const res = await onAnalyzeRubric({
+        question_no: form.question_no.trim(),
+        title,
+        capability_tier: form.capability_tier,
+        max_score: Number(form.max_score) || 0,
+        custom_prompt: form.custom_prompt,
+        standard_answer: std,
+        reference_image_id: form.reference_image_id,
+        checklist_items_json: form.checklist_items_json,
+      });
+      if (res) {
+        setForm((prev) =>
+          prev ? { ...prev, checklist_items_json: res.checklist_items } : prev,
+        );
+        setAnalyzeNote(res.note);
+      }
+    } finally {
+      setAnalyzing(false);
+    }
   };
 
   const handleSave = async () => {
@@ -533,11 +578,27 @@ export function RubricPage({
                   <h3 className="text-sm font-semibold text-slate-900">
                     采分核查清单 ({form.checklist_items_json.length})
                   </h3>
-                  <p className="text-xs text-slate-500">支持增删改各项采分要点及分值</p>
+                  <p className="text-xs text-slate-500">
+                    支持增删改各项采分要点及分值；或点「AI 分析采分点」由题目/标准答案/参考图一键推导
+                  </p>
+                  {analyzeNote && (
+                    <p className="mt-1 text-xs font-medium text-indigo-700">{analyzeNote}</p>
+                  )}
                 </div>
-                <Button icon={<PlusOutlined />} onClick={handleAddChecklistItem}>
-                  添加采分点
-                </Button>
+                <div className="flex items-center gap-2">
+                  <Button
+                    icon={<ThunderboltOutlined />}
+                    loading={analyzing}
+                    disabled={busy}
+                    onClick={() => void handleAnalyzeChecklist()}
+                    title="由题目、标准答案与（已上传）标准参考图一键推导采分核查清单"
+                  >
+                    AI 分析采分点
+                  </Button>
+                  <Button icon={<PlusOutlined />} onClick={handleAddChecklistItem}>
+                    添加采分点
+                  </Button>
+                </div>
               </div>
 
               {form.checklist_items_json.length === 0 ? (

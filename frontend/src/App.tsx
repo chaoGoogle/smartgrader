@@ -7,6 +7,8 @@ import type {
   L3CheckItem,
   QuestionItem,
   QuestionPayload,
+  RubricAnalyzePayload,
+  RubricAnalyzeResult,
   RuntimeSettings,
   SubmissionDetail,
   TeacherProfile,
@@ -25,6 +27,7 @@ import {
   fetchCurrentUser,
   fetchGradeProgress,
   fetchReviewQueue,
+  analyzeRubric,
   importRoster,
   regradeGrade,
   regradeAllAssignment,
@@ -447,6 +450,21 @@ export default function App(): React.ReactElement {
     }
   };
 
+  // 一键 AI 分析采分点：题目/标准答案/（可选）参考图 → 清单草案，
+  // 回填题目与标准页清单编辑器（不落库，随「保存修改」生效）。
+  const handleAnalyzeRubric = async (
+    payload: RubricAnalyzePayload,
+  ): Promise<RubricAnalyzeResult | null> => {
+    try {
+      const res = await analyzeRubric(payload);
+      notify(`采分点分析完成（${res.checklist_items.length} 项）`, 'success');
+      return res;
+    } catch {
+      notify('失败', 'error');
+      return null;
+    }
+  };
+
   const handleReverseRubric = async (
     question: QuestionItem,
     file: File,
@@ -850,6 +868,7 @@ export default function App(): React.ReactElement {
               onUpdateQuestion={handleUpdateQuestion}
               onDeleteQuestion={handleDeleteQuestion}
               onReverseRubric={handleReverseRubric}
+              onAnalyzeRubric={handleAnalyzeRubric}
               onClearReferenceImage={handleClearReferenceImage}
               onGoOverview={() => setPage('overview')}
             />

@@ -129,6 +129,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("PUT /api/questions/{question_id}", s.requireAuth(s.handleUpdateQuestion))
 	mux.HandleFunc("DELETE /api/questions/{question_id}", s.requireAuth(s.handleDeleteQuestion))
 	mux.HandleFunc("POST /api/questions/reverse-rubric", s.requireAuth(s.handleReverseRubric))
+	mux.HandleFunc("POST /api/questions/analyze-rubric", s.requireAuth(s.handleAnalyzeRubric))
 
 	// Images, Submissions, Grading, Review, Analytics & Export
 	mux.HandleFunc("POST /api/images/upload", s.requireAuth(s.handleUploadImage))
