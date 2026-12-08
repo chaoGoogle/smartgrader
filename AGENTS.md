@@ -45,6 +45,7 @@ docker compose --profile paddle-gpu up -d   # 可选：飞桨 OCR GPU 容器（�
 - 默认 SQLite `./data/smartgrader.db` + 存储 `./data/storage`（均 gitignore，相对 CWD）；生产用 `SMARTGRADER_DATABASE_URL` 切 PostgreSQL。
 - `pyvips`：Windows 由 `pyvips-binary`（requirements 平台标记）提供，本机 `HAS_PYVIPS=True`；libvips 不识别的格式（如 BMP，缺 ImageMagick）经 `_save_variant_auto` 逐图降级 Pillow，测试两引擎下都须通过。
 - `JWT_SECRET_KEY` 留空时每次进程生成随机密钥（重启即全体掉登录）；持久会话必须显式配置。
+- **免登录访客会话**：`POST /api/auth/guest` 幂等创建/复用 `teacher`（默认教师, admin）并下发 Cookie；前端 bootstrap 与 401 过期均静默重建，UI 无登录/注册卡与退出按钮；register/login 路由保留供多教师 API 与 e2e helpers 使用。
 - 100% 人工复核是**硬约束**：`settings.mandatory_human_review_locked` 恒为 True，没有开关，别去找配置项。
 
 ## 架构要点

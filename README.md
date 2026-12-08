@@ -22,6 +22,8 @@
 
 ## 快速启动
 
+> **免登录**：首开自动建立「默认教师」访客会话（`POST /api/auth/guest` 幂等），无需注册/登录即可直接使用；多教师隔离仍走注册/登录 API。
+>
 > **一键启动**：仓库根执行 `.\start-dev.cmd`（或 `.\start-dev.ps1`）——自动补齐 venv / backend/.env / node_modules，双窗口拉起后端 :8000 与前端 :5173 并等待就绪；停止 `.\start-dev.ps1 -Stop`。
 
 > **Windows 备注**：若 `python` 不在 PATH 请用 `py`；测试必须写 `python -m pytest`（裸跑 `pytest` 会因找不到 `app` 包而失败）；`pyvips` 需要系统 `libvips-42.dll`，缺失时自动降级 Pillow 路径，功能不受影响（仅派生图速度较慢）。
