@@ -30,9 +30,7 @@ vi.mock('./api/client', () => ({
   fetchCurrentUser: vi.fn(),
   fetchReviewQueue: vi.fn(),
   fetchSettings: vi.fn(),
-  loginTeacher: vi.fn(),
-  logoutTeacher: vi.fn(),
-  registerTeacher: vi.fn(),
+  guestTeacher: vi.fn(),
   reverseRubricImage: vi.fn(),
   saveSettings: vi.fn(),
   setUnauthorizedHandler: vi.fn(),
@@ -173,58 +171,30 @@ describe('App 冒烟', () => {
     vi.mocked(client.fetchAnalytics).mockResolvedValue(analytics);
   });
 
-  it('authChecked 前显示校验占位；未登录渲染登录/注册表单并可切换 tab', async () => {
+  it('authChecked 前显示校验占位；无会话自动建访客会话直进工作台（无登录/注册卡）', async () => {
     let resolveMe!: (value: TeacherProfile | null) => void;
     vi.mocked(client.fetchCurrentUser)
       .mockImplementationOnce(() => new Promise((r) => { resolveMe = r; }))
       .mockResolvedValue(null);
-    const user = userEvent.setup();
+    vi.mocked(client.guestTeacher).mockResolvedValue({ user: teacher });
 
     render(<App />);
     expect(screen.getByText('正在校验教师登录状态…')).toBeInTheDocument();
 
-    resolveMe(null); // 会话校验完成 → 未登录
-    expect(await screen.findByRole('button', { name: '登录工作台' })).toBeInTheDocument();
-    expect(screen.getByText(/用户名（字母/)).toBeInTheDocument();
-
-    // 切到注册 tab：出现教师姓名输入
-    await user.click(screen.getByRole('button', { name: /注册账号/ }));
-    expect(screen.getByText('教师姓名')).toBeInTheDocument();
-
-    // 切回登录 tab：教师姓名输入消失
-    await user.click(screen.getByRole('button', { name: '教师登录' }));
-    expect(screen.queryByText('教师姓名')).not.toBeInTheDocument();
-  });
-
-  it('登录失败：渲染表单错误提示', async () => {
-    vi.mocked(client.fetchCurrentUser).mockResolvedValue(null);
-    vi.mocked(client.loginTeacher).mockRejectedValue(new Error('用户名或密码错误'));
-    const user = userEvent.setup();
-
-    render(<App />);
-    await screen.findByRole('button', { name: '登录工作台' });
-    await user.type(screen.getByPlaceholderText('例如：teacher_li'), 'teacher_li');
-    await user.type(document.querySelector('input[type="password"]') as HTMLInputElement, 'password123');
-    await user.click(screen.getByRole('button', { name: '登录工作台' }));
-
-    expect(await screen.findByText('用户名或密码错误')).toBeInTheDocument();
-  });
-
-  it('登录成功 → 总览页渲染（任务列表 + 侧栏教师信息）', async () => {
-    vi.mocked(client.fetchCurrentUser)
-      .mockResolvedValueOnce(null) // 挂载时未登录
-      .mockResolvedValue(teacher); // 登录后 bootstrap 复查
-    vi.mocked(client.loginTeacher).mockResolvedValue({ user: teacher });
-    const user = userEvent.setup();
-
-    render(<App />);
-    await screen.findByRole('button', { name: '登录工作台' });
-    await user.type(screen.getByPlaceholderText('例如：teacher_li'), 'teacher_li');
-    await user.type(document.querySelector('input[type="password"]') as HTMLInputElement, 'password123');
-    await user.click(screen.getByRole('button', { name: '登录工作台' }));
-
+    resolveMe(null); // 会话校验完成 → 无会话 → 自动访客直进
     expect(await screen.findByText('408 第 8 轮作业')).toBeInTheDocument(); // 任务列表行
     expect(screen.getByText('李老师')).toBeInTheDocument(); // 侧栏当前教师
+    expect(screen.queryByRole('button', { name: '登录工作台' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /注册账号/ })).not.toBeInTheDocument();
+  });
+
+  it('访客会话建立失败：渲染加载失败提示（不落回登录卡）', async () => {
+    vi.mocked(client.fetchCurrentUser).mockResolvedValue(null);
+    vi.mocked(client.guestTeacher).mockRejectedValue(new Error('访客接口不可用'));
+
+    render(<App />);
+    expect(await screen.findByText(/加载失败：访客接口不可用/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '登录工作台' })).not.toBeInTheDocument();
   });
 });
 

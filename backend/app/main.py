@@ -7,6 +7,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 import hashlib
 import math
+import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -421,11 +422,39 @@ def login_teacher(
     return {"access_token": token, "token_type": "bearer", "user": _serialize_user(user)}
 
 
-@app.post("/api/auth/logout")
-def logout_teacher(response: Response) -> dict[str, str]:
-    """退出登录并清除 HttpOnly 会话 Cookie。"""
-    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
-    return {"status": "logged_out"}
+GUEST_USERNAME = "teacher"
+
+
+@app.post("/api/auth/guest")
+def guest_session(response: Response, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """幂等访客会话：默认教师账号不存在则当场创建，直接下发会话 Cookie。
+
+    前端工作台免登录/注册直接进入；该账号仅承载租户归属与权限校验。
+    并发创建时唯一约束兜底重查，保证多次调用返回同一用户。
+    """
+    user = db.execute(
+        select(TeacherUser).where(TeacherUser.username == GUEST_USERNAME)
+    ).scalar_one_or_none()
+    if user is None:
+        user = TeacherUser(
+            username=GUEST_USERNAME,
+            display_name="默认教师",
+            password_hash=hash_password(secrets.token_hex(16)),
+            role="admin",
+            is_active=True,
+        )
+        db.add(user)
+        try:
+            db.commit()
+            db.refresh(user)
+        except IntegrityError:
+            db.rollback()
+            user = db.execute(
+                select(TeacherUser).where(TeacherUser.username == GUEST_USERNAME)
+            ).scalar_one()
+    token = create_access_token(user.id, user.username, user.role)
+    _set_session_cookie(response, token)
+    return {"access_token": token, "token_type": "bearer", "user": _serialize_user(user)}
 
 
 @app.get("/api/auth/me")

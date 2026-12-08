@@ -11,7 +11,7 @@ import {
   fetchAssignmentDetail,
   fetchAssignments,
   fetchCurrentUser,
-  loginTeacher,
+  guestTeacher,
   setUnauthorizedHandler,
 } from './client';
 
@@ -164,7 +164,7 @@ describe('api/client 401 全局回调 setUnauthorizedHandler', () => {
     setUnauthorizedHandler(cb);
     mockFetchResponse({ ok: false, status: 401, text: '{"detail":"用户名或密码错误"}' });
 
-    await expect(loginTeacher('a', 'b')).rejects.toThrow('用户名或密码错误');
+    await expect(guestTeacher()).rejects.toThrow('用户名或密码错误');
     expect(cb).not.toHaveBeenCalled();
   });
 

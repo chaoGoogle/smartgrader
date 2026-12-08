@@ -14,9 +14,7 @@ import {
   fetchCurrentUser,
   fetchReviewQueue,
   fetchSettings,
-  loginTeacher,
-  logoutTeacher,
-  registerTeacher,
+  guestTeacher,
   reverseRubricImage,
   saveSettings,
   setUnauthorizedHandler,
@@ -54,11 +52,6 @@ let uploadLogSeq = 0;
 export default function App(): React.ReactElement {
   const [authChecked, setAuthChecked] = useState<boolean>(false);
   const [currentUser, setCurrentUser] = useState<TeacherProfile | null>(null);
-  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
-  const [authUsername, setAuthUsername] = useState<string>('');
-  const [authDisplayName, setAuthDisplayName] = useState<string>('');
-  const [authPassword, setAuthPassword] = useState<string>('');
-  const [authError, setAuthError] = useState<string>('');
   const [page, setPage] = useState<PageId>('overview');
   const [assignments, setAssignments] = useState<AssignmentSummary[]>([]);
   const [activeId, setActiveId] = useState<number | null>(null);
@@ -110,10 +103,10 @@ export default function App(): React.ReactElement {
 
   /** 初始化拉取任务列表与飞桨引擎配置（需已登录）。 */
   const bootstrap = useCallback(async (preferredId?: number | null) => {
-    const me = await fetchCurrentUser();
+    let me = await fetchCurrentUser();
+    if (!me) me = (await guestTeacher()).user; // 免登录：无会话/会话过期直接建访客会话
     setCurrentUser(me);
     setAuthChecked(true);
-    if (!me) return;
     const [list, cfg] = await Promise.all([fetchAssignments(), fetchSettings()]);
     setAssignments(list);
     setRuntimeSettings(cfg);
@@ -127,11 +120,16 @@ export default function App(): React.ReactElement {
   useEffect(() => {
     setUnauthorizedHandler(() => {
       clearPrefetchCache();
-      setCurrentUser(null);
-      setStatusMsg('登录状态已过期，请重新登录');
+      // Cookie 过期：静默重建访客会话并重拉数据，不再落回登录页
+      void guestTeacher()
+        .then((res) => {
+          setCurrentUser(res.user);
+          void bootstrap();
+        })
+        .catch(() => setStatusMsg('重建访客会话失败'));
     });
     return () => setUnauthorizedHandler(null);
-  }, []);
+  }, [bootstrap]);
 
   useEffect(() => {
     bootstrap().catch((err) => {
@@ -139,57 +137,6 @@ export default function App(): React.ReactElement {
       setStatusMsg(`加载失败：${err.message}`);
     });
   }, [bootstrap]);
-
-  /** 提交教师登录或注册表单。 */
-  const handleAuthSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAuthError('');
-    setBusy(true);
-    try {
-      const res =
-        authMode === 'register'
-          ? await registerTeacher(authUsername, authDisplayName || authUsername, authPassword)
-          : await loginTeacher(authUsername, authPassword);
-      setCurrentUser(res.user);
-      setAuthPassword('');
-      await bootstrap();
-    } catch (err) {
-      setAuthError((err as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  /** 退出登录并清空内存状态。 */
-  const handleLogout = async () => {
-    try {
-      await logoutTeacher();
-    } catch (err) {
-      // 网络异常时保留登录态并提示，避免未处理的 Promise rejection
-      setStatusMsg(`退出登录失败：${(err as Error).message}`);
-      return;
-    }
-    clearPrefetchCache();
-    inflightAbortRef.current?.abort(); // 中止旧会话在途刷新，避免落地到重登录后的状态
-    setCurrentUser(null);
-    setPage('overview');
-    setAssignments([]);
-    setActiveId(null);
-    setDetail(null);
-    setReviewQueue([]);
-    setReviewIdx(0);
-    setReviewMode('paper');
-    setScoreEdits({});
-    setScoreDrafts({});
-    setChecklistEdits({});
-    setTeacherComment('');
-    setSelectedQuestionIdx(0);
-    setAnalytics(null);
-    setRuntimeSettings(null);
-    setNewOcrToken('');
-    setUploadLogs([]);
-    setStatusMsg('');
-  };
 
   const currentSub = reviewQueue[reviewIdx] ?? reviewQueue[0] ?? null;
 
@@ -312,10 +259,11 @@ export default function App(): React.ReactElement {
         });
       }
       await createSubmission(activeId, studentNoInput, studentNameInput, assetIds);
+      // 瘦身/秒传日志先行渲染：初评（LLM 实接）可能数十秒，不阻塞日志区等待链
+      setUploadLogs((prev) => [...newLogs, ...prev]);
       await triggerGrading(activeId);
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
-      setUploadLogs((prev) => [...newLogs, ...prev]);
       setStatusMsg(`已为 ${studentNameInput} 完成视觉无损上传与飞桨 PaddleOCR-VL 路由初评。`);
     } catch (err) {
       setStatusMsg(`上传或初评失败：${(err as Error).message}`);
@@ -381,75 +329,8 @@ export default function App(): React.ReactElement {
 
   if (!currentUser) {
     return (
-      <div className="grid min-h-screen place-items-center bg-slate-900 p-4">
-        <div className="w-full max-w-md rounded-2xl bg-white p-7 shadow-xl">
-          <div className="mb-5 flex items-center gap-3">
-            <div className="grid h-10 w-10 place-items-center rounded-xl bg-blue-600 text-lg font-extrabold text-white">阅</div>
-            <div>
-              <h1 className="text-base font-bold text-slate-900">阅卷助手 SmartGrader v2.3</h1>
-              <p className="text-xs text-slate-500">多教师租户隔离 · 飞桨 PaddleOCR-VL · 100% 强制人工复核</p>
-            </div>
-          </div>
-          <div className="mb-4 flex gap-2 rounded-lg bg-slate-100 p-1 text-xs font-semibold">
-            <button
-              type="button"
-              onClick={() => { setAuthMode('login'); setAuthError(''); }}
-              className={`flex-1 rounded-md py-1.5 ${authMode === 'login' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600'}`}
-            >
-              教师登录
-            </button>
-            <button
-              type="button"
-              onClick={() => { setAuthMode('register'); setAuthError(''); }}
-              className={`flex-1 rounded-md py-1.5 ${authMode === 'register' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600'}`}
-            >
-              注册账号（首位为管理员）
-            </button>
-          </div>
-          <form onSubmit={handleAuthSubmit} className="space-y-3 text-xs">
-            <div>
-              <label className="mb-1 block font-semibold text-slate-700">用户名（字母/数字/下划线/@/./-/+）</label>
-              <input
-                required
-                value={authUsername}
-                onChange={(e) => setAuthUsername(e.target.value)}
-                placeholder="例如：teacher_li"
-                className="w-full rounded-lg border border-slate-300 px-3 py-2"
-              />
-            </div>
-            {authMode === 'register' && (
-              <div>
-                <label className="mb-1 block font-semibold text-slate-700">教师姓名</label>
-                <input
-                  required
-                  value={authDisplayName}
-                  onChange={(e) => setAuthDisplayName(e.target.value)}
-                  placeholder="例如：李老师"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2"
-                />
-              </div>
-            )}
-            <div>
-              <label className="mb-1 block font-semibold text-slate-700">密码（至少 8 位）</label>
-              <input
-                required
-                type="password"
-                minLength={8}
-                value={authPassword}
-                onChange={(e) => setAuthPassword(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2"
-              />
-            </div>
-            {authError && <div className="rounded-lg bg-red-50 px-3 py-2 text-red-700">{authError}</div>}
-            <button
-              type="submit"
-              disabled={busy}
-              className="w-full rounded-lg bg-blue-600 py-2.5 text-sm font-bold text-white hover:bg-blue-700 disabled:opacity-50"
-            >
-              {authMode === 'register' ? '注册并进入工作台' : '登录工作台'}
-            </button>
-          </form>
-        </div>
+      <div className="grid min-h-screen place-items-center bg-slate-100 p-4 text-sm text-slate-500">
+        {statusMsg || '正在准备工作台…'}
       </div>
     );
   }
@@ -498,9 +379,6 @@ export default function App(): React.ReactElement {
             <div className="font-bold text-white">{currentUser.display_name}</div>
             <div className="text-[11px] text-slate-400">{currentUser.role === 'admin' ? '系统管理员' : '授课教师'}</div>
           </div>
-          <button onClick={handleLogout} className="rounded bg-slate-700 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-600">
-            退出
-          </button>
         </div>
         <div className="rounded-xl border border-blue-500/30 bg-slate-800/90 p-3 text-xs leading-relaxed text-slate-300">
           <div className="mb-1 font-bold text-blue-300">v2.3 诚实边界与硬约束</div>

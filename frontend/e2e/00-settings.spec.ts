@@ -12,22 +12,19 @@ const ADMIN_USER = 'e2e_settings_admin';
 test('设置页:管理员带空格地址保存后规范化回显;普通教师为只读视图', async ({ page }) => {
   await page.goto('/');
 
-  // 先尝试注册固定账号
-  await page.getByRole('button', { name: '注册账号（首位为管理员）' }).click();
-  await page.getByPlaceholder('例如：teacher_li').fill(ADMIN_USER);
-  await page.getByPlaceholder('例如：李老师').fill('E2E 设置');
-  await page.locator('input[type="password"]').fill(E2E_PASSWORD);
-  await page.getByRole('button', { name: '注册并进入工作台' }).click();
-
-  // 两种结局:注册成功直接进工作台,或 409 撞名后切登录页签复用同一密码
-  const conflict = page.getByText('该用户名已被注册');
-  const aside = page.locator('aside');
-  await expect(conflict.or(aside)).toBeVisible({ timeout: 10_000 });
-  if (await conflict.isVisible()) {
-    await page.getByRole('button', { name: '教师登录' }).click();
-    await page.getByRole('button', { name: '登录工作台' }).click();
-    await expect(aside).toBeVisible();
+  // 免登录 UI：固定账号走 API 注册/登录（409 撞名复用同一密码），reload 换会话
+  const reg = await page.request.post('/api/auth/register', {
+    data: { username: ADMIN_USER, display_name: 'E2E 设置', password: E2E_PASSWORD },
+  });
+  if (!reg.ok()) {
+    const login = await page.request.post('/api/auth/login', {
+      data: { username: ADMIN_USER, password: E2E_PASSWORD },
+    });
+    expect(login.ok()).toBeTruthy();
   }
+  await page.reload();
+  const aside = page.locator('aside');
+  await expect(aside).toBeVisible({ timeout: 10_000 });
 
   // 进入引擎设置页(设置内容依赖 runtimeSettings 加载,断言可见即自动等待)
   await aside.getByRole('button', { name: /引擎设置/ }).click();

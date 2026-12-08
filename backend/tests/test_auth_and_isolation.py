@@ -8,7 +8,7 @@ SmartGrader v2.2 多教师身份认证、密码学原语、防爆破限流与严
 5. 多教师租户隔离：教师 B 无法查看/修改/复核/终审/导出教师 A 的作业、提交及上传图片（全部 403）；
 6. 秒传去重 + 租户安全：教师 B 上传同图触发 SHA-256 秒传后，仅此时获得该图读取授权；
 7. 权限分层：普通教师可读脱敏配置，但 PUT /api/settings 与 POST /api/settings/test-ocr 均返回 403，仅管理员放行；
-8. HttpOnly Cookie 会话支持图片读取与 Excel 下载，POST /api/auth/logout 后立即失效。
+8. HttpOnly Cookie 会话支持图片读取与 Excel 下载；访客会话 POST /api/auth/guest 幂等复用。
 """
 
 import base64
@@ -75,6 +75,24 @@ def test_register_email_style_username_accepted(tmp_path: Path, monkeypatch) -> 
             json={"username": "3102663816@qq.com", "password": "StrongPassword123"},
         )
         assert login.status_code == 200, login.text
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_guest_session_idempotent_and_cookie(tmp_path: Path, monkeypatch) -> None:
+    """POST /api/auth/guest 幂等：首建默认教师、再调返回同一用户；Cookie 直通 /api/auth/me。"""
+    _setup_isolated_db(tmp_path, monkeypatch)
+    client = TestClient(app, raise_server_exceptions=False)
+    try:
+        first = client.post("/api/auth/guest")
+        second = client.post("/api/auth/guest")
+        assert first.status_code == 200 and second.status_code == 200
+        assert first.json()["user"]["id"] == second.json()["user"]["id"]
+        assert first.json()["user"]["username"] == "teacher"
+        assert first.json()["user"]["role"] == "admin"
+        me = client.get("/api/auth/me")
+        assert me.status_code == 200
+        assert me.json()["username"] == "teacher"
     finally:
         app.dependency_overrides.clear()
 
@@ -146,10 +164,11 @@ def test_unauthenticated_blocked_validation_and_bruteforce_rate_limit(tmp_path: 
         dup = anon.post("/api/auth/register", json={"username": "ADMIN_MAIN", "display_name": "重复", "password": "Password123"})
         assert dup.status_code == 409
 
-        # 退出登录后 Cookie 被清除，/api/auth/me 返回 401
+        # 访客会话幂等：复用默认教师（Cookie 失效由前端静默重建，UI 无退出按钮）
         assert anon.get("/api/auth/me").status_code == 200
-        assert anon.post("/api/auth/logout").status_code == 200
-        assert anon.get("/api/auth/me").status_code == 401
+        guest = anon.post("/api/auth/guest")
+        assert guest.status_code == 200
+        assert guest.json()["user"]["username"] == "teacher"
 
         # 连续 10 次错误密码触发防暴力破解限流 429
         for _ in range(10):

@@ -344,29 +344,7 @@ export async function fetchCurrentUser(): Promise<TeacherProfile | null> {
   return (await resp.json()) as TeacherProfile;
 }
 
-/** 注册教师账号（首位注册自动成为系统管理员）。 */
-export function registerTeacher(
-  username: string,
-  displayName: string,
-  password: string,
-): Promise<{ user: TeacherProfile }> {
-  return requestJson('/api/auth/register', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, display_name: displayName, password }),
-  });
-}
-
-/** 教师账号登录。 */
-export function loginTeacher(username: string, password: string): Promise<{ user: TeacherProfile }> {
-  return requestJson('/api/auth/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password }),
-  });
-}
-
-/** 退出教师登录态。 */
-export function logoutTeacher(): Promise<{ status: string }> {
-  return requestJson('/api/auth/logout', { method: 'POST' });
+/** 幂等访客会话：前端免登录/注册直进工作台（首进创建默认教师账号）。 */
+export function guestTeacher(): Promise<{ user: TeacherProfile }> {
+  return requestJson('/api/auth/guest', { method: 'POST' });
 }

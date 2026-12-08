@@ -13,22 +13,23 @@ export async function registerAndEnter(
 ): Promise<{ username: string; displayName: string }> {
   const username = `e2e_${tag}_${Date.now()}`;
   const displayName = `E2E ${tag}`;
-  await page.getByRole('button', { name: '注册账号（首位为管理员）' }).click();
-  await page.getByPlaceholder('例如：teacher_li').fill(username);
-  await page.getByPlaceholder('例如：李老师').fill(displayName);
-  await page.locator('input[type="password"]').fill(E2E_PASSWORD);
-  await page.getByRole('button', { name: '注册并进入工作台' }).click();
-  // 进入工作台的标志:左侧导航 aside 渲染(登录校验完成后才挂载)
+  // 免登录 UI 后改走 API 注册：响应 Cookie 写入同一 jar，reload 后即以新身份进工作台
+  const res = await page.request.post('/api/auth/register', {
+    data: { username, display_name: displayName, password: E2E_PASSWORD },
+  });
+  expect(res.ok()).toBeTruthy();
+  await page.reload();
   await expect(page.locator('aside')).toBeVisible();
   return { username, displayName };
 }
 
-/** 以既有账号登录进入工作台(先切到登录页签,兼容注册页签残留)。 */
+/** 以既有账号登录进入工作台（API 登录 + reload 换会话）。 */
 export async function loginAndEnter(page: Page, username: string): Promise<void> {
-  await page.getByRole('button', { name: '教师登录' }).click();
-  await page.getByPlaceholder('例如：teacher_li').fill(username);
-  await page.locator('input[type="password"]').fill(E2E_PASSWORD);
-  await page.getByRole('button', { name: '登录工作台' }).click();
+  const res = await page.request.post('/api/auth/login', {
+    data: { username, password: E2E_PASSWORD },
+  });
+  expect(res.ok()).toBeTruthy();
+  await page.reload();
   await expect(page.locator('aside')).toBeVisible();
 }
 
