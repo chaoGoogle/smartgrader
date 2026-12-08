@@ -23,6 +23,7 @@ from app.auth import login_rate_limiter
 from app.config import Settings, settings
 from app.database import Base, build_engine, get_db
 from app.main import app
+from conftest import seed_shell_submissions
 from app.models import ImageAsset, SubmissionQuestionGrade, TeacherUser
 from app.services.image_pipeline import _grant_asset_owner
 
@@ -122,6 +123,7 @@ def test_resubmit_clears_stale_ai_draft_fields(tmp_path: Path, monkeypatch):
     try:
         seed = client.post("/api/assignments/seed-408-demo").json()
         aid = seed["id"]
+        seed_shell_submissions(client, aid)
         sub = client.get(f"/api/assignments/{aid}/review-queue").json()["items"][0]
         # 初评后应存在非空草案字段
         assert sub["ai_draft_total"] > 0.0
@@ -225,6 +227,7 @@ def test_cropped_diagram_etag_304_revalidation(tmp_path: Path, monkeypatch):
     try:
         seed = client.post("/api/assignments/seed-408-demo").json()
         aid = seed["id"]
+        seed_shell_submissions(client, aid)
         queue = client.get(f"/api/assignments/{aid}/review-queue").json()
         grade_id = queue["items"][0]["question_grades"][0]["id"]
 

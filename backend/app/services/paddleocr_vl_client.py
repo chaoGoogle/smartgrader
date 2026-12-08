@@ -1,11 +1,11 @@
 """
-百度飞桨 PaddleOCR-VL（v1.6 / v1.8）官方服务化 HTTP API 异步客户端。
+OCR 转写服务（v1.6 / v1.8）服务化 HTTP API 异步客户端。
 
-严格遵循飞桨官方接口规范：
+严格遵循OCR接口规范：
 - 官方文档：https://www.paddleocr.ai/main/en/version3.x/pipeline_usage/PaddleOCR-VL.html
 - AI Studio 托管文档：https://ai.baidu.com/ai-doc/AISTUDIO/Tmx6zw0xv
 - 端点：POST /layout-parsing
-- 鉴权：自建服务默认无鉴权；百度 AI Studio 托管接口必须使用 `Authorization: token <TOKEN>`
+- 鉴权：自建服务默认无鉴权；托管服务接口必须使用 `Authorization: token <TOKEN>`
 - 重试边界：403/413/422/429 立即失败；500/502/503/504 与网络超时执行指数退避重试
 """
 
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import random
 import uuid
 from dataclasses import dataclass, field
@@ -21,16 +22,30 @@ from pathlib import Path
 from typing import Any, Optional
 
 import httpx
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
 from app.services.image_pipeline import _read_bytes_retry
 
+# 本地 OpenAI 兼容多模态模型（如 LM Studio mmpro / deepseek-ocr-2）逐行纯文本/Markdown OCR 提示词
+OPENAI_VISION_SYSTEM_PROMPT = (
+    "你是一个高精度的中文手写与印刷体 OCR 转写引擎。"
+    "请严格逐行识别图片中的全部文字、题号、公式、竖式二进制数字和标点。"
+    "只输出纯文本或简洁 Markdown，一行一行按原文版面顺序输出，不要添加任何开场白、总结、解释或点评。"
+    "若图片包含手绘电路图或示意图，在对应位置用简短单行标注图中的文字标签与连接关系。"
+)
+OPENAI_VISION_USER_PROMPT = (
+    "请对这张图片进行完整 OCR 识别，严格按纯文本或 Markdown 格式逐行输出结果（一行一行清晰呈现），"
+    "不要遗漏任何数字、符号或手写内容，不要输出多余说明。"
+)
+
 
 class DeploymentMode(str, Enum):
-    """飞桨 PaddleOCR-VL 接入模式。"""
+    """OCR 转写服务接入模式。"""
 
     SELF_HOSTED = "self_hosted"
     AI_STUDIO = "ai_studio"
+    OPENAI_VISION = "openai_vision"
     MOCK = "mock"
 
 
@@ -67,7 +82,7 @@ def _as_dict(value: Any) -> dict[str, Any]:
 
 
 class PaddleOCRVLError(Exception):
-    """PaddleOCR-VL 客户端基础异常。"""
+    """OCR 客户端基础异常。"""
 
     def __init__(
         self,
@@ -77,7 +92,7 @@ class PaddleOCRVLError(Exception):
         error_code: Optional[int] = None,
         log_id: Optional[str] = None,
     ) -> None:
-        """初始化飞桨接口异常并记录 HTTP 状态码、错误码与日志 ID。"""
+        """初始化OCR接口异常并记录 HTTP 状态码、错误码与日志 ID。"""
         super().__init__(message)
         self.http_status = http_status
         self.error_code = error_code
@@ -152,7 +167,7 @@ class LayoutParsingOptions:
     visualize: Optional[bool] = False
 
     def to_payload(self) -> dict[str, Any]:
-        """转换为飞桨官方驼峰命名 JSON 字典并过滤 None 字段。"""
+        """转换为OCR官方驼峰命名 JSON 字典并过滤 None 字段。"""
         raw = {
             "useDocOrientationClassify": self.use_doc_orientation_classify,
             "useDocUnwarping": self.use_doc_unwarping,
@@ -171,27 +186,45 @@ class LayoutParsingOptions:
 
 @dataclass(slots=True)
 class PaddleOCRVLConfig:
-    """PaddleOCR-VL 客户端连接与重试配置。"""
+    """OCR 客户端连接与重试配置。"""
 
     mode: DeploymentMode = DeploymentMode.SELF_HOSTED
     base_url: str = "http://localhost:8080"
     api_token: str = ""
+    model_name: str = "mmpro"
+    max_image_side: int = 1536
+    max_tokens: int = 2048
     timeout_seconds: float = 120.0
     max_retries: int = 2
     retry_backoff_base: float = 0.5
     extra_headers: dict[str, str] = field(default_factory=dict)
 
     def endpoint_url(self) -> str:
-        """构造规范化的 POST /layout-parsing 完整地址。"""
+        """构造规范化的 OCR 请求完整地址（支持 /layout-parsing 与 OpenAI /chat/completions）。"""
         # strip 防御：历史配置行可能持久化了带首尾空格的地址，httpx 会解析出 %20 前缀
         base = self.base_url.strip().rstrip("/")
+        if self.mode == DeploymentMode.OPENAI_VISION:
+            if base.endswith("/chat/completions"):
+                return base
+            return f"{base}/chat/completions"
         if base.endswith("/layout-parsing"):
             return base
         return f"{base}/layout-parsing"
 
+    def models_url(self) -> str:
+        """构造 OpenAI 兼容 /models 探测地址。"""
+        base = self.base_url.strip().rstrip("/")
+        if base.endswith("/chat/completions"):
+            base = base[: -len("/chat/completions")]
+        return f"{base}/models"
+
     def build_headers(self) -> dict[str, str]:
-        """构造符合官方规范的请求头（AI Studio 强制小写 token 前缀）。"""
+        """构造符合接口规范的请求头（AI Studio 强制小写 token 前缀，OpenAI 兼容 Bearer）。"""
         headers = {"Content-Type": "application/json", **self.extra_headers}
+        if self.mode == DeploymentMode.OPENAI_VISION:
+            if self.api_token.strip():
+                headers["Authorization"] = f"Bearer {self.api_token.strip()}"
+            return headers
         if self.mode == DeploymentMode.AI_STUDIO:
             token = self.api_token.strip()
             if not token:
@@ -204,7 +237,7 @@ class PaddleOCRVLConfig:
 
 
 class PaddleOCRVLClient:
-    """百度飞桨 PaddleOCR-VL 官方 API 异步客户端。"""
+    """OCR 转写服务 API 异步客户端。"""
 
     def __init__(
         self,
@@ -237,9 +270,11 @@ class PaddleOCRVLClient:
         *,
         hint_student_no: str = "",
     ) -> LayoutParsingResponse:
-        """将内存图像字节 Base64 编码后调用官方 POST /layout-parsing 接口。"""
+        """将内存图像字节编码后调用 OCR 接口（支持 Mock / OpenAI VLM / /layout-parsing）。"""
         if self.config.mode == DeploymentMode.MOCK:
             return self._build_mock_response(hint_student_no=hint_student_no)
+        if self.config.mode == DeploymentMode.OPENAI_VISION:
+            return await self._post_openai_vision_ocr(image_bytes)
 
         encoded = base64.b64encode(image_bytes).decode("ascii")
         payload: dict[str, Any] = {
@@ -249,6 +284,89 @@ class PaddleOCRVLClient:
         }
         return await self._post_layout_parsing(payload)
 
+    def _prepare_vision_jpeg_b64(self, image_bytes: bytes) -> tuple[str, int, int]:
+        """防 OOM 预处理：EXIF 旋正并缩放长边至 max_image_side 以下，转 JPEG Q88。"""
+        try:
+            with Image.open(io.BytesIO(image_bytes)) as raw:
+                img = ImageOps.exif_transpose(raw).convert("RGB")
+                w, h = img.size
+                long_edge = max(w, h)
+                if long_edge > self.config.max_image_side:
+                    scale = self.config.max_image_side / long_edge
+                    img = img.resize(
+                        (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                        Image.Resampling.LANCZOS,
+                    )
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=88, optimize=True)
+                return base64.b64encode(buf.getvalue()).decode("ascii"), img.width, img.height
+        except Exception:
+            # 非图像桩字节（如单测 fake bytes）直接透传 base64
+            return base64.b64encode(image_bytes).decode("ascii"), 0, 0
+
+    async def _post_openai_vision_ocr(self, image_bytes: bytes) -> LayoutParsingResponse:
+        """单图无历史上下文调用 OpenAI 兼容多模态模型，输出纯文本/Markdown 逐行 OCR。"""
+        b64, width, height = self._prepare_vision_jpeg_b64(image_bytes)
+        url = self.config.endpoint_url()
+        headers = self.config.build_headers()
+        payload: dict[str, Any] = {
+            "model": self.config.model_name or "mmpro",
+            "temperature": 0.0,
+            "max_tokens": self.config.max_tokens,
+            "messages": [
+                {"role": "system", "content": OPENAI_VISION_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": OPENAI_VISION_USER_PROMPT},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    ],
+                },
+            ],
+        }
+        active_client = self._external_client or self._managed_client
+        try:
+            if active_client is not None:
+                response = await active_client.post(url, json=payload, headers=headers)
+            else:
+                timeout = httpx.Timeout(self.config.timeout_seconds, connect=10.0)
+                async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+                    response = await client.post(url, json=payload, headers=headers)
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            raise PaddleOCRVLServerError(f"调用本地多模态 OCR 网络/超时异常: {exc}") from exc
+
+        if response.status_code != 200:
+            self._raise_for_status(response.status_code, response.text[:300], None)
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise PaddleOCRVLError(f"本地多模态 OCR 返回非 JSON：{response.text[:120]}") from exc
+
+        choices = data.get("choices") or []
+        raw_text = ""
+        if choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            raw_text = str(msg.get("content") or "").strip()
+
+        lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+        blocks = [
+            ParsingBlock(block_label="text", block_content=ln, block_id=idx, block_order=idx)
+            for idx, ln in enumerate(lines)
+        ]
+        page = LayoutParsingPage(
+            width=width,
+            height=height,
+            markdown_text="\n".join(lines),
+            parsing_res_list=blocks,
+        )
+        return LayoutParsingResponse(
+            log_id=str(data.get("id") or f"vlm-{uuid.uuid4().hex[:10]}"),
+            error_code=0,
+            error_msg="Success",
+            pages=[page],
+        )
+
     async def parse_image_file(
         self,
         image_path: str | Path,
@@ -256,30 +374,13 @@ class PaddleOCRVLClient:
         *,
         hint_student_no: str = "",
     ) -> LayoutParsingResponse:
-        """读取本地图片文件并调用 PaddleOCR-VL 解析接口。"""
+        """读取本地图片文件并调用 OCR 解析接口。"""
         # 复用派生图读取重试：同 sha 并发上传 os.replace 派生图时 Windows 瞬时 Errno 13 / WinError 5
         raw_bytes = _read_bytes_retry(Path(image_path))
         return await self.parse_image_bytes(raw_bytes, options=options, hint_student_no=hint_student_no)
 
-    async def parse_url(
-        self,
-        file_url: str,
-        file_type: FileType = FileType.IMAGE,
-        options: Optional[LayoutParsingOptions] = None,
-    ) -> LayoutParsingResponse:
-        """直接传递服务端可访问的图片/PDF URL 调用官方接口。"""
-        if self.config.mode == DeploymentMode.MOCK:
-            return self._build_mock_response()
-
-        payload: dict[str, Any] = {
-            "file": file_url,
-            "fileType": file_type.value,
-            **(options or LayoutParsingOptions()).to_payload(),
-        }
-        return await self._post_layout_parsing(payload)
-
     async def health_check(self) -> dict[str, Any]:
-        """探测飞桨服务地址连通性（Mock 模式下直接返回就绪状态）。"""
+        """探测OCR服务地址连通性（Mock 模式下直接返回就绪状态）。"""
         if self.config.mode == DeploymentMode.MOCK:
             return {
                 "ok": True,
@@ -288,24 +389,27 @@ class PaddleOCRVLClient:
                 "detail": "当前为离线 Mock 模式，可直接演示与测试完整 L1/L2/L3 流程",
             }
 
-        url = self.config.endpoint_url()
+        url = self.config.models_url() if self.config.mode == DeploymentMode.OPENAI_VISION else self.config.endpoint_url()
         try:
             async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
-                # 仅探测基础路径或 OPTIONS，不上传空文档消耗配额
-                resp = await client.options(url, headers=self.config.build_headers())
+                if self.config.mode == DeploymentMode.OPENAI_VISION:
+                    resp = await client.get(url, headers=self.config.build_headers())
+                else:
+                    # 仅探测基础路径或 OPTIONS，不上传空文档消耗配额
+                    resp = await client.options(url, headers=self.config.build_headers())
                 return {
                     "ok": resp.status_code < 500,
                     "mode": self.config.mode.value,
                     "endpoint": url,
                     "status_code": resp.status_code,
-                    "detail": "飞桨 PaddleOCR-VL 服务网络可达",
+                    "detail": "OCR 转写服务网络可达",
                 }
         except Exception as exc:
             return {
                 "ok": False,
                 "mode": self.config.mode.value,
                 "endpoint": url,
-                "detail": f"无法连接飞桨服务：{exc}",
+                "detail": f"无法连接OCR服务：{exc}",
             }
 
     async def _post_layout_parsing(self, payload: dict[str, Any]) -> LayoutParsingResponse:
@@ -329,7 +433,7 @@ class PaddleOCRVLClient:
                         data = response.json()
                     except ValueError as exc:  # JSONDecodeError 为 ValueError 子类：网关返回 HTML 错误页等
                         raise PaddleOCRVLError(
-                            f"飞桨返回非 JSON 响应体：{response.text[:120]}",
+                            f"OCR返回非 JSON 响应体：{response.text[:120]}",
                             http_status=200,
                             error_code=200,
                         ) from exc
@@ -338,7 +442,7 @@ class PaddleOCRVLClient:
                     if error_code != 0:
                         self._raise_for_status(
                             error_code,
-                            str(data.get("errorMsg", "PaddleOCR-VL 返回业务错误")),
+                            str(data.get("errorMsg", "OCR 返回业务错误")),
                             data.get("logId"),
                         )
                     return self._parse_official_response(data)
@@ -358,7 +462,7 @@ class PaddleOCRVLClient:
 
                 if response.status_code in (500, 502, 503, 504):
                     last_exc = PaddleOCRVLServerError(
-                        f"飞桨服务端错误 ({response.status_code}): {error_msg}",
+                        f"OCR服务端错误 ({response.status_code}): {error_msg}",
                         http_status=response.status_code,
                         error_code=response.status_code,
                         log_id=log_id,
@@ -377,13 +481,13 @@ class PaddleOCRVLClient:
             except (PaddleOCRVLAuthError, PaddleOCRVLPayloadTooLargeError, PaddleOCRVLValidationError, PaddleOCRVLQuotaExceededError):
                 raise
             except (httpx.TimeoutException, httpx.TransportError) as exc:
-                last_exc = PaddleOCRVLServerError(f"调用飞桨服务网络/超时异常: {exc}")
+                last_exc = PaddleOCRVLServerError(f"调用OCR服务网络/超时异常: {exc}")
                 if attempt < self.config.max_retries:
                     await self._sleep_backoff(attempt)
                     continue
                 raise last_exc from exc
 
-        raise last_exc or PaddleOCRVLError("调用飞桨 PaddleOCR-VL 服务失败")
+        raise last_exc or PaddleOCRVLError("调用 OCR 转写服务失败")
 
     async def _sleep_backoff(self, attempt: int) -> None:
         """执行带轻微抖动的指数退避等待。"""
@@ -393,7 +497,7 @@ class PaddleOCRVLClient:
 
     @staticmethod
     def _raise_for_status(status_code: int, error_msg: str, log_id: Optional[str]) -> None:
-        """根据飞桨官方错误码抛出对应的强类型异常。"""
+        """根据OCR官方错误码抛出对应的强类型异常。"""
         kwargs = {"http_status": status_code, "error_code": status_code, "log_id": log_id}
         if status_code == 403:
             raise PaddleOCRVLAuthError(f"鉴权失败 (403): {error_msg}", **kwargs)

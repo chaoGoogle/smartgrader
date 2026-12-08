@@ -81,7 +81,7 @@ def validate_outbound_url(raw_url: str, *, field_name: str = "URL") -> str:
     - 仅允许 http / https 协议，禁止内嵌 userinfo（user:pass@host）；
     - 去除域名尾部点后校验云元数据黑名单；
     - 拦截八进制/十六进制/整数/简写混淆 IP 与 IPv4-mapped IPv6（::ffff:169.254.169.254）；
-    - 放行本机 localhost/127.0.0.1 与校内局域网私有飞桨容器地址。
+    - 放行本机 localhost/127.0.0.1 与校内局域网私有OCR容器地址。
     """
     url = (raw_url or "").strip()
     parsed = urlparse(url)

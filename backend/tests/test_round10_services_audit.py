@@ -4,7 +4,7 @@ SmartGrader v2.2 第十轮 services 层「只报不修」收敛回归测试套�
 1. `_grade_l1_text` 对比维度矩阵由固定 5 分/维改为按题目 max_score 等比均分
    （20 分题仍 5 分/维、满分拿满；3/4 命中按 17/20 比例从宽；舍入到 1 位小数守卫）；
 2. excel_exporter 草案均分排除「未初评/缺分」提交（单元格 0 占位但不计分母，对齐 analytics）；
-3. `_run_one_ocr` / `grade_submission_pipeline` 缺图不再发 b"mock" 垃圾字节：
+3. `_run_one_ocr` 缺图不再发 b"mock" 垃圾字节：
    真实模式抛清晰 PaddleOCRVLError（按份隔离），Mock 模式回罐头响应；
 4. 多页设计结论：只批首页（前端复核台同样只渲染 pages[0]），
    题目↔block 按 idx 映射、块不足回落 full_text 不越界。

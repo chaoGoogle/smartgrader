@@ -28,8 +28,7 @@ test('设置页:管理员带空格地址保存后规范化回显;普通教师为
 
   // 进入引擎设置页(设置内容依赖 runtimeSettings 加载,断言可见即自动等待)
   await aside.getByRole('button', { name: /引擎设置/ }).click();
-  // 设置页唯一的无 type 属性输入框 = PaddleOCR-VL 服务地址(token 为 password、Mock 为 checkbox)
-  const urlInput = page.locator('input:not([type])');
+  const urlInput = page.locator('#ocr-base-url');
   await expect(urlInput).toBeVisible();
 
   const isAdmin = await aside.getByText('系统管理员').isVisible();
@@ -37,7 +36,7 @@ test('设置页:管理员带空格地址保存后规范化回显;普通教师为
     // 带首尾空格的地址 → 后端 validate_outbound_url strip 后持久化 → 受控输入框回显规范地址
     await urlInput.fill('  http://127.0.0.1:9000/layout-parsing  ');
     await page.getByRole('button', { name: '保存配置' }).click();
-    await expect(page.getByText('已保存飞桨 PaddleOCR-VL 与模型配置。')).toBeVisible();
+    await expect(page.getByText('已保存服务配置。')).toBeVisible();
     await expect(urlInput).toHaveValue('http://127.0.0.1:9000/layout-parsing');
   } else {
     // 普通教师:只读横幅 + 保存按钮禁用

@@ -158,6 +158,48 @@ def test_403_and_422_fail_fast_without_retry():
         assert calls["count"] == 1
 
 
+def test_openai_vision_mode_resizes_and_parses_line_by_line():
+    """验证 OpenAI 兼容多模态 OCR 模式：单图无历史上下文、带纯文本/Markdown 逐行提示词、按行拆分解析块。"""
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-ocr-1",
+                "choices": [{"message": {"content": "3.17 [x·y]原 = 1.10001111\nX·Y = -0.10001111"}}],
+            },
+        )
+
+    async def _run():
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as http_client:
+            client = PaddleOCRVLClient(
+                PaddleOCRVLConfig(
+                    mode=DeploymentMode.OPENAI_VISION,
+                    base_url="http://localhost:1234/v1",
+                    model_name="mmpro",
+                ),
+                http_client=http_client,
+            )
+            return await client.parse_image_bytes(b"fake-jpg")
+
+    res = asyncio.run(_run())
+    assert captured["url"] == "http://localhost:1234/v1/chat/completions"
+    assert captured["body"]["model"] == "mmpro"
+    assert captured["body"]["temperature"] == 0.0
+    assert len(captured["body"]["messages"]) == 2
+    assert "Markdown" in captured["body"]["messages"][0]["content"]
+    assert res.pages[0].markdown_text == "3.17 [x·y]原 = 1.10001111\nX·Y = -0.10001111"
+    assert [b.block_content for b in res.pages[0].parsing_res_list] == [
+        "3.17 [x·y]原 = 1.10001111",
+        "X·Y = -0.10001111",
+    ]
+
+
+
 def test_mock_mode_returns_408_structured_blocks():
     """验证离线 Mock 模式返回标准 4 块 408 计组解析结构。"""
     client = PaddleOCRVLClient(PaddleOCRVLConfig(mode=DeploymentMode.MOCK))

@@ -7,12 +7,19 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  createAssignment,
+  createQuestion,
   createSubmission,
+  deleteAssignment,
+  deleteQuestion,
+  deleteSubmission,
   fetchAssignmentDetail,
   fetchAssignments,
   fetchCurrentUser,
   guestTeacher,
   setUnauthorizedHandler,
+  testLlmConnection,
+  updateAssignment,
 } from './client';
 
 /** 构造 fetch 桩响应：requestJson 读取 ok/status/text()/json()。 */
@@ -113,6 +120,54 @@ describe('api/client requestJson 与端点封装', () => {
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/assignments/9',
       expect.objectContaining({ signal: controller.signal }),
+    );
+  });
+
+  it('新增 CRUD 与 testLlmConnection 端点请求方法与路径正确', async () => {
+    const fetchMock = mockFetchResponse({ json: { id: 1 } });
+    await createAssignment({ title: '新作业', course_name: '计组', total_score: 100 });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/assignments',
+      expect.objectContaining({ method: 'POST' }),
+    );
+
+    await updateAssignment(1, { title: '改名' });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/assignments/1',
+      expect.objectContaining({ method: 'PATCH' }),
+    );
+
+    mockFetchResponse({ status: 204 });
+    await expect(deleteAssignment(1)).resolves.toBeUndefined();
+
+    const qMock = mockFetchResponse({ json: { id: 2 } });
+    await createQuestion(1, {
+      order_index: 1,
+      question_no: '第1题',
+      title: '简答',
+      capability_tier: 'L1_TEXT',
+      max_score: 20,
+      reference_image_id: null,
+      diagram_as_scoring_point: false,
+      verifier_plugin: null,
+      verifier_params_json: {},
+      checklist_items_json: [],
+      custom_prompt: '',
+    });
+    expect(qMock).toHaveBeenLastCalledWith(
+      '/api/assignments/1/questions',
+      expect.objectContaining({ method: 'POST' }),
+    );
+
+    mockFetchResponse({ status: 204 });
+    await expect(deleteQuestion(2)).resolves.toBeUndefined();
+    await expect(deleteSubmission(3)).resolves.toBeUndefined();
+
+    const llmMock = mockFetchResponse({ json: { ok: true, endpoint: '/v1', detail: 'ok' } });
+    await testLlmConnection();
+    expect(llmMock).toHaveBeenLastCalledWith(
+      '/api/settings/test-llm',
+      expect.objectContaining({ method: 'POST' }),
     );
   });
 });

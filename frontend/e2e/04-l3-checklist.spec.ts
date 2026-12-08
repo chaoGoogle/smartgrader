@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { registerAndEnter } from './helpers';
+import { registerAndEnter, seedShellSubmissions } from './helpers';
 
 /**
  * L3 清单联动:切到画图题视图 → 勾选全部核查项 → 「本题得分」重算为 min(满分, 总分)
@@ -9,12 +9,13 @@ import { registerAndEnter } from './helpers';
 test('L3 核查清单:勾选全量重算 min(满分,总分),取消回落 0', async ({ page }) => {
   await page.goto('/');
   await registerAndEnter(page, 'l3');
-  await page.getByRole('button', { name: '+ 生成 408 示例任务' }).click();
-  await expect(page.getByText(/四题示例任务/)).toBeVisible();
-  await page.getByRole('button', { name: '进入全量人工复核台' }).click();
+  await page.getByRole('button', { name: '导入 408 示例' }).first().click();
+  await expect(page.getByText(/已导入《计算机组成原理》/)).toBeVisible();
+  await seedShellSubmissions(page);
+  await page.getByRole('button', { name: /进入人工复核/ }).click();
 
   // 切到 L3 画图题双图对照视图
-  await page.getByRole('button', { name: /L3 画图题：双图对照清单快批/ }).click();
+  await page.getByRole('button', { name: '画图题对照' }).click();
   const scoreEl = page.getByText(/本题得分/);
   await expect(scoreEl).toBeVisible();
 

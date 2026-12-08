@@ -17,7 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -47,6 +47,7 @@ from app.models import (
 )
 from app.schemas import (
     AssignmentCreate,
+    AssignmentUpdate,
     LoginRequest,
     QuestionCreate,
     RegisterRequest,
@@ -66,7 +67,6 @@ from app.services.grading_engine import (
     build_llm_client_from_settings,
     build_ocr_client_from_settings,
     grade_assignment_concurrently,
-    grade_submission_pipeline,
     reverse_engineer_rubric_from_tier,
 )
 from app.services.image_pipeline import ingest_image_async
@@ -92,7 +92,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins_list,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
 )
 
@@ -473,7 +473,7 @@ def get_system_settings(
     db: Session = Depends(get_db),
     _current_user: TeacherUser = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """读取当前飞桨 PaddleOCR-VL 产线、大模型与图像瘦身配置（密钥字段已脱敏）。"""
+    """读取当前 OCR 转写服务产线、大模型与图像瘦身配置（密钥字段已脱敏）。"""
     return _load_runtime_settings(db, include_secrets=False)
 
 
@@ -483,13 +483,13 @@ def update_system_settings(
     db: Session = Depends(get_db),
     _admin: TeacherUser = Depends(require_admin_user),
 ) -> dict[str, Any]:
-    """仅管理员可保存飞桨产线与大模型接口配置（校验 SSRF、保护已有密钥且强制门禁不可关闭）。"""
+    """仅管理员可保存OCR产线与大模型接口配置（校验 SSRF、保护已有密钥且强制门禁不可关闭）。"""
     current_full = _load_runtime_settings(db, include_secrets=True)
     data = payload.model_dump()
     # 校验 SSRF 并把去空白后的规范地址写回 data：带首尾空格的 URL 若原样持久化，
     # httpx 解析时会抛出 InvalidURL，导致测连通与整班批改全部失败
     data["paddleocr_vl_base_url"] = validate_outbound_url(
-        data["paddleocr_vl_base_url"], field_name="飞桨 OCR 服务地址"
+        data["paddleocr_vl_base_url"], field_name="OCR 服务地址"
     )
     data["llm_api_base_url"] = validate_outbound_url(
         data["llm_api_base_url"], field_name="语义大模型接口地址"
@@ -514,9 +514,9 @@ async def test_ocr_connection(
     db: Session = Depends(get_db),
     _admin: TeacherUser = Depends(require_admin_user),
 ) -> dict[str, Any]:
-    """仅管理员可测试当前配置的飞桨 PaddleOCR-VL 官方 /layout-parsing 服务连通性。"""
+    """仅管理员可测试当前配置的 OCR 转写服务 /layout-parsing 连通性。"""
     cfg = _load_runtime_settings(db, include_secrets=True)
-    validate_outbound_url(str(cfg["paddleocr_vl_base_url"]), field_name="飞桨 OCR 服务地址")
+    validate_outbound_url(str(cfg["paddleocr_vl_base_url"]), field_name="OCR 服务地址")
     client = build_ocr_client_from_settings(cfg)
     return await client.health_check()
 
@@ -577,22 +577,16 @@ def create_assignment(
 
 
 @app.post("/api/assignments/seed-408-demo")
-async def seed_408_demo_assignment(
+def seed_408_demo_assignment(
     db: Session = Depends(get_db),
     current_user: TeacherUser = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """一键初始化归属当前教师的《计算机组成原理》(408) 完整示例任务。"""
+    """一键生成归属当前教师的《计算机组成原理》(408) 示例任务骨架（题目+采分预置，无学生/提交）。"""
     assignment = Assignment(
         owner_id=current_user.id,
         title="计组期中手写大题（第 2–5 章）",
         course_name="计算机组成原理 (408)",
         total_score=100.0,
-        roster_json=[
-            {"student_no": "202601", "student_name": "张小明"},
-            {"student_no": "202629", "student_name": "王雨桐"},
-            {"student_no": "202603", "student_name": "周明轩"},
-            {"student_no": "202619", "student_name": "刘宇航", "note": "尚未提交"},
-        ],
     )
     db.add(assignment)
     db.flush()
@@ -603,7 +597,6 @@ async def seed_408_demo_assignment(
         (3, "第 3 题（原码乘）", "原码一位乘双栏竖式", CapabilityTier.L2_BINARY_VERTICAL.value, 30.0),
         (4, "第 4 题（图 3.13）", "字位同时扩展及 CPU 连接图", CapabilityTier.L3_CIRCUIT_DRAWING.value, 25.0),
     ]
-    questions: list[AssignmentQuestion] = []
     for idx, qno, title, tier, score in presets:
         draft = reverse_engineer_rubric_from_tier(tier)
         q = AssignmentQuestion(
@@ -619,19 +612,47 @@ async def seed_408_demo_assignment(
             checklist_items_json=draft["checklist_items"],
         )
         db.add(q)
-        questions.append(q)
-    db.flush()
-
-    runtime_cfg = _load_runtime_settings(db, include_secrets=True)
-    for sno, sname in [("202601", "张小明"), ("202629", "王雨桐")]:
-        sub = Submission(assignment_id=assignment.id, student_no=sno, student_name=sname)
-        db.add(sub)
-        db.flush()
-        await grade_submission_pipeline(db, sub, questions, runtime_cfg=runtime_cfg)
+    db.commit()
 
     loaded = _load_assignment_eager(db, assignment.id)
     assert loaded is not None
     return _serialize_assignment_summary(loaded)
+
+
+@app.patch("/api/assignments/{assignment_id}")
+def update_assignment(
+    assignment_id: int,
+    payload: AssignmentUpdate,
+    db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """部分更新作业批改任务基础信息与花名册（校验归属权限）。"""
+    assignment = _require_owned_assignment(db, assignment_id, current_user)
+    if payload.title is not None:
+        assignment.title = payload.title
+    if payload.course_name is not None:
+        assignment.course_name = payload.course_name
+    if payload.total_score is not None:
+        assignment.total_score = payload.total_score
+    if payload.roster_json is not None:
+        assignment.roster_json = [r.model_dump() for r in payload.roster_json]
+    db.commit()
+    loaded = _load_assignment_eager(db, assignment_id)
+    assert loaded is not None
+    return _serialize_assignment_summary(loaded)
+
+
+@app.delete("/api/assignments/{assignment_id}")
+def delete_assignment(
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """删除作业批改任务并级联清理题目、提交与单题成绩（校验归属权限）。"""
+    assignment = _require_owned_assignment(db, assignment_id, current_user)
+    db.delete(assignment)
+    db.commit()
+    return {"ok": True, "deleted_id": assignment_id}
 
 
 @app.get("/api/assignments/{assignment_id}")
@@ -694,6 +715,23 @@ def update_question(
     return _serialize_question(q)
 
 
+@app.delete("/api/questions/{question_id}")
+def delete_question(
+    question_id: int,
+    db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """删除单题评价标准并级联清理关联的单题批改明细（校验归属权限）。"""
+    q = db.get(AssignmentQuestion, question_id)
+    if q is None:
+        raise HTTPException(status_code=404, detail="未找到指定题目")
+    _require_owned_assignment(db, q.assignment_id, current_user)
+    db.execute(delete(SubmissionQuestionGrade).where(SubmissionQuestionGrade.question_id == question_id))
+    db.delete(q)
+    db.commit()
+    return {"ok": True, "deleted_id": question_id}
+
+
 @app.post("/api/questions/reverse-rubric")
 async def reverse_rubric_from_image(
     capability_tier: str = Form(...),
@@ -701,7 +739,7 @@ async def reverse_rubric_from_image(
     db: Session = Depends(get_db),
     current_user: TeacherUser = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """上传教材/PPT 标准参考图，由飞桨解析并反推核查清单草案。"""
+    """上传教材/PPT 标准参考图，由OCR解析并反推核查清单草案。"""
     if capability_tier not in {t.value for t in CapabilityTier}:
         raise HTTPException(status_code=400, detail=f"非法能力分级枚举：{capability_tier}")
     raw = await read_validated_upload(file, settings.max_upload_bytes)
@@ -716,7 +754,7 @@ async def reverse_rubric_from_image(
     try:
         ocr_res = await client.parse_image_file(ingest.asset.ocr_path)
     except PaddleOCRVLError as exc:
-        raise HTTPException(status_code=502, detail=f"飞桨 PaddleOCR-VL 解析失败：{exc}") from exc
+        raise HTTPException(status_code=502, detail=f"OCR 转写服务解析失败：{exc}") from exc
     text = ocr_res.pages[0].markdown_text if ocr_res.pages else ""
     draft = reverse_engineer_rubric_from_tier(capability_tier, ocr_text=text)
     return {
@@ -878,6 +916,22 @@ def create_submission(
     return _serialize_submission_detail(sub)
 
 
+@app.delete("/api/submissions/{submission_id}")
+def delete_submission(
+    submission_id: int,
+    db: Session = Depends(get_db),
+    current_user: TeacherUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """删除学生单次作业提交记录并级联清理其单题批改明细（校验归属权限）。"""
+    sub = db.get(Submission, submission_id)
+    if sub is None:
+        raise HTTPException(status_code=404, detail="未找到指定学生提交记录")
+    _require_owned_assignment(db, sub.assignment_id, current_user)
+    db.delete(sub)
+    db.commit()
+    return {"ok": True, "deleted_id": submission_id}
+
+
 @app.post("/api/assignments/{assignment_id}/grade")
 async def run_assignment_grading(
     assignment_id: int,
@@ -895,7 +949,7 @@ async def run_assignment_grading(
             db, assignment.submissions, assignment.questions, runtime_cfg=runtime_cfg
         )
     except PaddleOCRVLError as exc:
-        raise HTTPException(status_code=502, detail=f"飞桨 PaddleOCR-VL 批改服务调用失败：{exc}") from exc
+        raise HTTPException(status_code=502, detail=f"OCR 转写服务批改调用失败：{exc}") from exc
 
     refreshed = _load_assignment_eager(db, assignment_id)
     assert refreshed is not None

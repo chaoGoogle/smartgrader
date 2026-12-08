@@ -37,3 +37,32 @@ export async function loginAndEnter(page: Page, username: string): Promise<void>
 export function navButton(page: Page, name: RegExp): Locator {
   return page.locator('aside').getByRole('button', { name });
 }
+
+/**
+ * 为已导入的空壳示例任务补建两份学生提交并触发初评，随后刷新页面以载入最新队列。
+ * 与后端 tests/conftest.py 的 seed_shell_submissions 保持一致。
+ */
+export async function seedShellSubmissions(
+  page: Page,
+  students: Array<[string, string]> = [
+    ['202601', '张小明'],
+    ['202629', '王雨桐'],
+  ],
+): Promise<number> {
+  const listRes = await page.request.get('/api/assignments');
+  expect(listRes.ok()).toBeTruthy();
+  const list = (await listRes.json()) as Array<{ id: number }>;
+  expect(list.length).toBeGreaterThan(0);
+  const aid = list[0].id;
+  for (const [student_no, student_name] of students) {
+    const subRes = await page.request.post(`/api/assignments/${aid}/submissions`, {
+      data: { student_no, student_name },
+    });
+    expect(subRes.ok()).toBeTruthy();
+  }
+  const gradeRes = await page.request.post(`/api/assignments/${aid}/grade`);
+  expect(gradeRes.ok()).toBeTruthy();
+  await page.reload();
+  await expect(page.locator('aside')).toBeVisible();
+  return aid;
+}

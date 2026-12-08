@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { registerAndEnter } from './helpers';
+import { registerAndEnter, seedShellSubmissions } from './helpers';
 
 /**
  * seed 408 示例 → 进入复核:一键示例任务出现在列表顶部(id desc)
@@ -9,16 +9,19 @@ test('seed 408 示例 → 复核队列渲染 → 队列项切换学生', async (
   await page.goto('/');
   await registerAndEnter(page, 'seed');
 
-  // 一键示例:状态提示 + 新任务置顶(列表按 id desc,首行即本任务)
-  await page.getByRole('button', { name: '+ 生成 408 示例任务' }).click();
-  await expect(page.getByText(/已生成《计算机组成原理》/)).toBeVisible();
+  // 导入示例:状态提示 + 新任务置顶(列表按 id desc,首行即本任务)
+  await page.getByRole('button', { name: '导入 408 示例' }).first().click();
+  await expect(page.getByText(/已导入《计算机组成原理》/)).toBeVisible();
   const title = '计组期中手写大题（第 2–5 章）';
   await expect(page.locator('tbody tr').first()).toContainText(title);
 
-  // 进入全量人工复核台(seed 后 activeId 已切到新任务,顶栏按钮直达)
-  await page.getByRole('button', { name: '进入全量人工复核台' }).click();
-  await expect(page.getByRole('heading', { name: '全量人工复核台' })).toBeVisible();
-  await expect(page.getByText('复核队列（疑难置顶）')).toBeVisible();
+  // 补建两份学生提交并初评（seed 仅建任务骨架，不含假学生）
+  await seedShellSubmissions(page);
+
+  // 进入人工复核
+  await page.getByRole('button', { name: /进入人工复核/ }).click();
+  await expect(page.getByRole('heading', { name: '人工复核' })).toBeVisible();
+  await expect(page.getByText(/复核队列/)).toBeVisible();
 
   // seed 自带两份提交:张小明(202601)与王雨桐(202629)
   const zhang = page.getByRole('button', { name: /张小明/ });

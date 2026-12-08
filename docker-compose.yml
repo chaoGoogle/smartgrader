@@ -16,7 +16,7 @@ services:
       - ./data:/app/data
     restart: unless-stopped
 
-  # 可选：接入百度飞桨官方 PaddleOCR-VL-1.6/1.8 GPU 服务化容器（需本机 NVIDIA GPU）
+  # 可选：接入官方 OCR 转写服务 GPU 容器（需本机 NVIDIA GPU）
   # 启动方式：参考官方 deploy/paddleocr_vl_docker/hps 或使用 --profile paddle-gpu
   paddleocr-vl-api:
     image: ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-vl:paddleocr3.8-nvidia-gpu

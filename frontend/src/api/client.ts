@@ -24,6 +24,28 @@ export interface AssignmentSummary {
   can_publish_official: boolean;
 }
 
+export interface ChecklistItemDraft {
+  id: string;
+  label: string;
+  desc: string;
+  points: number;
+  mode: string;
+}
+
+export interface QuestionPayload {
+  order_index: number;
+  question_no: string;
+  title: string;
+  capability_tier: string;
+  max_score: number;
+  reference_image_id: number | null;
+  diagram_as_scoring_point: boolean;
+  verifier_plugin: string | null;
+  verifier_params_json: Record<string, unknown>;
+  checklist_items_json: ChecklistItemDraft[];
+  custom_prompt: string;
+}
+
 export interface QuestionItem {
   id: number;
   assignment_id: number;
@@ -37,8 +59,31 @@ export interface QuestionItem {
   diagram_as_scoring_point: boolean;
   verifier_plugin: string | null;
   verifier_params_json: Record<string, unknown>;
-  checklist_items_json: Array<{ id: string; label: string; desc: string; points: number; mode: string }>;
+  checklist_items_json: ChecklistItemDraft[];
   custom_prompt: string;
+}
+
+export interface AnalyticsResponse {
+  summary: AssignmentSummary;
+  confirmed_avg_score: number;
+  question_stats: Array<{
+    question_id: number;
+    question_no: string;
+    title: string;
+    capability_tier: string;
+    max_score: number;
+    avg_score: number;
+    score_rate_pct: number;
+    advice: string;
+  }>;
+  student_rows: Array<{
+    submission_id: number;
+    student_no: string;
+    student_name: string;
+    ai_draft_total: number;
+    final_total: number | null;
+    review_status: string;
+  }>;
 }
 
 export interface AssignmentDetail extends AssignmentSummary {
@@ -161,6 +206,9 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(message);
   }
+  if (resp.status === 204) {
+    return undefined as T;
+  }
   return resp.json() as Promise<T>;
 }
 
@@ -177,7 +225,43 @@ export function fetchAssignments(signal?: AbortSignal): Promise<AssignmentSummar
   return requestJson('/api/assignments', { signal });
 }
 
-/** 一键创建《计算机组成原理》(408) 示例任务并完成 L1/L2/L3 初评。 */
+/** 新建作业任务。 */
+export function createAssignment(payload: {
+  title: string;
+  course_name?: string;
+  total_score?: number;
+  roster_json?: Array<{ student_no: string; student_name: string; note?: string }>;
+}): Promise<AssignmentSummary> {
+  return requestJson('/api/assignments', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+/** 更新作业任务基础信息。 */
+export function updateAssignment(
+  assignmentId: number,
+  payload: {
+    title?: string;
+    course_name?: string;
+    total_score?: number;
+    roster_json?: Array<{ student_no: string; student_name: string; note?: string }>;
+  },
+): Promise<AssignmentSummary> {
+  return requestJson(`/api/assignments/${assignmentId}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+/** 删除指定作业任务。 */
+export function deleteAssignment(assignmentId: number): Promise<void> {
+  return requestJson(`/api/assignments/${assignmentId}`, { method: 'DELETE' });
+}
+
+/** 导入《计算机组成原理》(408) 示例任务。 */
 export function seed408Demo(): Promise<AssignmentSummary> {
   return requestJson('/api/assignments/seed-408-demo', { method: 'POST' });
 }
@@ -227,7 +311,12 @@ export function createSubmission(
   });
 }
 
-/** 触发整班作业的飞桨 PaddleOCR-VL 路由初评。 */
+/** 删除学生提交记录。 */
+export function deleteSubmission(submissionId: number): Promise<void> {
+  return requestJson(`/api/submissions/${submissionId}`, { method: 'DELETE' });
+}
+
+/** 触发整班作业初评。 */
 export function triggerGrading(assignmentId: number): Promise<{ processed_count: number; summary: AssignmentSummary }> {
   return requestJson(`/api/assignments/${assignmentId}/grade`, { method: 'POST' });
 }
@@ -268,23 +357,17 @@ export async function reverseRubricImage(
   return requestJson('/api/questions/reverse-rubric', { method: 'POST', body: fd });
 }
 
+/** 新增单题评价标准。 */
+export function createQuestion(assignmentId: number, payload: QuestionPayload): Promise<QuestionItem> {
+  return requestJson(`/api/assignments/${assignmentId}/questions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
 /** 持久化更新单题标准参考图、能力分级与核查清单。 */
-export function updateQuestion(
-  questionId: number,
-  payload: {
-    order_index: number;
-    question_no: string;
-    title: string;
-    capability_tier: string;
-    max_score: number;
-    reference_image_id: number | null;
-    diagram_as_scoring_point: boolean;
-    verifier_plugin: string | null;
-    verifier_params_json: Record<string, unknown>;
-    checklist_items_json: Array<{ id: string; label: string; desc: string; points: number; mode: string }>;
-    custom_prompt: string;
-  },
-): Promise<QuestionItem> {
+export function updateQuestion(questionId: number, payload: QuestionPayload): Promise<QuestionItem> {
   return requestJson(`/api/questions/${questionId}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
@@ -292,33 +375,17 @@ export function updateQuestion(
   });
 }
 
-/** 获取学情诊断数据与签发门禁状态。 */
-export function fetchAnalytics(assignmentId: number, signal?: AbortSignal): Promise<{
-  summary: AssignmentSummary;
-  confirmed_avg_score: number;
-  question_stats: Array<{
-    question_id: number;
-    question_no: string;
-    title: string;
-    capability_tier: string;
-    max_score: number;
-    avg_score: number;
-    score_rate_pct: number;
-    advice: string;
-  }>;
-  student_rows: Array<{
-    submission_id: number;
-    student_no: string;
-    student_name: string;
-    ai_draft_total: number;
-    final_total: number | null;
-    review_status: string;
-  }>;
-}> {
+/** 删除指定题目。 */
+export function deleteQuestion(questionId: number): Promise<void> {
+  return requestJson(`/api/questions/${questionId}`, { method: 'DELETE' });
+}
+
+/** 获取学情统计数据与导出状态。 */
+export function fetchAnalytics(assignmentId: number, signal?: AbortSignal): Promise<AnalyticsResponse> {
   return requestJson(`/api/assignments/${assignmentId}/analytics`, { signal });
 }
 
-/** 读取与更新飞桨 PaddleOCR-VL 产线及大模型设置。 */
+/** 读取与更新OCR 转写服务 产线及大模型设置。 */
 export function fetchSettings(): Promise<RuntimeSettings> {
   return requestJson('/api/settings');
 }
@@ -331,9 +398,14 @@ export function saveSettings(payload: Partial<RuntimeSettings>): Promise<Runtime
   });
 }
 
-/** 测试飞桨 PaddleOCR-VL 官方接口连通性。 */
+/** 测试 OCR 服务接口连通性。 */
 export function testOcrConnection(): Promise<{ ok: boolean; endpoint: string; detail: string }> {
   return requestJson('/api/settings/test-ocr', { method: 'POST' });
+}
+
+/** 测试语义大模型（LLM）接口连通性。 */
+export function testLlmConnection(): Promise<{ ok: boolean; endpoint: string; detail: string }> {
+  return requestJson('/api/settings/test-llm', { method: 'POST' });
 }
 
 /** 查询当前登录教师身份（未登录时返回 null）。 */

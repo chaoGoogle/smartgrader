@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
+from conftest import seed_shell_submissions
 
 from app.auth import login_rate_limiter, verify_password
 from app.config import settings
@@ -120,6 +121,7 @@ def test_teacher_adjusted_flag_reset_when_reconfirmed_with_draft_score(tmp_path:
     try:
         seed = client.post("/api/assignments/seed-408-demo").json()
         aid = seed["id"]
+        seed_shell_submissions(client, aid)
         sub = client.get(f"/api/assignments/{aid}/review-queue").json()["items"][0]
         g0 = sub["question_grades"][0]
         qid, draft = g0["question_id"], g0["ai_draft_score"]
@@ -317,6 +319,7 @@ def test_confirm_unknown_question_id_skipped_cleanly(tmp_path: Path, monkeypatch
     try:
         seed = client.post("/api/assignments/seed-408-demo").json()
         aid = seed["id"]
+        seed_shell_submissions(client, aid)
         sub = client.get(f"/api/assignments/{aid}/review-queue").json()["items"][0]
         drafts = {g["question_id"]: g["ai_draft_score"] for g in sub["question_grades"]}
         expect_total = round(sum(drafts.values()), 1)

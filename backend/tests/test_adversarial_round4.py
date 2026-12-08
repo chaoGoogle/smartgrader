@@ -23,6 +23,7 @@ from app.database import Base, build_engine, get_db
 from app.main import app
 from app.models import Assignment, AssignmentQuestion, CapabilityTier, Submission
 from app.services.grading_engine import grade_assignment_concurrently
+from conftest import seed_shell_submissions
 from app.services.paddleocr_vl_client import DeploymentMode, PaddleOCRVLClient, PaddleOCRVLConfig
 
 
@@ -88,6 +89,7 @@ def test_corrupt_image_score_overflow_and_invalid_enums_rejected_cleanly(tmp_pat
         # 2. 初始化 408 示例并测试越界分数 / 非法枚举 / 悬空图片 ID
         seed = client.post("/api/assignments/seed-408-demo").json()
         aid = seed["id"]
+        seed_shell_submissions(client, aid)
 
         bad_tier = client.post(
             f"/api/assignments/{aid}/questions",

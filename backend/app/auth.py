@@ -207,5 +207,5 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> Teacher
 def require_admin_user(current_user: TeacherUser = Depends(get_current_user)) -> TeacherUser:
     """FastAPI 管理员权限依赖：限制全局引擎与密钥配置仅管理员可修改。"""
     if current_user.role != "admin":
-        raise HTTPException(status_code=403, detail="仅系统管理员可修改全局飞桨与大模型引擎配置")
+        raise HTTPException(status_code=403, detail="仅系统管理员可修改全局OCR与大模型引擎配置")
     return current_user

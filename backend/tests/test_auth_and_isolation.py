@@ -19,6 +19,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 from sqlalchemy.orm import sessionmaker
+from conftest import seed_shell_submissions
 
 from app.auth import (
     create_access_token,
@@ -213,6 +214,7 @@ def test_multi_teacher_tenant_isolation_and_image_idor_protection(tmp_path: Path
         # 2. 教师 A 创建示例任务并上传私有手写照片
         seed_a = teacher_a.post("/api/assignments/seed-408-demo").json()
         aid_a = seed_a["id"]
+        seed_shell_submissions(teacher_a, aid_a)
         detail_a = teacher_a.get(f"/api/assignments/{aid_a}").json()
         qid_a = detail_a["questions"][0]["id"]
         queue_a = teacher_a.get(f"/api/assignments/{aid_a}/review-queue").json()

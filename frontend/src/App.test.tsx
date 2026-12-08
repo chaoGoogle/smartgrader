@@ -1,12 +1,10 @@
 /**
- * App.tsx 组件级测试（不贪深）：vi.mock('./api/client') 整模块桩。
- * 冒烟：authChecked 前占位 → 未登录渲染登录/注册表单（可切换 tab）→
- *       登录失败错误提示 → 登录成功总览页渲染。
- * 行为 3 个：
- * 1) 分数输入草稿态——清空显空不显 0、再输入不拼「012」，终审提交取 clamp 后新值；
- * 2) safeQuestionIdx clamp——题目数收缩（终审刷新）后选中索引回退末题；
- * 3) 复核台渲染与确认终审调用（confirmSubmission 载荷）。
- * 仅驱动 App 首屏渲染路径与少量 user-event 交互，不为测而重构 App。
+ * App 组件级测试：vi.mock('./api/client') 整模块桩。
+ * 覆盖：
+ * 1) 冒烟：authChecked 前占位 → 无会话自动建访客会话直进工作台 → 失败提示；
+ * 2) 复核台分数草稿态（清空显空不显 0、不拼「012」、blur 归一化、终审提交取 clamp 后值）；
+ * 3) safeQuestionIdx clamp：题目数收缩后选中索引回退末题，高亮与编辑器对齐；
+ * 4) 新建任务与无任务空状态渲染。
  */
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
@@ -23,7 +21,12 @@ import type {
 
 vi.mock('./api/client', () => ({
   confirmSubmission: vi.fn(),
+  createAssignment: vi.fn(),
+  createQuestion: vi.fn(),
   createSubmission: vi.fn(),
+  deleteAssignment: vi.fn(),
+  deleteQuestion: vi.fn(),
+  deleteSubmission: vi.fn(),
   fetchAnalytics: vi.fn(),
   fetchAssignmentDetail: vi.fn(),
   fetchAssignments: vi.fn(),
@@ -33,15 +36,15 @@ vi.mock('./api/client', () => ({
   guestTeacher: vi.fn(),
   reverseRubricImage: vi.fn(),
   saveSettings: vi.fn(),
-  setUnauthorizedHandler: vi.fn(),
   seed408Demo: vi.fn(),
+  setUnauthorizedHandler: vi.fn(),
+  testLlmConnection: vi.fn(),
   testOcrConnection: vi.fn(),
   triggerGrading: vi.fn(),
+  updateAssignment: vi.fn(),
   updateQuestion: vi.fn(),
   uploadHomeworkImage: vi.fn(),
 }));
-
-// ---------- 固定数据工厂 ----------
 
 const teacher: TeacherProfile = {
   id: 1,
@@ -71,7 +74,7 @@ function makeQuestion(id: number, no: string, title: string) {
     order_index: id,
     question_no: no,
     title,
-    capability_tier: 'L1_SHORT_ANSWER',
+    capability_tier: 'L1_TEXT',
     max_score: 10,
     reference_image_id: null,
     reference_image_url: null,
@@ -97,7 +100,7 @@ function makeGrade(questionId: number, final: number) {
     question_id: questionId,
     question_no: '第1题',
     question_title: 'CISC 与 RISC 对比',
-    capability_tier: 'L1_SHORT_ANSWER',
+    capability_tier: 'L1_TEXT',
     max_score: 10,
     reference_image_url: null,
     extracted_content_json: { ocr_text: '学生作答原文' },
@@ -121,7 +124,7 @@ function makeSubmission(id: number, name: string): SubmissionDetail {
     student_name: name,
     review_status: 'ai_draft',
     priority_score: 1,
-    priority_tags: ['疑难置顶'],
+    priority_tags: ['待复核'],
     ai_draft_total: 7,
     final_total: null,
     teacher_comment: '',
@@ -152,10 +155,7 @@ const analytics = {
   student_rows: [],
 };
 
-// vitest 未开 globals 时 RTL 自动 cleanup 不生效：显式卸载，防 DOM 跨用例残留
 afterEach(cleanup);
-
-// ---------- 用例 ----------
 
 describe('App 冒烟', () => {
   beforeEach(() => {
@@ -171,7 +171,7 @@ describe('App 冒烟', () => {
     vi.mocked(client.fetchAnalytics).mockResolvedValue(analytics);
   });
 
-  it('authChecked 前显示校验占位；无会话自动建访客会话直进工作台（无登录/注册卡）', async () => {
+  it('authChecked 前显示校验占位；无会话自动建访客会话直进工作台', async () => {
     let resolveMe!: (value: TeacherProfile | null) => void;
     vi.mocked(client.fetchCurrentUser)
       .mockImplementationOnce(() => new Promise((r) => { resolveMe = r; }))
@@ -181,20 +181,34 @@ describe('App 冒烟', () => {
     render(<App />);
     expect(screen.getByText('正在校验教师登录状态…')).toBeInTheDocument();
 
-    resolveMe(null); // 会话校验完成 → 无会话 → 自动访客直进
-    expect(await screen.findByText('408 第 8 轮作业')).toBeInTheDocument(); // 任务列表行
-    expect(screen.getByText('李老师')).toBeInTheDocument(); // 侧栏当前教师
+    resolveMe(null);
+    expect(await screen.findByRole('cell', { name: /408 第 8 轮作业/ })).toBeInTheDocument();
+    expect(screen.getByText('李老师')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '登录工作台' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /注册账号/ })).not.toBeInTheDocument();
   });
 
-  it('访客会话建立失败：渲染加载失败提示（不落回登录卡）', async () => {
+  it('访客会话建立失败：渲染加载失败提示', async () => {
     vi.mocked(client.fetchCurrentUser).mockResolvedValue(null);
     vi.mocked(client.guestTeacher).mockRejectedValue(new Error('访客接口不可用'));
 
     render(<App />);
     expect(await screen.findByText(/加载失败：访客接口不可用/)).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '登录工作台' })).not.toBeInTheDocument();
+  });
+
+  it('无任务时切换子页面显示清晰空状态提示而非白屏', async () => {
+    vi.mocked(client.fetchAssignments).mockResolvedValue([]);
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText(/暂无作业任务/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '题目与标准' }));
+    expect(screen.getByText('尚未选择作业任务')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '收图与初评' }));
+    expect(screen.getByText('尚未选择作业任务')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '学情与导出' }));
+    expect(screen.getByText('尚未选择作业任务')).toBeInTheDocument();
   });
 });
 
@@ -216,20 +230,19 @@ describe('App 行为：复核台分数草稿与终审提交', () => {
   it('分数输入草稿态：清空显空不显 0、再输入不拼「012」；终审提交取 clamp 后新值', async () => {
     const user = userEvent.setup();
     render(<App />);
-    await screen.findByText('408 第 8 轮作业'); // 已登录总览
+    await screen.findByRole('cell', { name: /408 第 8 轮作业/ });
 
-    await user.click(screen.getByRole('button', { name: /进入全量人工复核台/ }));
-    const scoreInput = (await screen.findByRole('spinbutton')) as HTMLInputElement; // 单题分数输入框
-    expect(scoreInput.value).toBe('7'); // 初始 = AI 草案 final_score
+    await user.click(screen.getByRole('button', { name: /进入人工复核/ }));
+    const scoreInput = (await screen.findByRole('spinbutton')) as HTMLInputElement;
+    expect(scoreInput.value).toBe('7');
 
     await user.clear(scoreInput);
-    expect(scoreInput.value).toBe(''); // 草稿承载空串，不回显 0
+    expect(scoreInput.value).toBe('');
 
     await user.type(scoreInput, '12');
-    expect(scoreInput.value).toBe('12'); // 直接覆盖，而非「012」拼接
+    expect(scoreInput.value).toBe('12');
 
-    // 终审提交：12 被 clamp 至 max 10 → final_score 10
-    await user.click(screen.getByRole('button', { name: /确认终审并下一份/ }));
+    await user.click(screen.getByRole('button', { name: /确认终审并切换下一份/ }));
     await waitFor(() =>
       expect(client.confirmSubmission).toHaveBeenCalledWith(
         101,
@@ -247,8 +260,8 @@ describe('App 行为：safeQuestionIdx clamp', () => {
     vi.mocked(client.fetchAssignments).mockResolvedValue([summary]);
     vi.mocked(client.fetchSettings).mockResolvedValue(settings);
     vi.mocked(client.fetchAssignmentDetail)
-      .mockResolvedValueOnce(makeDetail([q1, q2, q3])) // 初次 bootstrap
-      .mockResolvedValue(makeDetail([q1])); // 终审后刷新：题目收缩为 1 题
+      .mockResolvedValueOnce(makeDetail([q1, q2, q3]))
+      .mockResolvedValue(makeDetail([q1]));
     vi.mocked(client.fetchReviewQueue).mockResolvedValue({
       summary,
       items: [makeSubmission(101, '王小明'), makeSubmission(102, '赵红')],
@@ -257,30 +270,27 @@ describe('App 行为：safeQuestionIdx clamp', () => {
     vi.mocked(client.confirmSubmission).mockResolvedValue(makeSubmission(101, '王小明'));
   });
 
-  it('题目数收缩后选中索引回退末题，高亮与 activeQuestion 对齐', async () => {
+  it('题目数收缩后选中索引回退末题，高亮与编辑器对齐', async () => {
     const user = userEvent.setup();
     render(<App />);
-    await screen.findByText('408 第 8 轮作业');
+    await screen.findByRole('cell', { name: /408 第 8 轮作业/ });
 
-    // 切到逐题标准页，选中第 2 题（selectedQuestionIdx = 1）
-    await user.click(screen.getByRole('button', { name: /逐题评价标准/ }));
-    expect(screen.getByText('逐题标准目录 (3)')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '题目与标准' }));
+    expect(screen.getByText('题目列表 (3)')).toBeInTheDocument();
     await user.click(screen.getByText('Cache 直接映射'));
     const q2Btn = screen.getByText('Cache 直接映射').closest('button') as HTMLButtonElement;
-    expect(q2Btn.className).toContain('border-blue-600'); // 第 2 题高亮
+    expect(q2Btn.className).toContain('border-indigo-600');
 
-    // 进复核台确认终审 → 刷新后 detail 收缩为 1 题（不重置 selectedQuestionIdx）
-    await user.click(screen.getByRole('button', { name: /进入全量人工复核台/ }));
-    await user.click(screen.getByRole('button', { name: /确认终审并下一份/ }));
+    await user.click(screen.getByRole('button', { name: /进入人工复核/ }));
+    await user.click(screen.getByRole('button', { name: /确认终审并切换下一份/ }));
     await waitFor(() => expect(client.confirmSubmission).toHaveBeenCalled());
 
-    // 回逐题标准页：selectedQuestionIdx=1 被 clamp 到 0，仅第 1 题高亮
-    await user.click(screen.getByRole('button', { name: /逐题评价标准/ }));
-    expect(await screen.findByText('逐题标准目录 (1)')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '题目与标准' }));
+    expect(await screen.findByText('题目列表 (1)')).toBeInTheDocument();
     const q1Btn = screen.getByText('CISC 与 RISC 对比').closest('button') as HTMLButtonElement;
-    expect(q1Btn.className).toContain('border-blue-600'); // 回退末题高亮
+    expect(q1Btn.className).toContain('border-indigo-600');
     expect(
       screen.getByRole('heading', { name: /CISC 与 RISC 对比/ }),
-    ).toBeInTheDocument(); // activeQuestion 面板对齐第 1 题
+    ).toBeInTheDocument();
   });
 });

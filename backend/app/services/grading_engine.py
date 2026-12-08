@@ -3,7 +3,7 @@ L1 / L2 / L3 分级路由批改与标准图反推核心服务。
 严格贯彻：
 - L1 简答：相关性前置门禁 + 对比维度矩阵 + 错别字免扣提示；
 - L1 图框计算：三格地址框与文字算式融合 + Cache 确定性验算；
-- L2 二进制竖式：飞桨 PaddleOCR-VL 逐行抄录 + Python 确定性代码逐位验算（严禁大模型心算）；
+- L2 二进制竖式：OCR 转写服务逐行抄录 + Python 确定性代码逐位验算（严禁大模型心算）；
 - L3 电路画图：PP-DocLayoutV3 坐标裁切手绘图 + 器件预检 + 人工目视连线清单。
 """
 
@@ -48,15 +48,19 @@ logger = logging.getLogger(__name__)
 
 
 def build_ocr_client_from_settings(runtime_cfg: dict[str, Any] | None = None) -> PaddleOCRVLClient:
-    """根据当前系统配置构造飞桨 PaddleOCR-VL 异步客户端。"""
+    """根据当前系统配置构造 OCR 转写服务异步客户端。"""
     cfg = runtime_cfg or {}
     mock_mode = bool(cfg.get("paddleocr_vl_mock_mode", settings.paddleocr_vl_mock_mode))
     base_url = str(cfg.get("paddleocr_vl_base_url", settings.paddleocr_vl_base_url))
     token = str(cfg.get("paddleocr_vl_token", settings.paddleocr_vl_token))
+    model_name = str(cfg.get("llm_model_name", settings.llm_model_name))
 
+    normalized_base = base_url.strip().rstrip("/").lower()
     if mock_mode:
         mode = DeploymentMode.MOCK
-    elif "aistudio" in base_url.lower() or token.strip():
+    elif normalized_base.endswith(("/v1", "/chat/completions")):
+        mode = DeploymentMode.OPENAI_VISION
+    elif "aistudio" in normalized_base or token.strip():
         mode = DeploymentMode.AI_STUDIO
     else:
         mode = DeploymentMode.SELF_HOSTED
@@ -66,6 +70,7 @@ def build_ocr_client_from_settings(runtime_cfg: dict[str, Any] | None = None) ->
             mode=mode,
             base_url=base_url,
             api_token=token,
+            model_name=model_name,
             timeout_seconds=settings.paddleocr_vl_timeout_seconds,
         )
     )
@@ -241,9 +246,11 @@ async def _refine_l1_text_with_llm(
         for item in (question.checklist_items_json or [])
         if isinstance(item, dict) and item.get("label")
     ] or ["指令长度与字长", "控制器实现方式", "访存方式", "寄存器数量"]
+    custom_note = (question.custom_prompt or "").strip()
+    custom_section = f"\n教师补充评分要求：{custom_note}" if custom_note else ""
     user_prompt = (
         f"题目：{question.title}\n满分：{question.max_score}\n"
-        f"采分维度：{'、'.join(dimensions)}\n学生作答：\n{q_text[:2000]}"
+        f"采分维度：{'、'.join(dimensions)}{custom_section}\n学生作答：\n{q_text[:2000]}"
     )
     try:
         data = await client.chat_json(_L1_REFINE_SYSTEM_PROMPT, user_prompt)
@@ -476,7 +483,7 @@ async def grade_assignment_concurrently(
 ) -> int:
     """
     整班有界并发初评流水线：
-    - 阶段 1（并发 I/O + 线程池）：通过 asyncio.Semaphore(grading_concurrency) 并发调用飞桨 OCR 并复用连接池；
+    - 阶段 1（并发 I/O + 线程池）：通过 asyncio.Semaphore(grading_concurrency) 并发调用 OCR 服务并复用连接池；
     - 阶段 2（主线程安全写库）：统一在请求主线程落库初评草案，彻底避免跨线程共享 SQLAlchemy Session。
     """
     pending_subs = [s for s in submissions if s.review_status != ReviewStatus.TEACHER_CONFIRMED.value]
@@ -494,12 +501,14 @@ async def grade_assignment_concurrently(
         use_layout_detection=True,
         visualize=False,
     )
-    sem = asyncio.Semaphore(settings.grading_concurrency)
     client = ocr_client or build_ocr_client_from_settings(runtime_cfg)
+    # 本地 OpenAI 兼容多模态模型强制并发=1（一次仅处理一张图），防止显存 OOM
+    concurrency = 1 if client.config.mode == DeploymentMode.OPENAI_VISION else settings.grading_concurrency
+    sem = asyncio.Semaphore(concurrency)
     llm_client = build_llm_client_from_settings(runtime_cfg)
 
     async def _run_one_ocr(sub: Submission) -> LayoutParsingResponse:
-        """在信号量限流下并发调用单份作业的飞桨版面解析接口。"""
+        """在信号量限流下并发调用单份作业的OCR版面解析接口。"""
         async with sem:
             return await _parse_submission_page_image(
                 client, asset_map[sub.id], opts, student_no=sub.student_no
@@ -546,7 +555,7 @@ async def _apply_ocr_result_to_submission(
     ocr_resp: LayoutParsingResponse,
     llm_client: LLMClient | None = None,
 ) -> Submission:
-    """将飞桨 OCR 解析结果按题型分发至 L1/L2/L3 引擎并落库为 ai_draft 草案。"""
+    """将 OCR 服务解析结果按题型分发至 L1/L2/L3 引擎并落库为 ai_draft 草案。"""
     # 设计意图（只批首页）：一份答卷按首页单图批改——前端复核台同样仅渲染 pages[0]，
     # 多页 page_image_ids 中只有首页资产参与 OCR；题目↔block 按 idx 映射，
     # block 数不足时该题回落 full_text（下方循环），idx 映射不会越界崩溃。
@@ -607,37 +616,3 @@ async def _apply_ocr_result_to_submission(
     db.commit()
     db.refresh(submission)
     return submission
-
-
-async def grade_submission_pipeline(
-    db: Session,
-    submission: Submission,
-    questions: list[AssignmentQuestion],
-    runtime_cfg: dict[str, Any] | None = None,
-) -> Submission:
-    """
-    执行单份作业的完整 L1/L2/L3 路由初评流水线（复用统一入库与异步 L3 裁切逻辑）：
-    1. 调用飞桨 PaddleOCR-VL 官方 /layout-parsing 获取按阅读顺序排列的解析块；
-    2. 按题号/题型分发至 L1/L2/L3 专属引擎；
-    3. 强制置状态为 ai_draft（绝不自动签发），计算疑难置顶优先级分。
-    """
-    ocr_client = build_ocr_client_from_settings(runtime_cfg)
-    llm_client = build_llm_client_from_settings(runtime_cfg)
-    first_asset: ImageAsset | None = None
-    if submission.page_image_ids_json:
-        first_asset = db.get(ImageAsset, int(submission.page_image_ids_json[0]))
-
-    opts = LayoutParsingOptions(
-        use_doc_orientation_classify=bool((runtime_cfg or {}).get("paddleocr_vl_use_orientation", settings.paddleocr_vl_use_orientation)),
-        use_doc_unwarping=bool((runtime_cfg or {}).get("paddleocr_vl_use_unwarping", settings.paddleocr_vl_use_unwarping)),
-        use_layout_detection=True,
-        visualize=False,
-    )
-
-    ocr_resp = await _parse_submission_page_image(
-        ocr_client, first_asset, opts, student_no=submission.student_no
-    )
-
-    return await _apply_ocr_result_to_submission(
-        db, submission, questions, first_asset, ocr_resp, llm_client=llm_client
-    )

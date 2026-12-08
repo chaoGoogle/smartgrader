@@ -1,6 +1,6 @@
 """
 阅卷助手 SmartGrader 后端全局配置模块。
-统一管理数据库路径、本地图像存储目录、JWT 鉴权密钥、飞桨 PaddleOCR-VL 官方接口参数、
+统一管理数据库路径、本地图像存储目录、JWT 鉴权密钥、OCR 转写服务接口参数、
 安全防护阈值、并发度控制及 100% 强制人工复核硬约束（系统锁定不可关闭）。
 """
 
@@ -47,10 +47,10 @@ class Settings(BaseSettings):
     max_image_pixels: int = Field(default=40_000_000, ge=1, description="单图最大像素上限（防解压炸弹）")
     grading_concurrency: int = Field(default=4, ge=1, le=16, description="整班并发初评最大并发数")
 
-    # 飞桨 PaddleOCR-VL 官方服务配置（POST /layout-parsing）
+    # OCR 转写服务配置（POST /layout-parsing）
     paddleocr_vl_base_url: str = Field(
         default="http://localhost:8080",
-        description="飞桨 PaddleOCR-VL 服务基础地址（自建容器或 AI Studio 托管）",
+        description="OCR 转写服务基础地址（自建容器或 AI Studio 托管）",
     )
     paddleocr_vl_token: str = Field(
         default="",
@@ -70,7 +70,7 @@ class Settings(BaseSettings):
     )
     paddleocr_vl_timeout_seconds: float = Field(
         default=120.0,
-        description="调用飞桨 OCR 接口超时秒数",
+        description="调用 OCR 服务接口超时秒数",
     )
 
     # L1 语义初评大模型配置（OpenAI 协议兼容）

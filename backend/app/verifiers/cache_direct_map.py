@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import math
 from typing import Optional
 
 from pydantic import BaseModel, Field
@@ -294,15 +293,16 @@ class CacheDirectMapVerifier:
             elif missed_dirty_bit and stu_bits == carry_total_bits:
                 carry_exemptions += 1
                 deduction += 2.0  # 保留 4 分连带步骤分，不重复全扣 6 分
+                carry_label = format_capacity_label(carry_total_bits)
                 checks.append(
                     FieldCheckResult(
                         field_name="total_capacity",
                         status=FieldStatus.CARRY_OVER_EXEMPT,
                         expected_standard=exp_kbits_label,
-                        expected_carry_over=format_capacity_label(carry_total_bits),
+                        expected_carry_over=carry_label,
                         actual=str(req.student_total_capacity),
                         deducted=False,
-                        message="受漏加脏位连带影响算得 147K 位，总容量公式正确，触发连带容错保留步骤分",
+                        message=f"受漏加脏位连带影响算得 {carry_label}，总容量公式正确，触发连带容错保留步骤分",
                     )
                 )
             else:

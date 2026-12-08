@@ -15,26 +15,30 @@ const FIXTURE = resolve(dirname(fileURLToPath(import.meta.url)), 'fixtures/e2e-s
 test('上传瘦身:重复选同一文件 → 瘦身日志 + SHA-256 秒传 + 绑定提交', async ({ page }) => {
   await page.goto('/');
   await registerAndEnter(page, 'upload');
-  await page.getByRole('button', { name: '+ 生成 408 示例任务' }).click();
-  await expect(page.getByText(/四题示例任务/)).toBeVisible();
+  await page.getByRole('button', { name: '导入 408 示例' }).first().click();
+  await expect(page.getByText(/已导入《计算机组成原理》/)).toBeVisible();
 
-  await page.locator('aside').getByRole('button', { name: /批量收图/ }).click();
+  await page.locator('aside').getByRole('button', { name: /收图与初评/ }).click();
   const fileInput = page.locator('input[type="file"][multiple]');
   await expect(fileInput).toBeAttached();
 
-  // 第一次上传:瘦身日志区出现,含体积对比与 WebP 编码信息
+  // 填写学号与姓名后第一次上传:瘦身日志区出现,含体积对比与 WebP 编码信息
+  await page.getByLabel('学号').fill('202614');
+  await page.getByLabel('姓名').fill('李思远');
   await fileInput.setInputFiles(FIXTURE);
-  await expect(page.getByText('最新上传瘦身与秒传记录')).toBeVisible();
+  await expect(page.getByText('本次上传记录')).toBeVisible();
   const logName = page.getByText(/e2e-sample-photo\.png/);
   await expect(logName.first()).toBeVisible();
   await expect(page.getByText(/MB → \d+KB \(image\/webp/)).toBeVisible();
 
-  // 第二次选同一文件:input 已重置 value,change 正常触发 → 两条日志 + 秒传标记
+  // 第二次选同一文件:重新填写后触发 change → 两条日志 + 去重复用标记
+  await page.getByLabel('学号').fill('202614');
+  await page.getByLabel('姓名').fill('李思远');
   await fileInput.setInputFiles(FIXTURE);
   await expect(logName).toHaveCount(2);
-  await expect(page.getByText(/SHA-256 秒传/).first()).toBeVisible();
+  await expect(page.getByText(/已去重复用/).first()).toBeVisible();
 
-  // 学生提交绑定:复核队列出现默认姓名「李思远」
-  await page.locator('aside').getByRole('button', { name: /全量人工复核台/ }).click();
+  // 学生提交绑定:复核队列出现「李思远」
+  await page.locator('aside').getByRole('button', { name: /人工复核/ }).click();
   await expect(page.getByRole('button', { name: /李思远/ })).toBeVisible();
 });

@@ -178,7 +178,7 @@ class SubmissionQuestionGrade(Base):
 
 
 class SystemSetting(Base):
-    """系统运行时持久化配置表（供设置页动态修改飞桨接口、模型与瘦身参数）。"""
+    """系统运行时持久化配置表（供设置页动态修改OCR接口、模型与瘦身参数）。"""
 
     __tablename__ = "system_settings"
 

@@ -19,6 +19,7 @@ from app.config import settings
 from app.database import Base, build_engine, get_db
 from app.main import app
 from app.verifiers.base import parse_signed_fraction
+from conftest import seed_shell_submissions
 
 
 def _setup_round6_client(tmp_path: Path, monkeypatch) -> TestClient:
@@ -57,6 +58,7 @@ def test_nan_inf_rejected_and_resubmit_clears_stale_confirmation(tmp_path: Path,
         # 2. 初始化示例并完成单份终审
         seed = client.post("/api/assignments/seed-408-demo").json()
         aid = seed["id"]
+        seed_shell_submissions(client, aid)
         q = client.get(f"/api/assignments/{aid}/review-queue").json()
         sub = q["items"][0]
         qid = sub["question_grades"][0]["question_id"]

@@ -14,6 +14,13 @@ def _pin_llm_mock_mode(monkeypatch):
     monkeypatch.setattr(settings, "llm_mock_mode", True)
 
 
+def seed_shell_submissions(client, aid: int, names=(("202601", "张小明"), ("202629", "王雨桐"))) -> None:
+    """空壳示例任务补提交并初评：复刻旧 seed 的两份假学生提交，供复核/终审类用例使用。"""
+    for sno, sname in names:
+        client.post(f"/api/assignments/{aid}/submissions", json={"student_no": sno, "student_name": sname})
+    client.post(f"/api/assignments/{aid}/grade")
+
+
 @pytest.fixture(autouse=True)
 def _reset_rate_limiters():
     """在每个测试函数前后清空登录与注册限流计数。"""

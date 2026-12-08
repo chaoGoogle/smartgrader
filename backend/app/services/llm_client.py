@@ -1,7 +1,7 @@
 """
 L1 语义判分大模型客户端（OpenAI 兼容协议，默认本地 LM Studio `http://localhost:1234/v1`）。
 
-设计镜像 PaddleOCR-VL 客户端：
+设计镜像 OCR 客户端：
 - MOCK 模式零网络返回罐头结果，单测与 CI 离线可跑；
 - LOCAL 模式走 OpenAI 兼容 /chat/completions（LM Studio / vLLM / Ollama / DeepSeek 皆适用）；
 - 支持注入外部 httpx.AsyncClient（httpx.MockTransport 测试复用连接）；

@@ -91,6 +91,23 @@ class AssignmentCreate(BaseModel):
         return _require_non_blank(v)
 
 
+class AssignmentUpdate(BaseModel):
+    """部分更新作业批改任务请求体（所有字段可选，非空字符串与分值范围同创建校验）。"""
+
+    title: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    course_name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    total_score: Optional[float] = Field(default=None, gt=0, le=1000, allow_inf_nan=False)
+    roster_json: Optional[list[RosterStudent]] = Field(default=None, max_length=500)
+
+    @field_validator("title", "course_name")
+    @classmethod
+    def _validate_assignment_text(cls, v: Optional[str]) -> Optional[str]:
+        """校验非空作业标题与课程名称不可为纯空白。"""
+        if v is None:
+            return None
+        return _require_non_blank(v)
+
+
 class SubmissionCreate(BaseModel):
     """创建或关联学生提交照片请求体（单次最多绑定 20 页图片）。"""
 
@@ -122,7 +139,7 @@ class SubmissionConfirmRequest(BaseModel):
 
 
 class SettingsUpdateRequest(BaseModel):
-    """设置页更新飞桨 PaddleOCR-VL 与大模型接口参数请求体（强制复核门禁不可修改）。"""
+    """设置页更新 OCR 转写服务与大模型接口参数请求体（强制复核门禁不可修改）。"""
 
     paddleocr_vl_base_url: str
     paddleocr_vl_token: str = ""
