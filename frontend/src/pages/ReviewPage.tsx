@@ -1,14 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import {
-  AssignmentDetail,
-  L3CheckItem,
-  SubmissionDetail,
-} from '../api/client';
+import { Button, Card, Checkbox, Empty, Input, InputNumber, Segmented, Select, Table, Tag } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
+import { AssignmentDetail, L2StepDiff, L3CheckItem, SubmissionDetail } from '../api/client';
 import { EmptyState } from '../components/EmptyState';
 import { ReviewMode } from '../types';
 
 type QueueFilter = 'all' | 'pending' | 'confirmed';
 type CenterView = 'image' | 'ocr';
+type StepDiff = L2StepDiff;
 
 interface ReviewPageProps {
   detail: AssignmentDetail | null;
@@ -46,6 +45,34 @@ function renderHighlightedBits(bits: string, mismatchIndices: number[]): React.R
   );
 }
 
+const stepDiffColumns: ColumnsType<StepDiff> = [
+  { title: '轮次', dataIndex: 'step', key: 'step', render: (v: number) => `第${v}轮` },
+  { title: '操作', dataIndex: 'operation', key: 'operation' },
+  {
+    title: '学生结果',
+    key: 'student',
+    render: (_v, st) => (
+      <>
+        {renderHighlightedBits(st.student_shifted_p, st.mismatch_indices)} | {st.student_shifted_q}
+      </>
+    ),
+  },
+  {
+    title: '标准值',
+    key: 'expected',
+    render: (_v, st) => `${st.expected_shifted_p} | ${st.expected_shifted_q}`,
+  },
+  {
+    title: '判定',
+    key: 'status',
+    render: (_v, st) => {
+      if (st.status === 'exact_match') return <span className="text-emerald-700">准确</span>;
+      if (st.status === 'carry_over_exempt') return <Tag color="blue">连带免扣</Tag>;
+      return <Tag color="error">错位 -{st.deducted_points}</Tag>;
+    },
+  },
+];
+
 export function ReviewPage({
   detail,
   reviewQueue,
@@ -76,9 +103,7 @@ export function ReviewPage({
   const currentSub = reviewQueue[safeIdx] ?? null;
   const isPendingOcr = currentSub?.review_status === 'pending_ocr';
   const canConfirm =
-    Boolean(currentSub) &&
-    !isPendingOcr &&
-    (currentSub?.question_grades.length ?? 0) > 0;
+    Boolean(currentSub) && !isPendingOcr && (currentSub?.question_grades.length ?? 0) > 0;
 
   // 切换学生时重置页码、缩放和 L3 题索引
   useEffect(() => {
@@ -94,9 +119,7 @@ export function ReviewPage({
 
   const l3Grades = useMemo(
     () =>
-      (currentSub?.question_grades ?? []).filter(
-        (g) => g.capability_tier === 'L3_CIRCUIT_DRAWING',
-      ),
+      (currentSub?.question_grades ?? []).filter((g) => g.capability_tier === 'L3_CIRCUIT_DRAWING'),
     [currentSub],
   );
 
@@ -189,45 +212,29 @@ export function ReviewPage({
           </span>
 
           {l3Grades.length > 0 && (
-            <div className="flex items-center rounded-lg border border-slate-200 bg-slate-100 p-0.5">
-              <button
-                type="button"
-                onClick={() => onChangeReviewMode('paper')}
-                className={`rounded-md px-3 py-1 text-sm font-medium transition ${
-                  reviewMode === 'paper'
-                    ? 'bg-white text-indigo-700 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                整卷复核
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeReviewMode('diagram')}
-                className={`rounded-md px-3 py-1 text-sm font-medium transition ${
-                  reviewMode === 'diagram'
-                    ? 'bg-white text-indigo-700 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                画图题对照
-              </button>
-            </div>
+            <Segmented
+              size="small"
+              value={reviewMode}
+              onChange={(v) => onChangeReviewMode(v as ReviewMode)}
+              options={[
+                { label: '整卷复核', value: 'paper' },
+                { label: '画图题对照', value: 'diagram' },
+              ]}
+            />
           )}
 
           {reviewMode === 'diagram' && l3Grades.length > 1 && (
-            <select
+            <Select
               aria-label="切换画图题"
+              size="small"
               value={l3Idx}
-              onChange={(e) => setL3Idx(Number(e.target.value))}
-              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-sm text-slate-800"
-            >
-              {l3Grades.map((g, i) => (
-                <option key={g.question_id} value={i}>
-                  {g.question_no} · {g.question_title}
-                </option>
-              ))}
-            </select>
+              onChange={(v: number) => setL3Idx(v)}
+              style={{ minWidth: 220 }}
+              options={l3Grades.map((g, i) => ({
+                value: i,
+                label: `${g.question_no} · ${g.question_title}`,
+              }))}
+            />
           )}
         </div>
 
@@ -240,33 +247,27 @@ export function ReviewPage({
       {reviewMode === 'paper' ? (
         <div className="grid min-h-0 flex-1 grid-cols-[240px_1fr_440px] gap-4 overflow-hidden p-4 xl:grid-cols-[250px_1fr_480px]">
           {/* 左栏：学生队列 */}
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white">
+          <Card
+            bordered
+            style={{ borderRadius: 14 }}
+            bodyStyle={{ padding: 0, display: 'flex', flexDirection: 'column', minHeight: 0 }}
+            className="!flex !min-h-0 !flex-col overflow-hidden"
+          >
             <div className="shrink-0 border-b border-slate-200 p-3">
               <div className="mb-2 text-sm font-semibold text-slate-800">
                 复核队列 ({filteredQueue.length})
               </div>
-              <div className="grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-0.5 text-xs">
-                {(
-                  [
-                    { id: 'all', label: '全部' },
-                    { id: 'pending', label: '待复核' },
-                    { id: 'confirmed', label: '已确认' },
-                  ] as const
-                ).map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setQueueFilter(tab.id)}
-                    className={`rounded-md py-1 font-medium transition ${
-                      queueFilter === tab.id
-                        ? 'bg-white text-indigo-700 shadow-sm'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
-              </div>
+              <Segmented
+                block
+                size="small"
+                value={queueFilter}
+                onChange={(v) => setQueueFilter(v as QueueFilter)}
+                options={[
+                  { label: '全部', value: 'all' },
+                  { label: '待复核', value: 'pending' },
+                  { label: '已确认', value: 'confirmed' },
+                ]}
+              />
             </div>
 
             <div className="flex-1 space-y-2 overflow-y-auto p-3">
@@ -277,43 +278,45 @@ export function ReviewPage({
                   const selected = originalIdx === safeIdx;
                   const confirmed = s.review_status === 'teacher_confirmed';
                   return (
-                    <button
+                    <Button
                       key={s.id}
-                      type="button"
+                      block
+                      type="text"
                       onClick={() => onSelectReviewIdx(originalIdx)}
-                      className={`w-full rounded-lg border p-3 text-left transition ${
+                      className={`!h-auto !justify-start !rounded-xl !border !p-3 !text-left ${
                         selected
-                          ? 'border-indigo-600 bg-indigo-50/70'
-                          : 'border-slate-200 bg-white hover:bg-slate-50'
+                          ? '!border-indigo-600 !bg-indigo-50/70'
+                          : '!border-slate-200 !bg-white hover:!bg-slate-50'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2 text-sm font-semibold text-slate-900">
-                        <span className="truncate">{s.student_name}</span>
-                        <span className={confirmed ? 'text-emerald-700' : 'text-amber-700'}>
-                          {confirmed ? `${s.final_total} 分` : `${s.ai_draft_total} 分`}
-                        </span>
+                      <div className="w-full">
+                        <div className="flex items-center justify-between gap-2 text-sm font-semibold text-slate-900">
+                          <span className="truncate">{s.student_name}</span>
+                          <span className={confirmed ? 'text-emerald-700' : 'text-amber-700'}>
+                            {confirmed ? `${s.final_total} 分` : `${s.ai_draft_total} 分`}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex items-center justify-between gap-2 text-xs text-slate-500">
+                          <span className="truncate">{s.student_no}</span>
+                          <Tag color={confirmed ? 'success' : 'warning'} className="!mr-0">
+                            {confirmed ? '已确认' : '待复核'}
+                          </Tag>
+                        </div>
                       </div>
-                      <div className="mt-1 flex items-center justify-between gap-2 text-xs text-slate-500">
-                        <span className="truncate">{s.student_no}</span>
-                        <span
-                          className={`shrink-0 rounded-full px-2 py-0.5 font-medium ${
-                            confirmed
-                              ? 'bg-emerald-100 text-emerald-700'
-                              : 'bg-amber-100 text-amber-800'
-                          }`}
-                        >
-                          {confirmed ? '已确认' : '待复核'}
-                        </span>
-                      </div>
-                    </button>
+                    </Button>
                   );
                 })
               )}
             </div>
-          </div>
+          </Card>
 
           {/* 中栏：学生答卷原图 / OCR 视图 */}
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white">
+          <Card
+            bordered
+            style={{ borderRadius: 14 }}
+            bodyStyle={{ padding: 0, display: 'flex', flexDirection: 'column', minHeight: 0 }}
+            className="!flex !min-h-0 !flex-col overflow-hidden"
+          >
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
               <h2 className="text-base font-semibold text-slate-900">
                 {currentSub.student_name} ({currentSub.student_no})
@@ -323,82 +326,49 @@ export function ReviewPage({
                 {currentSub.pages.length > 1 && centerView === 'image' && (
                   <div className="flex items-center gap-1">
                     {currentSub.pages.map((p, idx) => (
-                      <button
+                      <Button
                         key={p.asset_id}
-                        type="button"
+                        size="small"
+                        type={idx === pageIdx ? 'primary' : 'default'}
                         onClick={() => setPageIdx(idx)}
-                        className={`rounded-md px-2 py-1 text-xs font-medium ${
-                          idx === pageIdx
-                            ? 'bg-indigo-600 text-white'
-                            : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-                        }`}
                       >
                         第 {idx + 1} 页
-                      </button>
+                      </Button>
                     ))}
                   </div>
                 )}
 
                 {centerView === 'image' && activePage && (
-                  <div className="flex items-center rounded-lg border border-slate-300 bg-white text-xs">
-                    <button
-                      type="button"
-                      aria-label="缩小"
-                      onClick={() => setZoom((z) => Math.max(50, z - 25))}
-                      className="px-2 py-1 text-slate-700 hover:bg-slate-100"
-                    >
+                  <div className="flex items-center rounded-xl border border-slate-300 bg-white text-xs">
+                    <Button size="small" type="text" aria-label="缩小" onClick={() => setZoom((z) => Math.max(50, z - 25))}>
                       -
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setZoom(100)}
-                      className="border-x border-slate-200 px-2 py-1 font-medium text-slate-700 hover:bg-slate-100"
-                    >
+                    </Button>
+                    <Button size="small" type="text" className="font-medium" onClick={() => setZoom(100)}>
                       {zoom}%
-                    </button>
-                    <button
-                      type="button"
-                      aria-label="放大"
-                      onClick={() => setZoom((z) => Math.min(250, z + 25))}
-                      className="px-2 py-1 text-slate-700 hover:bg-slate-100"
-                    >
+                    </Button>
+                    <Button size="small" type="text" aria-label="放大" onClick={() => setZoom((z) => Math.min(250, z + 25))}>
                       +
-                    </button>
-                    <a
+                    </Button>
+                    <Button
+                      size="small"
+                      type="link"
                       href={activePage.archive_url || activePage.preview_url}
                       target="_blank"
-                      rel="noreferrer"
-                      className="border-l border-slate-200 px-2 py-1 text-indigo-600 hover:bg-slate-100"
                     >
                       原图
-                    </a>
+                    </Button>
                   </div>
                 )}
 
-                <div className="flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setCenterView('image')}
-                    className={`rounded-md px-2.5 py-1 font-medium ${
-                      centerView === 'image'
-                        ? 'bg-white text-indigo-700 shadow-sm'
-                        : 'text-slate-600'
-                    }`}
-                  >
-                    答卷图
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCenterView('ocr')}
-                    className={`rounded-md px-2.5 py-1 font-medium ${
-                      centerView === 'ocr'
-                        ? 'bg-white text-indigo-700 shadow-sm'
-                        : 'text-slate-600'
-                    }`}
-                  >
-                    OCR 原文
-                  </button>
-                </div>
+                <Segmented
+                  size="small"
+                  value={centerView}
+                  onChange={(v) => setCenterView(v as CenterView)}
+                  options={[
+                    { label: '答卷图', value: 'image' },
+                    { label: 'OCR 原文', value: 'ocr' },
+                  ]}
+                />
               </div>
             </div>
 
@@ -409,39 +379,39 @@ export function ReviewPage({
                     src={activePage.preview_url}
                     alt={`${currentSub.student_name} 答卷第 ${pageIdx + 1} 页`}
                     style={{ width: `${zoom}%` }}
-                    className="max-w-none rounded-lg border border-slate-200 bg-white shadow-sm"
+                    className="max-w-none rounded-xl border border-slate-200 bg-white shadow-sm"
                   />
                 </div>
               ) : (
                 <div className="space-y-3">
                   {currentSub.question_grades.map((g) => (
-                    <div
-                      key={g.id}
-                      className="rounded-lg border border-slate-200 bg-white p-4"
-                    >
+                    <Card key={g.id} bordered style={{ borderRadius: 12 }} bodyStyle={{ padding: 16 }}>
                       <div className="mb-2 text-sm font-semibold text-slate-900">
                         {g.question_no} · {g.question_title}
                       </div>
                       <pre className="whitespace-pre-wrap font-mono text-sm leading-relaxed text-slate-700">
                         {g.extracted_content_json.ocr_text || '暂无 OCR 识别文本'}
                       </pre>
-                    </div>
+                    </Card>
                   ))}
                 </div>
               )}
             </div>
-          </div>
+          </Card>
 
           {/* 右栏：逐题打分与粘性确认栏 */}
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white">
+          <Card
+            bordered
+            style={{ borderRadius: 14 }}
+            bodyStyle={{ padding: 0, display: 'flex', flexDirection: 'column', minHeight: 0 }}
+            className="!flex !min-h-0 !flex-col overflow-hidden"
+          >
             <div className="flex-1 space-y-3 overflow-y-auto p-4">
               {currentSub.question_grades.map((g) => (
                 <div
                   key={g.id}
-                  className={`rounded-xl border p-4 ${
-                    g.needs_attention
-                      ? 'border-amber-300 bg-amber-50/40'
-                      : 'border-slate-200 bg-slate-50/60'
+                  className={`rounded-2xl border p-4 ${
+                    g.needs_attention ? 'border-amber-300 bg-amber-50/40' : 'border-slate-200 bg-slate-50/60'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-3">
@@ -456,7 +426,7 @@ export function ReviewPage({
                       )}
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5 text-sm font-semibold text-indigo-700">
-                      <input
+                      <Input
                         type="number"
                         min={0}
                         max={g.max_score}
@@ -467,207 +437,166 @@ export function ReviewPage({
                           onScoreDraftChange(g.question_id, g.max_score, e.target.value)
                         }
                         onBlur={() => onScoreDraftBlur(g.question_id, g.final_score)}
-                        className="w-16 rounded-md border border-slate-300 bg-white px-2 py-1 text-center text-sm font-semibold text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                        className="!w-20 text-center font-semibold"
                       />
                       <span className="text-slate-500">/ {g.max_score}</span>
                     </div>
                   </div>
 
-                  {g.feedback && (
-                    <p className="mt-2 text-sm leading-relaxed text-slate-600">{g.feedback}</p>
-                  )}
+                  {g.feedback && <p className="mt-2 text-sm leading-relaxed text-slate-600">{g.feedback}</p>}
 
                   {g.capability_tier === 'L3_CIRCUIT_DRAWING' && (
                     <div className="mt-2.5">
-                      <button
-                        type="button"
+                      <Button
+                        size="small"
+                        type="primary"
+                        ghost
                         onClick={() => {
-                          const found = l3Grades.findIndex(
-                            (item) => item.question_id === g.question_id,
-                          );
+                          const found = l3Grades.findIndex((item) => item.question_id === g.question_id);
                           if (found >= 0) setL3Idx(found);
                           onChangeReviewMode('diagram');
                         }}
-                        className="rounded-md border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
                       >
                         打开双图对照与清单
-                      </button>
+                      </Button>
                     </div>
                   )}
 
                   {/* L2 竖式逐位验算表（可横向滚动） */}
-                  {g.verifier_diff_json?.step_diffs &&
-                    g.verifier_diff_json.step_diffs.length > 0 && (
-                      <div className="mt-3 overflow-x-auto rounded-lg border border-amber-200 bg-white">
-                        <table className="w-full min-w-[420px] border-collapse font-mono text-xs">
-                          <thead>
-                            <tr className="border-b border-amber-200 bg-amber-50 text-amber-900">
-                              <th className="px-2.5 py-1.5 text-left font-semibold">轮次</th>
-                              <th className="px-2.5 py-1.5 text-left font-semibold">操作</th>
-                              <th className="px-2.5 py-1.5 text-left font-semibold">学生结果</th>
-                              <th className="px-2.5 py-1.5 text-left font-semibold">标准值</th>
-                              <th className="px-2.5 py-1.5 text-left font-semibold">判定</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100">
-                            {g.verifier_diff_json.step_diffs.map((st) => (
-                              <tr
-                                key={st.step}
-                                className={st.status === 'independent_error' ? 'bg-rose-50/70' : ''}
-                              >
-                                <td className="whitespace-nowrap px-2.5 py-1.5">第{st.step}轮</td>
-                                <td className="whitespace-nowrap px-2.5 py-1.5">{st.operation}</td>
-                                <td className="whitespace-nowrap px-2.5 py-1.5">
-                                  {renderHighlightedBits(st.student_shifted_p, st.mismatch_indices)}{' '}
-                                  | {st.student_shifted_q}
-                                </td>
-                                <td className="whitespace-nowrap px-2.5 py-1.5">
-                                  {st.expected_shifted_p} | {st.expected_shifted_q}
-                                </td>
-                                <td className="whitespace-nowrap px-2.5 py-1.5 font-sans">
-                                  {st.status === 'exact_match' && (
-                                    <span className="text-emerald-700">准确</span>
-                                  )}
-                                  {st.status === 'carry_over_exempt' && (
-                                    <span className="rounded bg-blue-100 px-1.5 py-0.5 text-blue-700">
-                                      连带免扣
-                                    </span>
-                                  )}
-                                  {st.status === 'independent_error' && (
-                                    <span className="rounded bg-rose-100 px-1.5 py-0.5 font-semibold text-rose-700">
-                                      错位 -{st.deducted_points}
-                                    </span>
-                                  )}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
+                  {g.verifier_diff_json?.step_diffs && g.verifier_diff_json.step_diffs.length > 0 && (
+                    <div className="mt-3 overflow-x-auto rounded-xl border border-amber-200 bg-white">
+                      <Table
+                        rowKey="step"
+                        size="small"
+                        pagination={false}
+                        columns={stepDiffColumns}
+                        dataSource={g.verifier_diff_json.step_diffs}
+                        className="min-w-[420px] font-mono text-xs"
+                        rowClassName={(st) => (st.status === 'independent_error' ? 'bg-rose-50/70' : '')}
+                      />
+                    </div>
+                  )}
                 </div>
               ))}
 
               <div className="pt-1">
-                <label
-                  htmlFor="teacher-comment-input"
-                  className="mb-1.5 block text-sm font-medium text-slate-700"
-                >
+                <label htmlFor="teacher-comment-input" className="mb-1.5 block text-sm font-medium text-slate-700">
                   教师评语
                 </label>
-                <textarea
+                <Input.TextArea
                   id="teacher-comment-input"
                   rows={2}
                   maxLength={2000}
                   value={teacherComment}
                   onChange={(e) => onTeacherCommentChange(e.target.value)}
                   placeholder="可选：填写订正建议或评分说明"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
                 />
               </div>
             </div>
 
             {/* 粘性底部确认栏 */}
             <div className="flex shrink-0 flex-col gap-1.5 border-t border-slate-200 bg-white px-4 py-3">
-              {isPendingOcr && (
-                <p className="text-xs text-amber-700">请先在收图页执行批量初评后再终审</p>
-              )}
+              {isPendingOcr && <p className="text-xs text-amber-700">请先在收图页执行批量初评后再终审</p>}
               <div className="flex items-center justify-between">
                 <div className="text-sm text-slate-700">
                   终审总分：
                   <strong className="text-lg font-bold text-indigo-700">{currentTotal}</strong> /{' '}
                   {detail.total_score}
                 </div>
-                <button
-                  type="button"
+                <Button
+                  type="primary"
                   onClick={() => void onConfirmCurrent()}
                   disabled={busy || !canConfirm}
-                  className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  loading={busy}
+                  style={{ background: canConfirm ? '#059669' : undefined }}
                 >
                   确认终审并切换下一份
-                </button>
+                </Button>
               </div>
             </div>
-          </div>
+          </Card>
         </div>
       ) : (
         /* L3 画图题双图对照模式 */
         <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-hidden p-4 lg:grid-cols-[1fr_1fr_380px]">
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white">
-            <div className="shrink-0 border-b border-slate-200 px-4 py-3 text-sm font-semibold text-slate-900">
-              标准参考图{activeL3Grade ? ` · ${activeL3Grade.question_no}` : ''}
-            </div>
+          <Card
+            bordered
+            style={{ borderRadius: 14 }}
+            bodyStyle={{ padding: 0, display: 'flex', flexDirection: 'column', minHeight: 0 }}
+            className="!flex !min-h-0 !flex-col overflow-hidden"
+            title={`标准参考图${activeL3Grade ? ` · ${activeL3Grade.question_no}` : ''}`}
+          >
             <div className="flex-1 overflow-auto p-4">
               {activeL3Grade?.reference_image_url ? (
                 <img
                   src={activeL3Grade.reference_image_url}
                   alt="标准参考图"
-                  className="w-full rounded-lg border border-slate-200 object-contain"
+                  className="w-full rounded-xl border border-slate-200 object-contain"
                 />
               ) : (
-                <div className="flex h-full min-h-[200px] items-center justify-center rounded-lg border border-dashed border-slate-300 bg-slate-50 p-6 text-center text-sm text-slate-500">
-                  暂未上传标准参考图，可在「题目与标准」页面上传。
-                </div>
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description="暂未上传标准参考图，可在「题目与标准」页面上传。"
+                />
               )}
             </div>
-          </div>
+          </Card>
 
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white">
-            <div className="shrink-0 border-b border-slate-200 px-4 py-3 text-sm font-semibold text-slate-900">
-              学生手绘图 · {currentSub.student_name}
-            </div>
+          <Card
+            bordered
+            style={{ borderRadius: 14 }}
+            bodyStyle={{ padding: 0, display: 'flex', flexDirection: 'column', minHeight: 0 }}
+            className="!flex !min-h-0 !flex-col overflow-hidden"
+            title={`学生手绘图 · ${currentSub.student_name}`}
+          >
             <div className="flex-1 overflow-auto p-4">
               {activeL3Grade?.cropped_diagram_url ? (
                 <img
                   src={activeL3Grade.cropped_diagram_url}
                   alt="学生手绘图"
-                  className="w-full rounded-lg border border-slate-200 object-contain"
+                  className="w-full rounded-xl border border-slate-200 object-contain"
                 />
               ) : (
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 font-mono text-sm text-slate-700">
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 font-mono text-sm text-slate-700">
                   {activeL3Grade?.extracted_content_json.ocr_text || '暂无裁切图像'}
                 </div>
               )}
             </div>
-          </div>
+          </Card>
 
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white">
-            <div className="shrink-0 border-b border-slate-200 px-4 py-3 text-sm font-semibold text-slate-900">
-              采分核查清单
-            </div>
+          <Card
+            bordered
+            style={{ borderRadius: 14 }}
+            bodyStyle={{ padding: 0, display: 'flex', flexDirection: 'column', minHeight: 0 }}
+            className="!flex !min-h-0 !flex-col overflow-hidden"
+            title="采分核查清单"
+          >
             <div className="flex-1 space-y-2.5 overflow-y-auto p-4">
               {activeL3Grade &&
                 (checklistEdits[activeL3Grade.question_id] || []).map((item) => (
-                  <label
+                  <div
                     key={item.id}
-                    className={`flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm transition ${
+                    className={`flex items-start gap-2.5 rounded-xl border p-3 text-sm transition ${
                       item.checked
                         ? 'border-emerald-300 bg-emerald-50/60'
-                        : 'border-slate-200 bg-white hover:bg-slate-50'
+                        : 'border-slate-200 bg-white'
                     }`}
                   >
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       checked={item.checked}
                       onChange={() =>
-                        onToggleL3Check(
-                          activeL3Grade.question_id,
-                          item.id,
-                          activeL3Grade.max_score,
-                        )
+                        onToggleL3Check(activeL3Grade.question_id, item.id, activeL3Grade.max_score)
                       }
-                      className="mt-1 h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                      className="mt-1"
                     />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2 font-semibold text-slate-900">
                         <span>{item.label}</span>
                         <span className="shrink-0 text-indigo-700">+{item.points} 分</span>
                       </div>
-                      <div className="mt-0.5 text-xs text-slate-600">
-                        {item.reason || item.desc}
-                      </div>
+                      <div className="mt-0.5 text-xs text-slate-600">{item.reason || item.desc}</div>
                     </div>
-                  </label>
+                  </div>
                 ))}
             </div>
             {activeL3Grade && (
@@ -676,16 +605,12 @@ export function ReviewPage({
                   本题得分：{scoreEdits[activeL3Grade.question_id] ?? activeL3Grade.final_score} /{' '}
                   {activeL3Grade.max_score}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => onChangeReviewMode('paper')}
-                  className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-indigo-700"
-                >
+                <Button type="primary" onClick={() => onChangeReviewMode('paper')}>
                   返回整卷复核
-                </button>
+                </Button>
               </div>
             )}
-          </div>
+          </Card>
         </div>
       )}
     </div>

@@ -1,4 +1,5 @@
 import React from 'react';
+import { Button, Select } from 'antd';
 import { AssignmentSummary } from '../api/client';
 import { PAGE_TITLES, PageId } from '../types';
 
@@ -26,38 +27,25 @@ export function Header({
       <div className="flex items-center gap-3">
         {assignments.length > 0 && (
           <div className="flex items-center gap-2">
-            <label htmlFor="active-assignment-select" className="text-sm text-slate-500">
-              当前任务
-            </label>
-            <select
-              id="active-assignment-select"
+            <span className="text-sm text-slate-500">当前任务</span>
+            <Select
               aria-label="当前任务"
-              value={activeId ?? ''}
-              onChange={(e) => {
-                const nextId = Number(e.target.value);
-                if (Number.isFinite(nextId) && nextId > 0) {
-                  onSelectAssignment(nextId);
-                }
-              }}
-              className="max-w-xs rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-800 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-            >
-              {assignments.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.title}
-                </option>
-              ))}
-            </select>
+              className="min-w-[200px]"
+              value={activeId ?? undefined}
+              onChange={(nextId: number) => onSelectAssignment(nextId)}
+              options={assignments.map((a) => ({ value: a.id, label: a.title }))}
+              placeholder="请选择任务"
+              showSearch
+              optionFilterProp="label"
+              popupMatchSelectWidth={false}
+            />
           </div>
         )}
 
         {page !== 'review' && activeId !== null && (
-          <button
-            type="button"
-            onClick={onGoReview}
-            className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-indigo-700"
-          >
+          <Button type="primary" onClick={onGoReview}>
             {pendingCount > 0 ? `进入人工复核 (${pendingCount})` : '进入人工复核'}
-          </button>
+          </Button>
         )}
       </div>
     </header>

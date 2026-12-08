@@ -124,7 +124,8 @@ func (s *Server) handleCreateAssignment(w http.ResponseWriter, r *http.Request) 
 	rosterBytes, _ := json.Marshal(roster)
 
 	res, err := s.db.Exec(
-		`INSERT INTO assignments (owner_id, title, course_name, total_score, roster_json) VALUES (?, ?, ?, ?, ?)`,
+		`INSERT INTO assignments (owner_id, title, course_name, total_score, roster_json, created_at)
+		 VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
 		user.ID, title, courseName, totalScore, string(rosterBytes),
 	)
 	if err != nil {
@@ -235,88 +236,6 @@ func (s *Server) handleDeleteAssignment(w http.ResponseWriter, r *http.Request) 
 		"ok":         true,
 		"deleted_id": assignmentID,
 	})
-}
-
-func (s *Server) handleSeed408Demo(w http.ResponseWriter, r *http.Request) {
-	user := currentUser(r)
-
-	tx, err := s.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "开启事务失败")
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	res, err := tx.Exec(
-		`INSERT INTO assignments (owner_id, title, course_name, total_score, roster_json) VALUES (?, ?, ?, ?, '[]')`,
-		user.ID, "计组期中手写大题（第 2–5 章）", "计算机组成原理 (408)", 100.0,
-	)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "创建 408 示例任务失败")
-		return
-	}
-	assignmentID, _ := res.LastInsertId()
-
-	type presetSpec struct {
-		orderIndex int
-		questionNo string
-		tier       string
-		maxScore   float64
-	}
-	presets := []presetSpec{
-		{1, "第 1 题（简答）", model.TierL1Text, 20.0},
-		{2, "第 2 题（Cache）", model.TierL1DiagramCalc, 25.0},
-		{3, "第 3 题（原码乘）", model.TierL2BinaryVertical, 30.0},
-		{4, "第 4 题（图 3.13）", model.TierL3CircuitDrawing, 25.0},
-	}
-
-	for _, p := range presets {
-		draft := service.ReverseEngineerRubricFromTier(p.tier)
-		title, _ := draft["suggested_title"].(string)
-		diagBool, _ := draft["diagram_as_scoring_point"].(bool)
-		diagInt := 0
-		if diagBool {
-			diagInt = 1
-		}
-		var plugin any
-		if ps, ok := draft["verifier_plugin"].(string); ok && strings.TrimSpace(ps) != "" {
-			plugin = ps
-		}
-		paramsBytes, _ := json.Marshal(draft["verifier_params"])
-		if string(paramsBytes) == "null" || len(paramsBytes) == 0 {
-			paramsBytes = []byte("{}")
-		}
-		checklistBytes, _ := json.Marshal(draft["checklist_items"])
-		if string(checklistBytes) == "null" || len(checklistBytes) == 0 {
-			checklistBytes = []byte("[]")
-		}
-
-		_, err := tx.Exec(
-			`INSERT INTO assignment_questions (
-				assignment_id, order_index, question_no, title, capability_tier,
-				max_score, reference_image_id, diagram_as_scoring_point, verifier_plugin,
-				verifier_params_json, checklist_items_json, rubric_flags_json, custom_prompt
-			) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, '{}', '')`,
-			assignmentID, p.orderIndex, p.questionNo, title, p.tier,
-			p.maxScore, diagInt, plugin, string(paramsBytes), string(checklistBytes),
-		)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "写入 408 示例题目失败")
-			return
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		writeError(w, http.StatusInternalServerError, "提交 408 示例任务失败")
-		return
-	}
-
-	sum, err := s.buildAssignmentSummary(assignmentID)
-	if err != nil || sum == nil {
-		writeError(w, http.StatusInternalServerError, "读取示例任务失败")
-		return
-	}
-	writeJSON(w, http.StatusOK, sum)
 }
 
 func (s *Server) handleGetAssignment(w http.ResponseWriter, r *http.Request) {

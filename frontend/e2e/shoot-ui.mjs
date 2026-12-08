@@ -43,13 +43,17 @@ async function enterWorkbench() {
 
 await enterWorkbench();
 
-// 一键生成 408 示例任务(四题:L1_TEXT / L1_DIAGRAM_CALC / L2 / L3)并等待初评草案完成
-await page.getByRole('button', { name: '+ 生成 408 示例任务' }).click();
-await page.waitForFunction(
-  () => document.body.innerText.includes('已生成《计算机组成原理》(408) 四题示例任务'),
-  { timeout: 30000 },
-);
-await page.waitForTimeout(600); // 状态条/列表渲染稳定
+// 一键创建示例任务(由公开 API 构造,原 seed-408-demo 端点已删除)
+const demoRes = await page.request.post('/api/assignments', {
+  data: {
+    title: '计组期中手写大题（第 2–5 章）',
+    course_name: '计算机组成原理 (408)',
+    total_score: 100,
+  },
+});
+if (!demoRes.ok()) throw new Error(`创建示例任务失败: ${demoRes.status()}`);
+await page.reload();
+await page.waitForTimeout(800); // 列表渲染稳定
 
 /** 全页截图(2880 宽,与参照图同规格);先回顶,防 sticky 侧栏随滚动偏移。 */
 const shoot = async (file) => {

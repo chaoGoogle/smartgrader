@@ -1,6 +1,12 @@
 import React, { useMemo, useState } from 'react';
+import { Button, Card, Empty, Form, Input, InputNumber, Modal, Select, Table, Tag } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { AssignmentSummary } from '../api/client';
 import { PageId } from '../types';
+
+/** 常见课程与满分预设：优先下拉选择，特殊情况再手动输入。 */
+const COURSE_PRESETS = ['计算机组成原理', '数据结构', '操作系统', '计算机网络'];
+const CUSTOM = '__custom__';
 
 interface OverviewPageProps {
   assignments: AssignmentSummary[];
@@ -11,43 +17,59 @@ interface OverviewPageProps {
     course_name: string;
     total_score: number;
   }) => Promise<boolean>;
-  onSeedDemo: () => Promise<void>;
   onDeleteAssignment: (assignmentId: number, title: string) => Promise<void>;
   onOpenAssignment: (assignmentId: number, targetPage: PageId) => Promise<void>;
 }
+
+const kpiCard = (label: string, value: React.ReactNode, tone = 'text-slate-900') => (
+  <Card bordered style={{ borderRadius: 14 }} bodyStyle={{ padding: 20 }}>
+    <div className="text-sm font-medium text-slate-500">{label}</div>
+    <div className={`mt-2 text-2xl font-bold ${tone}`}>{value}</div>
+  </Card>
+);
 
 export function OverviewPage({
   assignments,
   activeId,
   busy,
   onCreateAssignment,
-  onSeedDemo,
   onDeleteAssignment,
   onOpenAssignment,
 }: OverviewPageProps): React.ReactElement {
   const [modalOpen, setModalOpen] = useState(false);
   const [title, setTitle] = useState('');
-  const [courseName, setCourseName] = useState('');
-  const [totalScore, setTotalScore] = useState('100');
+  const [courseSelect, setCourseSelect] = useState<string | undefined>(undefined);
+  const [courseCustom, setCourseCustom] = useState('');
+  const [scoreSelect, setScoreSelect] = useState<number | typeof CUSTOM>(100);
+  const [scoreCustom, setScoreCustom] = useState<number | null>(100);
   const [formError, setFormError] = useState('');
 
   const kpis = useMemo(() => {
     const submitted = assignments.reduce((acc, a) => acc + a.submitted_count, 0);
     const pending = assignments.reduce((acc, a) => acc + a.pending_review_count, 0);
     const confirmed = assignments.reduce((acc, a) => acc + a.confirmed_count, 0);
-    return {
-      totalTasks: assignments.length,
-      submitted,
-      pending,
-      confirmed,
-    };
+    return { totalTasks: assignments.length, submitted, pending, confirmed };
   }, [assignments]);
 
-  const handleSubmitCreate = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const courseOptions = useMemo(() => {
+    const set = new Set<string>(COURSE_PRESETS);
+    for (const a of assignments) {
+      const name = a.course_name.trim();
+      if (name) set.add(name);
+    }
+    return Array.from(set).map((c) => ({ value: c, label: c }));
+  }, [assignments]);
+
+  const closeModal = () => {
+    setModalOpen(false);
+    setFormError('');
+  };
+
+  const handleSubmitCreate = async () => {
     const cleanedTitle = title.trim();
-    const cleanedCourse = courseName.trim() || '未分类课程';
-    const score = Number(totalScore);
+    const cleanedCourse =
+      (courseSelect === CUSTOM ? courseCustom.trim() : (courseSelect ?? '').trim()) || '未分类课程';
+    const score = scoreSelect === CUSTOM ? Number(scoreCustom) : Number(scoreSelect);
     if (!cleanedTitle) {
       setFormError('请输入作业名称');
       return;
@@ -64,252 +86,186 @@ export function OverviewPage({
     });
     if (ok) {
       setTitle('');
-      setCourseName('');
-      setTotalScore('100');
-      setModalOpen(false);
+      setCourseSelect(undefined);
+      setCourseCustom('');
+      setScoreSelect(100);
+      setScoreCustom(100);
+      closeModal();
     }
   };
+
+  const statusTag = (a: AssignmentSummary) => {
+    if (a.submitted_count === 0) return <Tag color="default">待收图</Tag>;
+    if (a.can_publish_official) return <Tag color="success">可导出正式成绩</Tag>;
+    return <Tag color="warning">{a.pending_review_count} 份待复核</Tag>;
+  };
+
+  const columns: ColumnsType<AssignmentSummary> = [
+    {
+      title: '作业名称',
+      dataIndex: 'title',
+      key: 'title',
+      render: (_v, a) => (
+        <div>
+          <div className="font-semibold text-slate-900">{a.title}</div>
+          <div className="text-xs text-slate-500">
+            {a.course_name} · 满分 {a.total_score} 分
+          </div>
+        </div>
+      ),
+    },
+    {
+      title: '题目数',
+      dataIndex: 'question_count',
+      key: 'question_count',
+      render: (v: number) => `${v} 题`,
+    },
+    {
+      title: '已提交',
+      key: 'submitted',
+      render: (_v, a) =>
+        a.roster_count > 0 ? `${a.submitted_count} / ${a.roster_count} 份` : `${a.submitted_count} 份`,
+    },
+    {
+      title: '终审进度',
+      key: 'confirmed',
+      render: (_v, a) => `${a.confirmed_count} / ${a.submitted_count} 份`,
+    },
+    { title: '状态', key: 'status', render: (_v, a) => statusTag(a) },
+    {
+      title: '操作',
+      key: 'actions',
+      align: 'right',
+      render: (_v, a) => (
+        <div className="flex items-center justify-end gap-2">
+          <Button size="small" onClick={() => void onOpenAssignment(a.id, 'rubric')}>
+            配置题目
+          </Button>
+          <Button size="small" onClick={() => void onOpenAssignment(a.id, 'upload')}>
+            收图
+          </Button>
+          <Button size="small" type="primary" onClick={() => void onOpenAssignment(a.id, 'review')}>
+            复核
+          </Button>
+          <Button size="small" danger disabled={busy} onClick={() => void onDeleteAssignment(a.id, a.title)}>
+            删除
+          </Button>
+        </div>
+      ),
+    },
+  ];
 
   return (
     <div className="space-y-6">
       {/* 4 个真实 KPI 指标卡 */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="rounded-xl border border-slate-200 bg-white p-5">
-          <div className="text-sm font-medium text-slate-500">任务总数</div>
-          <div className="mt-2 text-2xl font-bold text-slate-900">{kpis.totalTasks}</div>
-        </div>
-        <div className="rounded-xl border border-slate-200 bg-white p-5">
-          <div className="text-sm font-medium text-slate-500">已提交份数</div>
-          <div className="mt-2 text-2xl font-bold text-slate-900">{kpis.submitted}</div>
-        </div>
-        <div className="rounded-xl border border-slate-200 bg-white p-5">
-          <div className="text-sm font-medium text-slate-500">待复核份数</div>
-          <div className="mt-2 text-2xl font-bold text-amber-600">{kpis.pending}</div>
-        </div>
-        <div className="rounded-xl border border-slate-200 bg-white p-5">
-          <div className="text-sm font-medium text-slate-500">已终审份数</div>
-          <div className="mt-2 text-2xl font-bold text-emerald-600">{kpis.confirmed}</div>
-        </div>
+        {kpiCard('任务总数', kpis.totalTasks)}
+        {kpiCard('已提交份数', kpis.submitted)}
+        {kpiCard('待复核份数', kpis.pending, 'text-amber-600')}
+        {kpiCard('已终审份数', kpis.confirmed, 'text-emerald-600')}
       </div>
 
       {/* 作业任务列表 */}
-      <div className="rounded-xl border border-slate-200 bg-white">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
+      <Card
+        bordered
+        style={{ borderRadius: 14 }}
+        bodyStyle={{ padding: 0 }}
+        title={
           <div>
-            <h2 className="text-base font-semibold text-slate-900">作业任务列表</h2>
-            <p className="mt-0.5 text-sm text-slate-500">按步骤配置题目、上传答卷并完成人工复核</p>
-          </div>
-          <div className="flex items-center gap-2.5">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void onSeedDemo()}
-              className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-            >
-              导入 408 示例
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => setModalOpen(true)}
-              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
-            >
-              + 新建任务
-            </button>
-          </div>
-        </div>
-
-        {assignments.length === 0 ? (
-          <div className="px-6 py-14 text-center">
-            <p className="text-sm text-slate-500">暂无作业任务，可新建任务或导入 408 示例任务开始使用。</p>
-            <div className="mt-4 flex justify-center gap-3">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => setModalOpen(true)}
-                className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
-              >
-                + 新建任务
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void onSeedDemo()}
-                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-              >
-                导入 408 示例
-              </button>
+            <div className="text-base font-semibold text-slate-900">作业任务列表</div>
+            <div className="mt-0.5 text-sm font-normal text-slate-500">
+              按步骤配置题目、上传答卷并完成人工复核
             </div>
+          </div>
+        }
+        extra={
+          <Button type="primary" disabled={busy} onClick={() => setModalOpen(true)}>
+            + 新建任务
+          </Button>
+        }
+      >
+        {assignments.length === 0 ? (
+          <div className="px-6 py-12 text-center">
+            <Empty description="暂无作业任务，点击「+ 新建任务」开始使用" />
+            <Button type="primary" className="mt-4" onClick={() => setModalOpen(true)}>
+              + 新建任务
+            </Button>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead>
-                <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                  <th className="px-5 py-3 font-medium">作业名称</th>
-                  <th className="px-4 py-3 font-medium">题目数</th>
-                  <th className="px-4 py-3 font-medium">已提交</th>
-                  <th className="px-4 py-3 font-medium">终审进度</th>
-                  <th className="px-4 py-3 font-medium">状态</th>
-                  <th className="px-5 py-3 text-right font-medium">操作</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200">
-                {assignments.map((a) => {
-                  const isActive = a.id === activeId;
-                  return (
-                    <tr
-                      key={a.id}
-                      className={isActive ? 'bg-indigo-50/40' : 'hover:bg-slate-50/70'}
-                    >
-                      <td className="px-5 py-3.5">
-                        <div className="font-semibold text-slate-900">{a.title}</div>
-                        <div className="text-xs text-slate-500">
-                          {a.course_name} · 满分 {a.total_score} 分
-                        </div>
-                      </td>
-                      <td className="px-4 py-3.5 text-slate-700">{a.question_count} 题</td>
-                      <td className="px-4 py-3.5 text-slate-700">
-                        {a.roster_count > 0
-                          ? `${a.submitted_count} / ${a.roster_count} 份`
-                          : `${a.submitted_count} 份`}
-                      </td>
-                      <td className="px-4 py-3.5 text-slate-700">
-                        {a.confirmed_count} / {a.submitted_count} 份
-                      </td>
-                      <td className="px-4 py-3.5">
-                        {a.submitted_count === 0 ? (
-                          <span className="inline-flex rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
-                            待收图
-                          </span>
-                        ) : a.can_publish_official ? (
-                          <span className="inline-flex rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-medium text-emerald-700">
-                            可导出正式成绩
-                          </span>
-                        ) : (
-                          <span className="inline-flex rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-medium text-amber-800">
-                            {a.pending_review_count} 份待复核
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-5 py-3.5">
-                        <div className="flex items-center justify-end gap-2">
-                          <button
-                            type="button"
-                            onClick={() => void onOpenAssignment(a.id, 'rubric')}
-                            className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                          >
-                            配置题目
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void onOpenAssignment(a.id, 'upload')}
-                            className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                          >
-                            收图
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void onOpenAssignment(a.id, 'review')}
-                            className="rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-700"
-                          >
-                            复核
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void onDeleteAssignment(a.id, a.title)}
-                            className="rounded-md border border-rose-200 bg-white px-2.5 py-1 text-xs font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-50"
-                          >
-                            删除
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+          <Table
+            rowKey="id"
+            size="middle"
+            columns={columns}
+            dataSource={assignments}
+            pagination={false}
+            rowClassName={(a) => (a.id === activeId ? 'bg-indigo-50/50' : '')}
+            scroll={{ x: 900 }}
+          />
         )}
-      </div>
+      </Card>
 
       {/* 新建任务模态框 */}
-      {modalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="w-full max-w-md rounded-xl bg-white p-6 shadow-xl">
-            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
-              <h3 className="text-base font-semibold text-slate-900">新建作业任务</h3>
-              <button
-                type="button"
-                onClick={() => setModalOpen(false)}
-                className="text-sm text-slate-400 hover:text-slate-600"
-              >
-                关闭
-              </button>
-            </div>
-            <form onSubmit={(e) => void handleSubmitCreate(e)} className="mt-4 space-y-4">
-              <div>
-                <label htmlFor="new-task-title" className="mb-1 block text-sm font-medium text-slate-700">
-                  作业名称
-                </label>
-                <input
-                  id="new-task-title"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  placeholder="例如：数据结构第 3 次课后作业"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                  required
-                />
-              </div>
-              <div>
-                <label htmlFor="new-task-course" className="mb-1 block text-sm font-medium text-slate-700">
-                  所属课程
-                </label>
-                <input
-                  id="new-task-course"
-                  value={courseName}
-                  onChange={(e) => setCourseName(e.target.value)}
-                  placeholder="例如：计算机组成原理"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                />
-              </div>
-              <div>
-                <label htmlFor="new-task-score" className="mb-1 block text-sm font-medium text-slate-700">
-                  作业满分
-                </label>
-                <input
-                  id="new-task-score"
-                  type="number"
-                  min={1}
-                  max={1000}
-                  step="1"
-                  value={totalScore}
-                  onChange={(e) => setTotalScore(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                />
-              </div>
-              {formError && <p className="text-sm text-rose-600">{formError}</p>}
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setModalOpen(false)}
-                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  disabled={busy}
-                  className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
-                >
-                  创建任务
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      <Modal
+        open={modalOpen}
+        title="新建作业任务"
+        onCancel={closeModal}
+        onOk={() => void handleSubmitCreate()}
+        okText="创建任务"
+        cancelText="取消"
+        confirmLoading={busy}
+        destroyOnClose
+      >
+        <Form layout="vertical" className="mt-2">
+          <Form.Item label="作业名称" required>
+            <Input
+              id="new-task-title"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="例如：数据结构第 3 次课后作业"
+              allowClear
+            />
+          </Form.Item>
+          <Form.Item label="所属课程">
+            <Select
+              value={courseSelect}
+              onChange={setCourseSelect}
+              placeholder="请选择课程"
+              options={[...courseOptions, { value: CUSTOM, label: '其他（手动输入）' }]}
+              allowClear
+            />
+            {courseSelect === CUSTOM && (
+              <Input
+                className="mt-2"
+                value={courseCustom}
+                onChange={(e) => setCourseCustom(e.target.value)}
+                placeholder="请输入课程名称"
+                aria-label="自定义课程名称"
+              />
+            )}
+          </Form.Item>
+          <Form.Item label="作业满分">
+            <Select<number | string>
+              value={scoreSelect}
+              onChange={(v) => setScoreSelect(v as number | typeof CUSTOM)}
+              options={[
+                ...[100, 50, 20, 10].map((s) => ({ value: s, label: `${s} 分` })),
+                { value: CUSTOM, label: '自定义' },
+              ]}
+            />
+            {scoreSelect === CUSTOM && (
+              <InputNumber
+                className="mt-2 w-full"
+                min={1}
+                max={1000}
+                value={scoreCustom}
+                onChange={(v) => setScoreCustom(v)}
+                aria-label="自定义满分"
+              />
+            )}
+          </Form.Item>
+          {formError && <p className="text-sm text-rose-600">{formError}</p>}
+        </Form>
+      </Modal>
     </div>
   );
 }

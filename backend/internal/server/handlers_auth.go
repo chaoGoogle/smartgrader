@@ -81,7 +81,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res, err := s.db.Exec(
-		`INSERT INTO teacher_users (username, display_name, password_hash, role, is_active) VALUES (?, ?, ?, ?, 1)`,
+		`INSERT INTO teacher_users (username, display_name, password_hash, role, is_active, created_at)
+		 VALUES (?, ?, ?, ?, 1, CURRENT_TIMESTAMP)`,
 		username, displayName, hash, role,
 	)
 	if err != nil {
@@ -189,7 +190,8 @@ func (s *Server) handleGuest(w http.ResponseWriter, _ *http.Request) {
 			return
 		}
 		res, err := s.db.Exec(
-			`INSERT INTO teacher_users (username, display_name, password_hash, role, is_active) VALUES (?, ?, ?, ?, 1)`,
+			`INSERT INTO teacher_users (username, display_name, password_hash, role, is_active, created_at)
+			 VALUES (?, ?, ?, ?, 1, CURRENT_TIMESTAMP)`,
 			guestUsername, guestDisplayName, hash, role,
 		)
 		if err != nil {

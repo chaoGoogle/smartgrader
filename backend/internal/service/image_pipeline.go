@@ -473,8 +473,9 @@ func IngestImage(
 	res, err := conn.Exec(
 		`INSERT INTO image_assets (
 			sha256, original_filename, original_size_bytes, archive_size_bytes,
-			width, height, archive_path, ocr_path, preview_path, thumb_path, allowed_owner_ids_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			width, height, archive_path, ocr_path, preview_path, thumb_path, allowed_owner_ids_json,
+			created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
 		sha, safeName, int64(len(rawBytes)), archiveSize,
 		width, height, archivePath, ocrPath, previewPath, thumbPath, string(ownersJSON),
 	)

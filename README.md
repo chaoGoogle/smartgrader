@@ -5,7 +5,7 @@
 
 ## 核心工作流
 
-1. **任务总览**：新建、编辑或删除作业任务，查看全班提交与复核进度，并支持一键导入 408 示例任务骨架。
+1. **任务总览**：新建、编辑或删除作业任务，查看全班提交与复核进度。
 2. **题目与评分标准**：按题配置题号、满分、题型分级（L1 简答/图框、L2 二进制竖式、L3 电路画图）、自定义评分说明、采分核查清单；支持上传标准参考图反推清单草案。
 3. **收图与初评**：拖拽或选择学生答卷图片（前端 EXIF 旋正与压缩、SHA-256 去重；Go 后端纯原生解码并派生 `archive` / `ocr` / `preview` / `thumb` 四级图），支持整班并发 OCR 转写与分级初评。
    - **L1（简答 / 图框计算）**：相关性校验 + 语义大模型精修（支持题目级 `custom_prompt`）+ Cache 位宽与地址框验算。
@@ -42,13 +42,13 @@ smartgrader/
 │   │   └── utils/               # imageSlimmer（浏览器端 EXIF 旋正与 WebP 压缩）
 │   ├── scripts/run-vitest.mjs   # Windows 盘符大小写规范化启动包装
 │   └── e2e/                     # Playwright 全栈 E2E 用例（7 个 spec）
-├── start-dev.ps1 / build-exe.bat
+├── start-dev.bat / build-exe.bat
 └── .env.example
 ```
 
 ## 技术栈
 
-- **前端**：React 18 + TypeScript + Vite 6 + Tailwind CSS 3 + Vitest + Playwright
+- **前端**：React 18 + TypeScript + Vite 6 + Tailwind CSS 3 + **Ant Design 5**（按需命名导入，圆角主题）+ Vitest + Playwright
 - **后端**：Go 1.24+（标准库 `net/http`）+ `modernc.org/sqlite`（纯 Go SQLite）+ `golang-jwt/jwt/v5` + `x/crypto` + `x/image` + `excelize/v2`
 - **OCR 服务**：支持本地 OpenAI 兼容多模态推理框架（如 LM Studio `http://localhost:1234/v1`，自动防 OOM 单图逐行转写）或 `POST /layout-parsing` 协议服务（含离线 Mock 模式）
 - **语义大模型**：OpenAI 兼容 `/chat/completions` 协议（默认本地 LM Studio `mmpro`，支持 DeepSeek / Qwen / Ollama / vLLM 及离线 Mock 模式）
@@ -57,12 +57,12 @@ smartgrader/
 
 > **免登录访客会话**：首开前端自动调用 `POST /api/auth/guest` 幂等建立默认教师会话，无需手动注册/登录即可使用；多教师租户隔离仍通过注册/登录 API 支持。
 >
-> **一键启动（Windows）**：在仓库根目录执行 `.\start-dev.ps1`，自动编译 Go 后端 `smartgrader-server.exe` 并拉起后端 `:8000` 与前端 `:5173`；停止执行 `.\start-dev.ps1 -Stop`。
+> **一键启动（Windows）**：在仓库根目录执行 `.\start-dev.bat`，自动编译 Go 后端 `smartgrader-server.exe` 并拉起后端 `:8000` 与前端 `:5173`；停止执行 `.\start-dev.bat stop`。
 >
-> **直连本地加速框架（如 LM Studio）**：默认离线 Mock；在前端「引擎设置」页取消勾选 Mock 模式，并将 OCR 与大模型地址均指向 `http://localhost:1234/v1`（模型名 `mmpro`），系统会自动启用单图防 OOM 逐行 OCR 调度（EXIF 旋正 + 1536px 缩放 + 并发=1）。
+> **直连本地加速框架（如 LM Studio）**：默认真实调用；OCR 与大模型地址默认均指向 `http://localhost:1234/v1`（模型名 `mmpro`），系统会自动启用单图防 OOM 逐行 OCR 调度（EXIF 旋正 + 1536px 缩放 + 并发=1）。无 GPU / 无本地服务时在前端「引擎设置」页勾选离线 Mock 模式。
 
 ```bash
-# 0. 可选：复制配置模板（不建 .env 时默认走离线 Mock 模式）
+# 0. 可选：复制配置模板（不建 .env 时默认走内置默认值：真实调用本地 LM Studio）
 Copy-Item .env.example backend\.env    # PowerShell
 # cp .env.example backend/.env          # Linux / macOS / Git Bash
 

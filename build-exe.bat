@@ -67,7 +67,7 @@ pushd "%BACKEND%"
 set "CGO_ENABLED=0"
 set "GOOS=windows"
 set "GOARCH=amd64"
-go build -tags embed_frontend -trimpath -ldflags="-s -w" -o "%OUT_EXE%" ./cmd/server
+go build -tags embed_frontend -trimpath -buildvcs=false -ldflags="-s -w" -o "%OUT_EXE%" ./cmd/server
 set "BUILD_ERR=%ERRORLEVEL%"
 popd
 

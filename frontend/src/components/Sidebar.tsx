@@ -1,4 +1,5 @@
 import React from 'react';
+import { Badge, Button } from 'antd';
 import { AssignmentDetail, TeacherProfile } from '../api/client';
 import { PageId } from '../types';
 
@@ -52,9 +53,13 @@ export function Sidebar({
         collapsed ? 'w-16 px-2 py-4' : 'w-56 p-4'
       }`}
     >
-      <div className={`mb-5 flex items-center border-b border-slate-800 pb-4 ${collapsed ? 'justify-center' : 'justify-between'}`}>
+      <div
+        className={`mb-5 flex items-center border-b border-slate-800 pb-4 ${
+          collapsed ? 'justify-center' : 'justify-between'
+        }`}
+      >
         <div className="flex items-center gap-2.5 overflow-hidden">
-          <div className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-indigo-600 text-sm font-bold text-white">
+          <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-indigo-600 text-sm font-bold text-white">
             SG
           </div>
           {!collapsed && (
@@ -65,28 +70,30 @@ export function Sidebar({
           )}
         </div>
         {!collapsed && (
-          <button
-            type="button"
+          <Button
+            type="text"
+            size="small"
             onClick={onToggleCollapse}
             title="收起侧边栏"
             aria-label="收起侧边栏"
-            className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+            className="!text-slate-400 hover:!bg-slate-800 hover:!text-white"
           >
             «
-          </button>
+          </Button>
         )}
       </div>
 
       {collapsed && (
-        <button
-          type="button"
+        <Button
+          type="text"
+          block
           onClick={onToggleCollapse}
           title="展开侧边栏"
           aria-label="展开侧边栏"
-          className="mb-3 rounded-md py-1 text-center text-xs text-slate-400 hover:bg-slate-800 hover:text-white"
+          className="mb-3 !text-xs !text-slate-400 hover:!bg-slate-800 hover:!text-white"
         >
           »
-        </button>
+        </Button>
       )}
 
       <nav className="flex-1 space-y-1">
@@ -94,34 +101,41 @@ export function Sidebar({
           const badge = getBadge(nav.id);
           const active = page === nav.id;
           return (
-            <button
+            <Button
               key={nav.id}
-              type="button"
+              block
+              type={active ? 'primary' : 'text'}
               title={nav.label}
               onClick={() => onNavigate(nav.id)}
-              className={`flex w-full items-center rounded-lg text-left text-sm font-medium transition ${
-                collapsed ? 'justify-center px-2 py-2.5' : 'justify-between px-3 py-2.5'
-              } ${
-                active
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+              className={`!flex !h-auto !items-center ${
+                collapsed ? '!justify-center !px-2 !py-2.5' : '!justify-between !px-3 !py-2.5'
+              } !text-sm !font-medium ${
+                active ? '!bg-indigo-600 !text-white' : '!text-slate-300 hover:!bg-slate-800 hover:!text-white'
               }`}
             >
               <span className="truncate">{collapsed ? nav.short : nav.label}</span>
               {!collapsed && badge && (
-                <span
-                  className={`ml-2 shrink-0 rounded-full px-2 py-0.5 text-xs font-semibold ${
-                    badge.tone === 'amber'
-                      ? 'bg-amber-500/20 text-amber-300'
-                      : badge.tone === 'emerald'
-                        ? 'bg-emerald-500/20 text-emerald-300'
-                        : 'bg-slate-700 text-slate-200'
-                  }`}
-                >
-                  {badge.text}
-                </span>
+                <Badge
+                  count={badge.text}
+                  style={{
+                    backgroundColor:
+                      badge.tone === 'amber'
+                        ? 'rgba(245,158,11,0.2)'
+                        : badge.tone === 'emerald'
+                          ? 'rgba(16,185,129,0.2)'
+                          : 'rgba(51,65,85,1)',
+                    color:
+                      badge.tone === 'amber'
+                        ? '#fcd34d'
+                        : badge.tone === 'emerald'
+                          ? '#6ee7b7'
+                          : '#e2e8f0',
+                    boxShadow: 'none',
+                    fontWeight: 600,
+                  }}
+                />
               )}
-            </button>
+            </Button>
           );
         })}
       </nav>
@@ -135,7 +149,7 @@ export function Sidebar({
             {currentUser.display_name.slice(0, 1)}
           </div>
         ) : (
-          <div className="rounded-lg bg-slate-800/80 px-3 py-2.5">
+          <div className="rounded-xl bg-slate-800/80 px-3 py-2.5">
             <div className="truncate text-sm font-semibold text-white">{currentUser.display_name}</div>
             <div className="text-xs text-slate-400">
               {currentUser.role === 'admin' ? '系统管理员' : '授课教师'}

@@ -1,7 +1,7 @@
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, test } from '@playwright/test';
-import { registerAndEnter } from './helpers';
+import { createDemoAssignment, registerAndEnter } from './helpers';
 
 /** 上传夹具:48×32 渐变 PNG(e2e/fixtures/make-sample-png.mjs 生成)。 */
 const FIXTURE = resolve(dirname(fileURLToPath(import.meta.url)), 'fixtures/e2e-sample-photo.png');
@@ -15,8 +15,7 @@ const FIXTURE = resolve(dirname(fileURLToPath(import.meta.url)), 'fixtures/e2e-s
 test('上传瘦身:重复选同一文件 → 瘦身日志 + SHA-256 秒传 + 绑定提交', async ({ page }) => {
   await page.goto('/');
   await registerAndEnter(page, 'upload');
-  await page.getByRole('button', { name: '导入 408 示例' }).first().click();
-  await expect(page.getByText(/已导入《计算机组成原理》/)).toBeVisible();
+  await createDemoAssignment(page);
 
   await page.locator('aside').getByRole('button', { name: /收图与初评/ }).click();
   const fileInput = page.locator('input[type="file"][multiple]');

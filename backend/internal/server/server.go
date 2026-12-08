@@ -120,7 +120,6 @@ func (s *Server) buildHandler() http.Handler {
 	// Assignments & Questions
 	mux.HandleFunc("GET /api/assignments", s.requireAuth(s.handleListAssignments))
 	mux.HandleFunc("POST /api/assignments", s.requireAuth(s.handleCreateAssignment))
-	mux.HandleFunc("POST /api/assignments/seed-408-demo", s.requireAuth(s.handleSeed408Demo))
 	mux.HandleFunc("GET /api/assignments/{assignment_id}", s.requireAuth(s.handleGetAssignment))
 	mux.HandleFunc("PATCH /api/assignments/{assignment_id}", s.requireAuth(s.handlePatchAssignment))
 	mux.HandleFunc("DELETE /api/assignments/{assignment_id}", s.requireAuth(s.handleDeleteAssignment))

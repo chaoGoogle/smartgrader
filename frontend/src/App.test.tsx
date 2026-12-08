@@ -36,7 +36,6 @@ vi.mock('./api/client', () => ({
   guestTeacher: vi.fn(),
   reverseRubricImage: vi.fn(),
   saveSettings: vi.fn(),
-  seed408Demo: vi.fn(),
   setUnauthorizedHandler: vi.fn(),
   testLlmConnection: vi.fn(),
   testOcrConnection: vi.fn(),
@@ -187,12 +186,12 @@ describe('App 冒烟', () => {
     expect(screen.queryByRole('button', { name: '登录工作台' })).not.toBeInTheDocument();
   });
 
-  it('访客会话建立失败：渲染加载失败提示', async () => {
+  it('访客会话建立失败：弹出失败提示', async () => {
     vi.mocked(client.fetchCurrentUser).mockResolvedValue(null);
     vi.mocked(client.guestTeacher).mockRejectedValue(new Error('访客接口不可用'));
 
     render(<App />);
-    expect(await screen.findByText(/加载失败：访客接口不可用/)).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent('失败');
   });
 
   it('无任务时切换子页面显示清晰空状态提示而非白屏', async () => {
@@ -202,13 +201,19 @@ describe('App 冒烟', () => {
     expect(await screen.findByText(/暂无作业任务/)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: '题目与标准' }));
-    expect(screen.getByText('尚未选择作业任务')).toBeInTheDocument();
+    expect(
+      await screen.findByText('尚未选择作业任务', {}, { timeout: 5000 }),
+    ).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: '收图与初评' }));
-    expect(screen.getByText('尚未选择作业任务')).toBeInTheDocument();
+    expect(
+      await screen.findByText('尚未选择作业任务', {}, { timeout: 5000 }),
+    ).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: '学情与导出' }));
-    expect(screen.getByText('尚未选择作业任务')).toBeInTheDocument();
+    expect(
+      await screen.findByText('尚未选择作业任务', {}, { timeout: 5000 }),
+    ).toBeInTheDocument();
   });
 });
 
@@ -242,7 +247,7 @@ describe('App 行为：复核台分数草稿与终审提交', () => {
     await user.type(scoreInput, '12');
     expect(scoreInput.value).toBe('12');
 
-    await user.click(screen.getByRole('button', { name: /确认终审并切换下一份/ }));
+    await user.click(await screen.findByRole('button', { name: /确认终审并切换下一份/ }));
     await waitFor(() =>
       expect(client.confirmSubmission).toHaveBeenCalledWith(
         101,
@@ -276,13 +281,13 @@ describe('App 行为：safeQuestionIdx clamp', () => {
     await screen.findByRole('cell', { name: /408 第 8 轮作业/ });
 
     await user.click(screen.getByRole('button', { name: '题目与标准' }));
-    expect(screen.getByText('题目列表 (3)')).toBeInTheDocument();
+    expect(await screen.findByText('题目列表 (3)')).toBeInTheDocument();
     await user.click(screen.getByText('Cache 直接映射'));
     const q2Btn = screen.getByText('Cache 直接映射').closest('button') as HTMLButtonElement;
     expect(q2Btn.className).toContain('border-indigo-600');
 
     await user.click(screen.getByRole('button', { name: /进入人工复核/ }));
-    await user.click(screen.getByRole('button', { name: /确认终审并切换下一份/ }));
+    await user.click(await screen.findByRole('button', { name: /确认终审并切换下一份/ }));
     await waitFor(() => expect(client.confirmSubmission).toHaveBeenCalled());
 
     await user.click(screen.getByRole('button', { name: '题目与标准' }));

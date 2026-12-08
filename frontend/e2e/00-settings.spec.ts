@@ -36,7 +36,7 @@ test('设置页:管理员带空格地址保存后规范化回显;普通教师为
     // 带首尾空格的地址 → 后端 validate_outbound_url strip 后持久化 → 受控输入框回显规范地址
     await urlInput.fill('  http://127.0.0.1:9000/layout-parsing  ');
     await page.getByRole('button', { name: '保存配置' }).click();
-    await expect(page.getByText('已保存服务配置。')).toBeVisible();
+    await expect(page.getByRole('status').first()).toHaveText('成功');
     await expect(urlInput).toHaveValue('http://127.0.0.1:9000/layout-parsing');
   } else {
     // 普通教师:只读横幅 + 保存按钮禁用

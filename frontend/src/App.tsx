@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
   AnalyticsResponse,
   AssignmentDetail,
   AssignmentSummary,
@@ -9,6 +9,8 @@ import {
   RuntimeSettings,
   SubmissionDetail,
   TeacherProfile,
+} from './api/client';
+import {
   confirmSubmission,
   createAssignment,
   createQuestion,
@@ -25,7 +27,6 @@ import {
   guestTeacher,
   reverseRubricImage,
   saveSettings,
-  seed408Demo,
   setUnauthorizedHandler,
   testLlmConnection,
   testOcrConnection,
@@ -35,15 +36,29 @@ import {
 } from './api/client';
 import { Header } from './components/Header';
 import { Sidebar } from './components/Sidebar';
+import { ToastViewport, useToasts } from './components/Toast';
 import { clearPrefetchCache, usePrefetchNext } from './hooks/usePrefetchNext';
-import { AnalyticsPage } from './pages/AnalyticsPage';
 import { OverviewPage } from './pages/OverviewPage';
-import { ReviewPage } from './pages/ReviewPage';
-import { RubricPage } from './pages/RubricPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { UploadPage } from './pages/UploadPage';
-import { PageId, ReviewMode, UploadLogItem } from './types';
-import { SlimmedImageResult, slimImageBeforeUpload } from './utils/imageSlimmer';
+import type { PageId, ReviewMode, UploadLogItem } from './types';
+import { slimImageBeforeUpload } from './utils/imageSlimmer';
+import type { SlimmedImageResult } from './utils/imageSlimmer';
+
+// 子页面按需加载：首屏只打包 OverviewPage，其余页面切到时才下载对应 chunk。
+const AnalyticsPage = React.lazy(() =>
+  import('./pages/AnalyticsPage').then((m) => ({ default: m.AnalyticsPage })),
+);
+const ReviewPage = React.lazy(() =>
+  import('./pages/ReviewPage').then((m) => ({ default: m.ReviewPage })),
+);
+const RubricPage = React.lazy(() =>
+  import('./pages/RubricPage').then((m) => ({ default: m.RubricPage })),
+);
+const SettingsPage = React.lazy(() =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })),
+);
+const UploadPage = React.lazy(() =>
+  import('./pages/UploadPage').then((m) => ({ default: m.UploadPage })),
+);
 
 let uploadLogSeq = 0;
 
@@ -69,8 +84,8 @@ export default function App(): React.ReactElement {
   const [analytics, setAnalytics] = useState<AnalyticsResponse | null>(null);
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null);
   const [uploadLogs, setUploadLogs] = useState<UploadLogItem[]>([]);
-  const [statusMsg, setStatusMsg] = useState('');
   const [busy, setBusy] = useState(false);
+  const { toasts, notify } = useToasts();
 
   const refreshSeqRef = useRef(0);
   const inflightAbortRef = useRef<AbortController | null>(null);
@@ -134,15 +149,15 @@ export default function App(): React.ReactElement {
           setCurrentUser(res.user);
           void bootstrap();
         })
-        .catch(() => setStatusMsg('重建访客会话失败'));
+        .catch(() => notify('失败', 'error'));
     });
     return () => setUnauthorizedHandler(null);
   }, [bootstrap]);
 
   useEffect(() => {
-    bootstrap().catch((err) => {
+    bootstrap().catch(() => {
       setAuthChecked(true);
-      setStatusMsg(`加载失败：${(err as Error).message}`);
+      notify('失败', 'error');
     });
   }, [bootstrap]);
 
@@ -180,8 +195,8 @@ export default function App(): React.ReactElement {
       setReviewMode('paper');
       try {
         await refreshActiveAssignment(aid);
-      } catch (err) {
-        setStatusMsg(`切换任务失败：${(err as Error).message}`);
+      } catch {
+        notify('失败', 'error');
       }
     },
     [refreshActiveAssignment],
@@ -208,11 +223,11 @@ export default function App(): React.ReactElement {
       setReviewIdx(0);
       setSelectedQuestionIdx(0);
       await refreshActiveAssignment(created.id);
-      setStatusMsg(`已创建作业任务「${created.title}」。`);
+      notify('成功', 'success');
       setPage('rubric');
       return true;
-    } catch (err) {
-      setStatusMsg(`创建任务失败：${(err as Error).message}`);
+    } catch {
+      notify('失败', 'error');
       return false;
     } finally {
       setBusy(false);
@@ -233,26 +248,9 @@ export default function App(): React.ReactElement {
           clearActiveWorkspace();
         }
       }
-      setStatusMsg(`已删除作业任务「${title}」。`);
-    } catch (err) {
-      setStatusMsg(`删除任务失败：${(err as Error).message}`);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSeedDemo = async () => {
-    setBusy(true);
-    try {
-      const created = await seed408Demo();
-      setActiveId(created.id);
-      setReviewIdx(0);
-      setSelectedQuestionIdx(0);
-      setAssignments(await fetchAssignments());
-      await refreshActiveAssignment(created.id);
-      setStatusMsg('已导入《计算机组成原理》(408) 示例任务。');
-    } catch (err) {
-      setStatusMsg(`导入示例失败：${(err as Error).message}`);
+      notify('成功', 'success');
+    } catch {
+      notify('失败', 'error');
     } finally {
       setBusy(false);
     }
@@ -266,10 +264,10 @@ export default function App(): React.ReactElement {
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
       setSelectedQuestionIdx((detail?.questions.length ?? 0));
-      setStatusMsg(`已添加题目「${payload.question_no} · ${payload.title}」。`);
+      notify('成功', 'success');
       return true;
-    } catch (err) {
-      setStatusMsg(`新增题目失败：${(err as Error).message}`);
+    } catch {
+      notify('失败', 'error');
       return false;
     } finally {
       setBusy(false);
@@ -283,24 +281,24 @@ export default function App(): React.ReactElement {
       await updateQuestion(questionId, payload);
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
-      setStatusMsg(`已保存题目「${payload.question_no}」的评分标准。`);
-    } catch (err) {
-      setStatusMsg(`保存题目失败：${(err as Error).message}`);
+      notify('成功', 'success');
+    } catch {
+      notify('失败', 'error');
     } finally {
       setBusy(false);
     }
   };
 
-  const handleDeleteQuestion = async (questionId: number, title: string) => {
+  const handleDeleteQuestion = async (questionId: number) => {
     if (!activeId) return;
     setBusy(true);
     try {
       await deleteQuestion(questionId);
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
-      setStatusMsg(`已删除题目「${title}」。`);
-    } catch (err) {
-      setStatusMsg(`删除题目失败：${(err as Error).message}`);
+      notify('成功', 'success');
+    } catch {
+      notify('失败', 'error');
     } finally {
       setBusy(false);
     }
@@ -330,9 +328,9 @@ export default function App(): React.ReactElement {
         custom_prompt: question.custom_prompt,
       });
       await refreshActiveAssignment(activeId);
-      setStatusMsg(`已上传标准参考图并更新采分清单：${res.note}`);
-    } catch (err) {
-      setStatusMsg(`标准图处理失败：${(err as Error).message}`);
+      notify('成功', 'success');
+    } catch {
+      notify('失败', 'error');
     } finally {
       setBusy(false);
     }
@@ -368,14 +366,10 @@ export default function App(): React.ReactElement {
       }
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
-      setStatusMsg(
-        autoGrade
-          ? `已上传 ${studentName} 的答卷并完成初评。`
-          : `已上传 ${studentName} 的答卷。`,
-      );
+      notify('成功', 'success');
       return true;
-    } catch (err) {
-      setStatusMsg(`上传或初评失败：${(err as Error).message}`);
+    } catch {
+      notify('失败', 'error');
       return false;
     } finally {
       setBusy(false);
@@ -386,18 +380,18 @@ export default function App(): React.ReactElement {
     if (!activeId) return;
     setBusy(true);
     try {
-      const res = await triggerGrading(activeId);
+      await triggerGrading(activeId);
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
-      setStatusMsg(`已完成批量初评，共处理 ${res.processed_count} 份答卷。`);
-    } catch (err) {
-      setStatusMsg(`批量初评失败：${(err as Error).message}`);
+      notify('成功', 'success');
+    } catch {
+      notify('失败', 'error');
     } finally {
       setBusy(false);
     }
   };
 
-  const handleDeleteSubmission = async (submissionId: number, studentName: string) => {
+  const handleDeleteSubmission = async (submissionId: number) => {
     if (!activeId) return;
     setBusy(true);
     try {
@@ -405,9 +399,9 @@ export default function App(): React.ReactElement {
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
       setReviewIdx(0);
-      setStatusMsg(`已删除 ${studentName} 的提交记录。`);
-    } catch (err) {
-      setStatusMsg(`删除提交失败：${(err as Error).message}`);
+      notify('成功', 'success');
+    } catch {
+      notify('失败', 'error');
     } finally {
       setBusy(false);
     }
@@ -474,10 +468,10 @@ export default function App(): React.ReactElement {
         );
         setReviewIdx(nextPendingIdx >= 0 ? nextPendingIdx : 0);
       }
-      setStatusMsg(`已完成 ${currentSub.student_name}（${currentSub.student_no}）的人工终审确认。`);
+      notify('成功', 'success');
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
-      setStatusMsg(`终审提交失败：${(err as Error).message}`);
+      notify('失败', 'error');
     } finally {
       setBusy(false);
     }
@@ -504,37 +498,34 @@ export default function App(): React.ReactElement {
       };
       const saved = await saveSettings(payload);
       setRuntimeSettings(saved);
-      setStatusMsg('已保存服务配置。');
+      notify('成功', 'success');
       return true;
-    } catch (err) {
-      setStatusMsg(`保存配置失败：${(err as Error).message}`);
+    } catch {
+      notify('失败', 'error');
       return false;
     } finally {
       setBusy(false);
     }
   };
 
+  // 连通性探测不动全局 busy，避免整页表单被禁用造成闪烁；按钮自身的加载态由 SettingsPage 维护。
   const handleTestOcr = async () => {
-    setBusy(true);
     try {
       const probe = await testOcrConnection();
-      setStatusMsg(`OCR 连通性检测：${probe.detail}（${probe.endpoint}）`);
-    } catch (err) {
-      setStatusMsg(`OCR 连通性检测失败：${(err as Error).message}`);
-    } finally {
-      setBusy(false);
+      notify(probe.ok ? '成功' : '失败', probe.ok ? 'success' : 'error');
+    } catch {
+      notify('失败', 'error');
     }
   };
 
-  const handleTestLlm = async () => {
-    setBusy(true);
+  const handleTestLlm = async (): Promise<string[]> => {
     try {
       const probe = await testLlmConnection();
-      setStatusMsg(`大模型连通性检测：${probe.detail}（${probe.endpoint}）`);
-    } catch (err) {
-      setStatusMsg(`大模型连通性检测失败：${(err as Error).message}`);
-    } finally {
-      setBusy(false);
+      notify(probe.ok ? '成功' : '失败', probe.ok ? 'success' : 'error');
+      return probe.models ?? [];
+    } catch {
+      notify('失败', 'error');
+      return [];
     }
   };
 
@@ -549,7 +540,8 @@ export default function App(): React.ReactElement {
   if (!currentUser) {
     return (
       <div className="grid min-h-screen place-items-center bg-slate-50 p-4 text-sm text-slate-500">
-        {statusMsg || '正在准备工作台…'}
+        正在准备工作台…
+        <ToastViewport toasts={toasts} />
       </div>
     );
   }
@@ -577,29 +569,18 @@ export default function App(): React.ReactElement {
           pendingCount={pendingCount}
         />
 
-        {statusMsg && (
-          <div className="border-b border-indigo-200 bg-indigo-50 px-6 py-2.5 text-sm text-indigo-900">
-            <div className="flex items-center justify-between gap-4">
-              <span>{statusMsg}</span>
-              <button
-                type="button"
-                onClick={() => setStatusMsg('')}
-                className="shrink-0 font-medium text-indigo-700 hover:text-indigo-900"
-              >
-                关闭
-              </button>
-            </div>
-          </div>
-        )}
+        <ToastViewport toasts={toasts} />
 
         <main className={page === 'review' ? 'min-w-0 flex-1' : 'min-w-0 flex-1 px-6 py-5'}>
+          <Suspense
+            fallback={<div className="p-6 text-sm text-slate-500">正在加载页面…</div>}
+          >
           {page === 'overview' && (
             <OverviewPage
               assignments={assignments}
               activeId={activeId}
               busy={busy}
               onCreateAssignment={handleCreateAssignment}
-              onSeedDemo={handleSeedDemo}
               onDeleteAssignment={handleDeleteAssignment}
               onOpenAssignment={handleOpenAssignment}
             />
@@ -680,6 +661,7 @@ export default function App(): React.ReactElement {
               onTestLlm={handleTestLlm}
             />
           )}
+          </Suspense>
         </main>
       </div>
     </div>

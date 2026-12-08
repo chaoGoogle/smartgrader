@@ -338,8 +338,8 @@ func (s *Server) handleUpsertSubmission(w http.ResponseWriter, r *http.Request) 
 			`INSERT INTO submissions (
 				assignment_id, student_no, student_name, page_image_ids_json,
 				review_status, priority_score, priority_tags_json, ai_draft_total,
-				final_total, teacher_comment, confirmed_at
-			) VALUES (?, ?, ?, ?, ?, 0.0, '[]', 0.0, NULL, '', NULL)`,
+				final_total, teacher_comment, confirmed_at, created_at
+			) VALUES (?, ?, ?, ?, ?, 0.0, '[]', 0.0, NULL, '', NULL, CURRENT_TIMESTAMP)`,
 			assignmentID, studentNo, studentName, string(pageBytes), model.StatusPendingOCR,
 		)
 		if err != nil {

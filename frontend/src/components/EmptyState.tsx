@@ -1,4 +1,5 @@
 import React from 'react';
+import { Button, Empty } from 'antd';
 
 interface EmptyStateProps {
   title: string;
@@ -18,31 +19,29 @@ export function EmptyState({
   onSecondaryAction,
 }: EmptyStateProps): React.ReactElement {
   return (
-    <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center">
-      <h2 className="text-base font-semibold text-slate-900">{title}</h2>
-      <p className="mt-2 max-w-md text-sm text-slate-500">{description}</p>
-      {(actionLabel || secondaryLabel) && (
-        <div className="mt-5 flex items-center gap-3">
-          {actionLabel && onAction && (
-            <button
-              type="button"
-              onClick={onAction}
-              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
-            >
-              {actionLabel}
-            </button>
-          )}
-          {secondaryLabel && onSecondaryAction && (
-            <button
-              type="button"
-              onClick={onSecondaryAction}
-              className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-            >
-              {secondaryLabel}
-            </button>
-          )}
-        </div>
-      )}
+    <div className="rounded-2xl border border-dashed border-slate-300 bg-white px-6 py-14">
+      <Empty
+        image={Empty.PRESENTED_IMAGE_SIMPLE}
+        description={
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">{title}</h2>
+            <p className="mt-1 max-w-md text-sm text-slate-500">{description}</p>
+          </div>
+        }
+      >
+        {(actionLabel || secondaryLabel) && (
+          <div className="flex items-center justify-center gap-3">
+            {actionLabel && onAction && (
+              <Button type="primary" onClick={onAction}>
+                {actionLabel}
+              </Button>
+            )}
+            {secondaryLabel && onSecondaryAction && (
+              <Button onClick={onSecondaryAction}>{secondaryLabel}</Button>
+            )}
+          </div>
+        )}
+      </Empty>
     </div>
   );
 }

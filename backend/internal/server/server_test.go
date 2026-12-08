@@ -18,6 +18,7 @@ import (
 	"smartgrader/backend/internal/config"
 	"smartgrader/backend/internal/db"
 	"smartgrader/backend/internal/model"
+	"smartgrader/backend/internal/service"
 )
 
 func newTestServer(t *testing.T) *Server {
@@ -320,18 +321,73 @@ func TestSettingsAdminAndSecretPreservation(t *testing.T) {
 	}
 }
 
+// createDemoAssignment 通过公开 API 创建 4 题（L1/L1-Diagram/L2/L3）示例任务。
+func createDemoAssignment(t *testing.T, srv *Server, tok string) AssignmentSummary {
+	t.Helper()
+	rec := doJSON(t, srv, http.MethodPost, "/api/assignments", tok, map[string]any{
+		"title":       "计组期中手写大题（第 2–5 章）",
+		"course_name": "计算机组成原理 (408)",
+		"total_score": 100,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create demo assignment = %d: %s", rec.Code, rec.Body.String())
+	}
+	var created AssignmentSummary
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+
+	presets := []struct {
+		orderIndex int
+		questionNo string
+		tier       string
+		maxScore   float64
+	}{
+		{1, "第 1 题（简答）", model.TierL1Text, 20},
+		{2, "第 2 题（Cache）", model.TierL1DiagramCalc, 25},
+		{3, "第 3 题（原码乘）", model.TierL2BinaryVertical, 30},
+		{4, "第 4 题（图 3.13）", model.TierL3CircuitDrawing, 25},
+	}
+	for _, p := range presets {
+		draft := service.ReverseEngineerRubricFromTier(p.tier)
+		payload := map[string]any{
+			"order_index":              p.orderIndex,
+			"question_no":              p.questionNo,
+			"title":                    draft["suggested_title"],
+			"capability_tier":          p.tier,
+			"max_score":                p.maxScore,
+			"diagram_as_scoring_point": draft["diagram_as_scoring_point"],
+			"verifier_params_json":     draft["verifier_params"],
+			"checklist_items_json":     draft["checklist_items"],
+			"custom_prompt":            "",
+		}
+		if plugin, ok := draft["verifier_plugin"].(string); ok && plugin != "" {
+			payload["verifier_plugin"] = plugin
+		}
+		qRec := doJSON(t, srv, http.MethodPost,
+			fmt.Sprintf("/api/assignments/%d/questions", created.ID), tok, payload)
+		if qRec.Code != http.StatusOK {
+			t.Fatalf("create demo question %s = %d: %s", p.questionNo, qRec.Code, qRec.Body.String())
+		}
+	}
+
+	listRec := doJSON(t, srv, http.MethodGet, "/api/assignments", tok, nil)
+	var list []AssignmentSummary
+	_ = json.Unmarshal(listRec.Body.Bytes(), &list)
+	for _, a := range list {
+		if a.ID == created.ID {
+			return a
+		}
+	}
+	t.Fatalf("created demo assignment %d not found in list", created.ID)
+	return AssignmentSummary{}
+}
+
 func TestFullGradingWorkflowAndReviewGate(t *testing.T) {
 	srv := newTestServer(t)
 	tokA, _ := registerUser(t, srv, "teacher_a", "老师A", "password123")
 	tokB, _ := registerUser(t, srv, "teacher_b", "老师B", "password123")
 
-	// 1. Seed 408 demo skeleton
-	rec := doJSON(t, srv, http.MethodPost, "/api/assignments/seed-408-demo", tokA, nil)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("seed-408-demo = %d: %s", rec.Code, rec.Body.String())
-	}
-	var seeded AssignmentSummary
-	_ = json.Unmarshal(rec.Body.Bytes(), &seeded)
+	// 1. 通过公开 API 创建 4 题任务（原 seed-408-demo 端点已移除）
+	seeded := createDemoAssignment(t, srv, tokA)
 	if seeded.QuestionCount != 4 || seeded.SubmittedCount != 0 {
 		t.Fatalf("unexpected seeded summary: %+v", seeded)
 	}

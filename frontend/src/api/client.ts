@@ -261,11 +261,6 @@ export function deleteAssignment(assignmentId: number): Promise<void> {
   return requestJson(`/api/assignments/${assignmentId}`, { method: 'DELETE' });
 }
 
-/** 导入《计算机组成原理》(408) 示例任务。 */
-export function seed408Demo(): Promise<AssignmentSummary> {
-  return requestJson('/api/assignments/seed-408-demo', { method: 'POST' });
-}
-
 /** 获取作业详情与逐题标准。 */
 export function fetchAssignmentDetail(id: number, signal?: AbortSignal): Promise<AssignmentDetail> {
   return requestJson(`/api/assignments/${id}`, { signal });
@@ -398,13 +393,23 @@ export function saveSettings(payload: Partial<RuntimeSettings>): Promise<Runtime
   });
 }
 
+/** 连通性探测结果：后端按模式返回 mode / status_code，OpenAI 兼容端点还会带 models 列表。 */
+export interface ConnectionProbe {
+  ok: boolean;
+  endpoint: string;
+  detail: string;
+  mode?: string;
+  status_code?: number;
+  models?: string[];
+}
+
 /** 测试 OCR 服务接口连通性。 */
-export function testOcrConnection(): Promise<{ ok: boolean; endpoint: string; detail: string }> {
+export function testOcrConnection(): Promise<ConnectionProbe> {
   return requestJson('/api/settings/test-ocr', { method: 'POST' });
 }
 
 /** 测试语义大模型（LLM）接口连通性。 */
-export function testLlmConnection(): Promise<{ ok: boolean; endpoint: string; detail: string }> {
+export function testLlmConnection(): Promise<ConnectionProbe> {
   return requestJson('/api/settings/test-llm', { method: 'POST' });
 }
 

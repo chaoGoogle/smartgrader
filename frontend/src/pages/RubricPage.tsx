@@ -1,12 +1,22 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
-  AssignmentDetail,
-  ChecklistItemDraft,
-  QuestionItem,
-  QuestionPayload,
-} from '../api/client';
+  Button,
+  Card,
+  Empty,
+  Input,
+  InputNumber,
+  Select,
+  Switch,
+  Upload,
+} from 'antd';
+import { UploadOutlined, PlusOutlined, DeleteOutlined } from '@ant-design/icons';
+import type { AssignmentDetail, ChecklistItemDraft, QuestionItem, QuestionPayload } from '../api/client';
 import { EmptyState } from '../components/EmptyState';
 import { TIER_OPTIONS, getTierLabel } from '../types';
+
+/** 常见满分预设与「自定义」哨兵值：优先下拉选择，特殊情况再手动输入。 */
+const MAX_SCORE_PRESETS = [5, 10, 15, 20, 25, 30];
+const CUSTOM = '__custom__';
 
 interface RubricPageProps {
   detail: AssignmentDetail | null;
@@ -105,6 +115,16 @@ export function RubricPage({
     }
   }, [detail, activeQuestion, creatingNew]);
 
+  // 题号下拉候选：至少覆盖到「下一题」，保证新增题目时可直接选。
+  const questionNoOptions = useMemo(() => {
+    const count = Math.max((detail?.questions.length ?? 0) + 1, 12);
+    return Array.from({ length: count }, (_, i) => {
+      const no = `第 ${i + 1} 题`;
+      return { value: no, label: no };
+    });
+  }, [detail?.questions.length]);
+  const hasQuestionNo = questionNoOptions.some((o) => o.value === form?.question_no);
+
   if (!detail) {
     return (
       <EmptyState
@@ -146,10 +166,7 @@ export function RubricPage({
     });
   };
 
-  const handleUpdateChecklistItem = (
-    idx: number,
-    patch: Partial<ChecklistItemDraft>,
-  ) => {
+  const handleUpdateChecklistItem = (idx: number, patch: Partial<ChecklistItemDraft>) => {
     if (!form) return;
     const next = form.checklist_items_json.map((item, i) =>
       i === idx ? { ...item, ...patch } : item,
@@ -165,8 +182,7 @@ export function RubricPage({
     });
   };
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSave = async () => {
     if (!form) return;
     const qNo = form.question_no.trim();
     const qTitle = form.title.trim();
@@ -206,25 +222,20 @@ export function RubricPage({
   return (
     <div className="flex flex-col gap-5 lg:flex-row lg:items-start">
       {/* 左侧题目列表 */}
-      <div className="w-full shrink-0 rounded-xl border border-slate-200 bg-white p-4 lg:w-72">
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-slate-900">
-            题目列表 ({detail.questions.length})
-          </h2>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={handleStartNew}
-            className="rounded-lg bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
-          >
-            + 新增题目
-          </button>
-        </div>
-
+      <Card
+        bordered
+        style={{ borderRadius: 14 }}
+        className="w-full shrink-0 lg:w-72"
+        bodyStyle={{ padding: 16 }}
+        title={<span>题目列表 ({detail.questions.length})</span>}
+        extra={
+          <Button size="small" type="primary" icon={<PlusOutlined />} disabled={busy} onClick={handleStartNew}>
+            新增题目
+          </Button>
+        }
+      >
         {detail.questions.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-slate-200 p-4 text-center text-sm text-slate-500">
-            暂无题目，请点击上方「+ 新增题目」
-          </div>
+          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无题目，请点击上方「+ 新增题目」" />
         ) : (
           <div className="space-y-2">
             {detail.questions.map((q, idx) => {
@@ -232,49 +243,53 @@ export function RubricPage({
               return (
                 <div
                   key={q.id}
-                  className={`rounded-lg border transition ${
+                  className={`rounded-xl border transition ${
                     selected
                       ? 'border-indigo-600 bg-indigo-50/70'
                       : 'border-slate-200 bg-white hover:bg-slate-50'
                   }`}
                 >
-                  <button
-                    type="button"
+                  <Button
+                    block
+                    type="text"
                     onClick={() => handleSelectExisting(idx)}
-                    className={`w-full p-3 text-left ${
+                    className={`!h-auto !justify-start !px-3 !py-3 !text-left ${
                       selected ? 'border-indigo-600' : ''
                     }`}
                   >
-                    <div className="flex items-center justify-between text-sm font-semibold text-slate-900">
-                      <span>{q.question_no}</span>
-                      <span className="text-indigo-700">{q.max_score} 分</span>
+                    <div className="w-full">
+                      <div className="flex items-center justify-between text-sm font-semibold text-slate-900">
+                        <span>{q.question_no}</span>
+                        <span className="text-indigo-700">{q.max_score} 分</span>
+                      </div>
+                      <div className="mt-1 text-sm text-slate-600">{q.title}</div>
+                      <div className="mt-1.5 flex items-center justify-between">
+                        <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs text-slate-600">
+                          {getTierLabel(q.capability_tier)}
+                        </span>
+                      </div>
                     </div>
-                    <div className="mt-1 text-sm text-slate-600">{q.title}</div>
-                    <div className="mt-1.5 flex items-center justify-between">
-                      <span className="rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-600">
-                        {getTierLabel(q.capability_tier)}
-                      </span>
-                    </div>
-                  </button>
+                  </Button>
                   <div className="flex justify-end border-t border-slate-100 px-3 py-1.5">
-                    <button
-                      type="button"
+                    <Button
+                      type="text"
+                      size="small"
+                      danger
                       disabled={busy}
                       onClick={() => void onDeleteQuestion(q.id, q.title)}
-                      className="text-xs font-medium text-rose-600 hover:text-rose-700 disabled:opacity-50"
                     >
                       删除题目
-                    </button>
+                    </Button>
                   </div>
                 </div>
               );
             })}
           </div>
         )}
-      </div>
+      </Card>
 
       {/* 右侧完整题目编辑器 */}
-      <div className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-white p-6">
+      <Card bordered style={{ borderRadius: 14 }} className="min-w-0 flex-1" bodyStyle={{ padding: 24 }}>
         {!form ? (
           <EmptyState
             title="请选择或新增一道题目"
@@ -283,7 +298,7 @@ export function RubricPage({
             onAction={handleStartNew}
           />
         ) : (
-          <form onSubmit={(e) => void handleSave(e)} className="space-y-6">
+          <div className="space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
               <div>
                 <h2 className="text-base font-semibold text-slate-900">
@@ -295,110 +310,110 @@ export function RubricPage({
               </div>
               <div className="flex items-center gap-2">
                 {creatingNew && (
-                  <button
-                    type="button"
+                  <Button
                     onClick={() => {
                       setCreatingNew(false);
                       setFormError('');
                     }}
-                    className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
                   >
                     取消
-                  </button>
+                  </Button>
                 )}
-                <button
-                  type="submit"
-                  disabled={busy}
-                  className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
-                >
+                <Button type="primary" loading={busy} onClick={() => void handleSave()}>
                   {creatingNew ? '创建题目' : '保存修改'}
-                </button>
+                </Button>
               </div>
             </div>
 
-            {formError && (
-              <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-700">
-                {formError}
-              </div>
-            )}
+            {formError && <p className="text-sm text-rose-600">{formError}</p>}
 
             {/* 基础信息 */}
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
               <div>
                 <label className="mb-1 block text-sm font-medium text-slate-700">题号</label>
-                <input
-                  value={form.question_no}
-                  onChange={(e) => setForm({ ...form, question_no: e.target.value })}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                  required
+                <Select
+                  className="w-full"
+                  value={hasQuestionNo ? form.question_no : CUSTOM}
+                  onChange={(v: string) =>
+                    setForm({ ...form, question_no: v === CUSTOM ? '' : v })
+                  }
+                  options={[
+                    ...questionNoOptions,
+                    { value: CUSTOM, label: '其他（手动输入）' },
+                  ]}
                 />
+                {!hasQuestionNo && (
+                  <Input
+                    className="mt-2"
+                    value={form.question_no}
+                    onChange={(e) => setForm({ ...form, question_no: e.target.value })}
+                    placeholder="请输入题号，如 第 1 题"
+                    aria-label="自定义题号"
+                  />
+                )}
               </div>
               <div className="md:col-span-2">
                 <label className="mb-1 block text-sm font-medium text-slate-700">题目标题</label>
-                <input
+                <Input
                   value={form.title}
                   onChange={(e) => setForm({ ...form, title: e.target.value })}
                   placeholder="例如：Cache 直接映射地址结构与容量计算"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                  required
                 />
               </div>
               <div>
                 <label className="mb-1 block text-sm font-medium text-slate-700">满分</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={1000}
-                  step="0.5"
-                  value={form.max_score}
-                  onChange={(e) => setForm({ ...form, max_score: e.target.value })}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                  required
+                <Select<number | string>
+                  className="w-full"
+                  value={String(form.max_score) === '' ? CUSTOM : Number(form.max_score)}
+                  onChange={(v) =>
+                    setForm({ ...form, max_score: v === CUSTOM ? '' : String(v) })
+                  }
+                  options={[
+                    ...MAX_SCORE_PRESETS.map((s) => ({ value: s, label: `${s} 分` })),
+                    { value: CUSTOM, label: '自定义' },
+                  ]}
                 />
+                {String(form.max_score) === '' || !MAX_SCORE_PRESETS.map(String).includes(form.max_score) ? (
+                  <InputNumber
+                    className="mt-2 w-full"
+                    min={1}
+                    max={1000}
+                    step={0.5}
+                    value={form.max_score === '' ? null : Number(form.max_score)}
+                    onChange={(v) => setForm({ ...form, max_score: v === null ? '' : String(v) })}
+                    aria-label="自定义满分"
+                  />
+                ) : null}
               </div>
             </div>
 
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div>
                 <label className="mb-1 block text-sm font-medium text-slate-700">题型分级</label>
-                <select
+                <Select
+                  className="w-full"
                   value={form.capability_tier}
-                  onChange={(e) => setForm({ ...form, capability_tier: e.target.value })}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                >
-                  {TIER_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(v: string) => setForm({ ...form, capability_tier: v })}
+                  options={TIER_OPTIONS.map((opt) => ({ value: opt.value, label: opt.label }))}
+                />
               </div>
-              <div className="flex items-end pb-2">
-                <label className="flex cursor-pointer items-center gap-2.5 text-sm font-medium text-slate-700">
-                  <input
-                    type="checkbox"
-                    checked={form.diagram_as_scoring_point}
-                    onChange={(e) =>
-                      setForm({ ...form, diagram_as_scoring_point: e.target.checked })
-                    }
-                    className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-                  />
-                  将图示 / 过程步骤作为采分点
-                </label>
+              <div className="flex items-center justify-between rounded-xl border border-slate-200 px-3 py-2 text-sm font-medium text-slate-700">
+                <span>将图示 / 过程步骤作为采分点</span>
+                <Switch
+                  checked={form.diagram_as_scoring_point}
+                  onChange={(checked) => setForm({ ...form, diagram_as_scoring_point: checked })}
+                />
               </div>
             </div>
 
             {/* 自定义评分说明 */}
             <div>
-              <label className="mb-1 block text-sm font-medium text-slate-700">
-                自定义评分说明
-              </label>
-              <textarea
+              <label className="mb-1 block text-sm font-medium text-slate-700">自定义评分说明</label>
+              <Input.TextArea
                 rows={3}
                 value={form.custom_prompt}
                 onChange={(e) => setForm({ ...form, custom_prompt: e.target.value })}
                 placeholder="可选：补充等效表达容错规则、扣分细则或参考答案要点"
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
               />
             </div>
 
@@ -412,29 +427,26 @@ export function RubricPage({
                       上传参考图后将自动生成采分核查清单，并用于人工复核对照
                     </p>
                   </div>
-                  <label className="cursor-pointer rounded-lg border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-sm font-medium text-indigo-700 hover:bg-indigo-100">
-                    上传参考图并生成清单
-                    <input
-                      type="file"
-                      accept="image/*"
-                      disabled={busy}
-                      className="hidden"
-                      onChange={(e) => {
-                        const picked = e.target.files?.[0] ?? null;
-                        e.target.value = '';
-                        if (picked) {
-                          void onReverseRubric(activeQuestion, picked);
-                        }
-                      }}
-                    />
-                  </label>
+                  <Upload
+                    accept="image/*"
+                    showUploadList={false}
+                    disabled={busy}
+                    beforeUpload={(file) => {
+                      void onReverseRubric(activeQuestion, file as File);
+                      return false;
+                    }}
+                  >
+                    <Button icon={<UploadOutlined />} disabled={busy} type="primary" ghost>
+                      上传参考图并生成清单
+                    </Button>
+                  </Upload>
                 </div>
                 {activeQuestion.reference_image_url && (
-                  <div className="mt-4 flex justify-center rounded-lg border border-slate-200 bg-white p-3">
+                  <div className="mt-4 flex justify-center rounded-xl border border-slate-200 bg-white p-3">
                     <img
                       src={activeQuestion.reference_image_url}
                       alt="本题标准参考图"
-                      className="max-h-[420px] w-auto rounded object-contain"
+                      className="max-h-[420px] w-auto rounded-lg object-contain"
                     />
                   </div>
                 )}
@@ -450,76 +462,69 @@ export function RubricPage({
                   </h3>
                   <p className="text-xs text-slate-500">支持增删改各项采分要点及分值</p>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleAddChecklistItem}
-                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
-                >
-                  + 添加采分点
-                </button>
+                <Button icon={<PlusOutlined />} onClick={handleAddChecklistItem}>
+                  添加采分点
+                </Button>
               </div>
 
               {form.checklist_items_json.length === 0 ? (
-                <div className="rounded-lg border border-dashed border-slate-200 p-5 text-center text-sm text-slate-500">
-                  暂无采分核查项，可手动添加或上传标准参考图自动生成。
-                </div>
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description="暂无采分核查项，可手动添加或上传标准参考图自动生成。"
+                />
               ) : (
                 <div className="space-y-2.5">
                   {form.checklist_items_json.map((item, idx) => (
                     <div
                       key={item.id || idx}
-                      className="grid grid-cols-1 gap-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3 md:grid-cols-[1.2fr_2fr_90px_148px_auto] md:items-center"
+                      className="grid grid-cols-1 gap-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3 md:grid-cols-[1.2fr_2fr_90px_148px_auto] md:items-center"
                     >
-                      <input
+                      <Input
                         value={item.label}
                         onChange={(e) => handleUpdateChecklistItem(idx, { label: e.target.value })}
                         placeholder="采分点名称"
-                        className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
                       />
-                      <input
+                      <Input
                         value={item.desc}
                         onChange={(e) => handleUpdateChecklistItem(idx, { desc: e.target.value })}
                         placeholder="判定说明"
-                        className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
                       />
-                      <input
-                        type="number"
+                      <InputNumber
                         min={0}
                         max={1000}
-                        step="0.5"
+                        step={0.5}
                         value={item.points}
-                        onChange={(e) =>
-                          handleUpdateChecklistItem(idx, { points: Number(e.target.value) || 0 })
-                        }
+                        onChange={(v) => handleUpdateChecklistItem(idx, { points: Number(v) || 0 })}
                         aria-label="分值"
-                        className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
+                        className="w-full"
                       />
-                      <select
+                      <Select
                         value={item.mode}
-                        onChange={(e) => handleUpdateChecklistItem(idx, { mode: e.target.value })}
+                        onChange={(v: string) => handleUpdateChecklistItem(idx, { mode: v })}
                         aria-label="核查方式"
-                        className="rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm"
-                      >
-                        <option value="ai_precheck">AI 预检</option>
-                        <option value="human_visual">人工目视核查</option>
-                        <option value="code_verify">代码确定性验算</option>
-                        <option value="l1_semantic">语义要点核查</option>
-                      </select>
-                      <button
-                        type="button"
+                        options={[
+                          { value: 'ai_precheck', label: 'AI 预检' },
+                          { value: 'human_visual', label: '人工目视核查' },
+                          { value: 'code_verify', label: '代码确定性验算' },
+                          { value: 'l1_semantic', label: '语义要点核查' },
+                        ]}
+                      />
+                      <Button
+                        danger
+                        type="text"
+                        icon={<DeleteOutlined />}
                         onClick={() => handleRemoveChecklistItem(idx)}
-                        className="rounded-md px-2 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50"
                       >
                         删除
-                      </button>
+                      </Button>
                     </div>
                   ))}
                 </div>
               )}
             </div>
-          </form>
+          </div>
         )}
-      </div>
+      </Card>
     </div>
   );
 }

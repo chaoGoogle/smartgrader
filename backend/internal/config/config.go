@@ -20,7 +20,9 @@ const (
 	defaultMaxImagePixels     = 40_000_000
 	defaultGradingConcurrency = 4
 
-	defaultPaddleOCRVLBaseURL        = "http://localhost:8080"
+	// 默认直连本地 OpenAI 兼容多模态端点（LM Studio 等），地址以 /v1 结尾时
+	// ocr_client 自动走 OPENAI_VISION 模式；自建 PaddleOCR-VL 请改回 http://localhost:8080。
+	defaultPaddleOCRVLBaseURL        = "http://localhost:1234/v1"
 	defaultPaddleOCRVLTimeoutSeconds = 120.0
 
 	defaultLLMAPIBaseURL     = "http://localhost:1234/v1"
@@ -106,7 +108,7 @@ func Load() *Config {
 
 		PaddleOCRVLBaseURL:        getEnvString("PADDLEOCR_VL_BASE_URL", defaultPaddleOCRVLBaseURL),
 		PaddleOCRVLToken:          getEnvString("PADDLEOCR_VL_TOKEN", ""),
-		PaddleOCRVLMockMode:       getEnvBool("PADDLEOCR_VL_MOCK_MODE", true),
+		PaddleOCRVLMockMode:       getEnvBool("PADDLEOCR_VL_MOCK_MODE", false),
 		PaddleOCRVLUseOrientation: getEnvBool("PADDLEOCR_VL_USE_ORIENTATION", true),
 		PaddleOCRVLUseUnwarping:   getEnvBool("PADDLEOCR_VL_USE_UNWARPING", true),
 		PaddleOCRVLTimeoutSeconds: getEnvFloat("PADDLEOCR_VL_TIMEOUT_SECONDS", defaultPaddleOCRVLTimeoutSeconds),
@@ -114,7 +116,7 @@ func Load() *Config {
 		LLMAPIBaseURL:     getEnvString("LLM_API_BASE_URL", defaultLLMAPIBaseURL),
 		LLMAPIKey:         getEnvString("LLM_API_KEY", ""),
 		LLMModelName:      getEnvString("LLM_MODEL_NAME", defaultLLMModelName),
-		LLMMockMode:       getEnvBool("LLM_MOCK_MODE", true),
+		LLMMockMode:       getEnvBool("LLM_MOCK_MODE", false),
 		LLMTimeoutSeconds: getEnvFloat("LLM_TIMEOUT_SECONDS", defaultLLMTimeoutSeconds),
 
 		ImageArchiveMaxEdge: getEnvInt("IMAGE_ARCHIVE_MAX_EDGE", 2560),
