@@ -8,10 +8,10 @@
 > PowerShell 5.1 不支持 `&&`，用 `;` 分隔；若 `C:` 盘剩余空间紧张，可设置 `$env:GOMODCACHE` / `$env:GOCACHE` / `$env:GOTMPDIR` 到大空间磁盘（如 `F:\ocr\.gocache`）。
 
 ```bash
-# 一键启动 / 停止 / 打包（仓库根；ps1 存为 UTF-8 BOM，PS 5.1 才读得动中文）
+# 一键启动 / 停止 / 打包（仓库根）
 .\start-dev.ps1              # 自动编译 smartgrader-server.exe、补齐 .env/node_modules 后拉起 8000+5173；-NoBrowser 不开浏览器
 .\start-dev.ps1 -Stop        # 停止前后端
-.\build-exe.ps1              # 构建前端并内嵌编译单文件 release\SmartGrader.exe
+.\build-exe.bat              # 纯 bat 一键打包前后端一体单文件 release\SmartGrader.exe（传 --no-pause 免暂停）
 
 # Go 后端（backend/ 下，纯 Go CGO_ENABLED=0）
 go vet ./...

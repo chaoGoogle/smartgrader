@@ -42,7 +42,7 @@ smartgrader/
 │   │   └── utils/               # imageSlimmer（浏览器端 EXIF 旋正与 WebP 压缩）
 │   ├── scripts/run-vitest.mjs   # Windows 盘符大小写规范化启动包装
 │   └── e2e/                     # Playwright 全栈 E2E 用例（7 个 spec）
-├── start-dev.ps1 / build-exe.ps1
+├── start-dev.ps1 / build-exe.bat
 └── .env.example
 ```
 
@@ -84,9 +84,9 @@ npm run dev                            # http://localhost:5173（/api 代理到 
 
 ## 打包单文件 EXE（Windows）
 
-```powershell
-# 自动构建 React 前端并内嵌到纯 Go 静态二进制中，生成 release\SmartGrader.exe（约 17 MB，免配置直接运行）
-.\build-exe.ps1              # 支持 -SkipFrontend / -OutName 自定义名称
+```bat
+REM 双击或命令行执行：自动构建 React 前端并内嵌到纯 Go 静态二进制中，生成 release\SmartGrader.exe（约 17 MB）
+build-exe.bat
 ```
 
 ## 开源协议
