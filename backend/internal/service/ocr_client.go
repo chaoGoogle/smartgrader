@@ -33,8 +33,6 @@ type DeploymentMode string
 
 const (
 	ModeMock         DeploymentMode = "mock"
-	ModeSelfHosted   DeploymentMode = "self_hosted"
-	ModeAIStudio     DeploymentMode = "ai_studio"
 	ModeOpenAIVision DeploymentMode = "openai_vision"
 )
 
@@ -49,14 +47,14 @@ type OCRConfig struct {
 	TimeoutSeconds   float64
 	MaxRetries       int
 	RetryBackoffBase time.Duration
-	UseOrientation   bool
-	UseUnwarping     bool
-	ExtraHeaders     map[string]string
+	// SystemPrompt overrides the default VLM OCR transcription system prompt (settings-configurable).
+	SystemPrompt string
+	ExtraHeaders map[string]string
 }
 
 func (c OCRConfig) withDefaults() OCRConfig {
 	if c.Mode == "" {
-		c.Mode = ModeSelfHosted
+		c.Mode = ModeOpenAIVision
 	}
 	if strings.TrimSpace(c.BaseURL) == "" {
 		c.BaseURL = "http://localhost:8080"
@@ -85,16 +83,10 @@ func (c OCRConfig) withDefaults() OCRConfig {
 // EndpointURL returns the normalized OCR request endpoint URL.
 func (c OCRConfig) EndpointURL() string {
 	base := strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
-	if c.Mode == ModeOpenAIVision {
-		if strings.HasSuffix(base, "/chat/completions") {
-			return base
-		}
-		return base + "/chat/completions"
-	}
-	if strings.HasSuffix(base, "/layout-parsing") {
+	if strings.HasSuffix(base, "/chat/completions") {
 		return base
 	}
-	return base + "/layout-parsing"
+	return base + "/chat/completions"
 }
 
 // ModelsURL returns the OpenAI-compatible /models URL for health checks.
@@ -112,20 +104,8 @@ func (c OCRConfig) BuildHeaders() (http.Header, error) {
 		h.Set(k, v)
 	}
 	token := strings.TrimSpace(c.APIToken)
-	switch c.Mode {
-	case ModeOpenAIVision:
-		if token != "" {
-			h.Set("Authorization", "Bearer "+token)
-		}
-	case ModeAIStudio:
-		if token == "" {
-			return nil, &OCRError{HTTPStatus: http.StatusForbidden, Message: "AI_STUDIO 模式必须配置有效的 api_token"}
-		}
-		h.Set("Authorization", "token "+token)
-	default:
-		if token != "" {
-			h.Set("Authorization", "token "+token)
-		}
+	if token != "" {
+		h.Set("Authorization", "Bearer "+token)
 	}
 	return h, nil
 }
@@ -173,7 +153,7 @@ type LayoutParsingResponse struct {
 	DataInfo  map[string]any      `json:"data_info,omitempty"`
 }
 
-// OCRClient calls PaddleOCR-VL (/layout-parsing), OpenAI-compatible Vision (/chat/completions), or offline Mock.
+// OCRClient calls the local OpenAI-compatible Vision endpoint (/chat/completions) or offline Mock.
 type OCRClient struct {
 	Config     OCRConfig
 	httpClient *http.Client
@@ -199,10 +179,8 @@ func (c *OCRClient) ParseImageBytes(ctx context.Context, rawBytes []byte, hintSt
 	switch c.Config.Mode {
 	case ModeMock:
 		return buildMockOCRResponse(hintStudentNo), nil
-	case ModeOpenAIVision:
-		return c.postOpenAIVisionOCR(ctx, rawBytes)
 	default:
-		return c.postLayoutParsing(ctx, rawBytes)
+		return c.postOpenAIVisionOCR(ctx, rawBytes)
 	}
 }
 
@@ -226,12 +204,8 @@ func (c *OCRClient) HealthCheck(ctx context.Context) map[string]any {
 		}
 	}
 
-	url := c.Config.EndpointURL()
-	method := http.MethodOptions
-	if c.Config.Mode == ModeOpenAIVision {
-		url = c.Config.ModelsURL()
-		method = http.MethodGet
-	}
+	url := c.Config.ModelsURL()
+	method := http.MethodGet
 
 	headers, err := c.Config.BuildHeaders()
 	if err != nil {
@@ -269,12 +243,7 @@ func (c *OCRClient) HealthCheck(ctx context.Context) map[string]any {
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 
-	var ok bool
-	if c.Config.Mode == ModeOpenAIVision {
-		ok = resp.StatusCode >= 200 && resp.StatusCode < 300
-	} else {
-		ok = resp.StatusCode < 500
-	}
+	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
 	detail := "OCR 转写服务网络可达"
 	if !ok {
 		detail = fmt.Sprintf("OCR 服务探测返回异常状态码 (%d)", resp.StatusCode)
@@ -298,12 +267,16 @@ func (c *OCRClient) postOpenAIVisionOCR(ctx context.Context, rawBytes []byte) (*
 		b64 = base64.StdEncoding.EncodeToString(jpegBytes)
 	}
 
+	sysPrompt := strings.TrimSpace(c.Config.SystemPrompt)
+	if sysPrompt == "" {
+		sysPrompt = OpenAIVisionSystemPrompt
+	}
 	payload := map[string]any{
 		"model":       c.Config.ModelName,
 		"temperature": 0.0,
 		"max_tokens":  c.Config.MaxTokens,
 		"messages": []map[string]any{
-			{"role": "system", "content": OpenAIVisionSystemPrompt},
+			{"role": "system", "content": sysPrompt},
 			{
 				"role": "user",
 				"content": []map[string]any{
@@ -460,129 +433,6 @@ func extractOpenAIMessageText(content any) string {
 	}
 }
 
-func (c *OCRClient) postLayoutParsing(ctx context.Context, rawBytes []byte) (*LayoutParsingResponse, error) {
-	payload := map[string]any{
-		"file":                      base64.StdEncoding.EncodeToString(rawBytes),
-		"fileType":                  1,
-		"useDocOrientationClassify": c.Config.UseOrientation,
-		"useDocUnwarping":           c.Config.UseUnwarping,
-		"useLayoutDetection":        true,
-		"useChartRecognition":       false,
-		"prettifyMarkdown":          true,
-		"returnMarkdownImages":      false,
-		"visualize":                 false,
-	}
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return nil, &OCRError{Message: fmt.Sprintf("序列化 layout-parsing 请求失败: %v", err)}
-	}
-	headers, err := c.Config.BuildHeaders()
-	if err != nil {
-		return nil, err
-	}
-	endpoint := c.Config.EndpointURL()
-
-	var lastErr error
-	for attempt := 0; attempt <= c.Config.MaxRetries; attempt++ {
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-		if reqErr != nil {
-			return nil, &OCRError{Message: fmt.Sprintf("构造 OCR 请求失败: %v", reqErr)}
-		}
-		req.Header = headers.Clone()
-
-		resp, doErr := c.httpClient.Do(req)
-		if doErr != nil {
-			lastErr = &OCRError{Message: fmt.Sprintf("调用 OCR 服务网络/超时异常: %v", doErr)}
-			if attempt < c.Config.MaxRetries && ctx.Err() == nil {
-				if sleepErr := sleepBackoff(ctx, c.Config.RetryBackoffBase, attempt); sleepErr != nil {
-					return nil, lastErr
-				}
-				continue
-			}
-			return nil, lastErr
-		}
-
-		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024))
-		_ = resp.Body.Close()
-		if readErr != nil {
-			lastErr = &OCRError{HTTPStatus: resp.StatusCode, Message: fmt.Sprintf("读取 OCR 响应失败: %v", readErr)}
-			if attempt < c.Config.MaxRetries && ctx.Err() == nil {
-				_ = sleepBackoff(ctx, c.Config.RetryBackoffBase, attempt)
-				continue
-			}
-			return nil, lastErr
-		}
-
-		if resp.StatusCode == http.StatusOK {
-			var rawMap map[string]any
-			if err := json.Unmarshal(respBody, &rawMap); err != nil {
-				return nil, &OCRError{
-					HTTPStatus: http.StatusOK,
-					ErrorCode:  http.StatusOK,
-					Message:    fmt.Sprintf("OCR 返回非 JSON 响应体：%s", truncateStr(string(respBody), 120)),
-				}
-			}
-			errCode := safeInt(rawMap["errorCode"], 0)
-			logID := fmt.Sprintf("%v", rawMap["logId"])
-			if rawMap["logId"] == nil {
-				logID = ""
-			}
-			if errCode != 0 {
-				errMsg := fmt.Sprintf("%v", rawMap["errorMsg"])
-				return nil, classifyHTTPStatusError(errCode, errMsg, logID)
-			}
-			return parseOfficialLayoutResponse(rawMap), nil
-		}
-
-		errMsg := truncateStr(string(respBody), 300)
-		logID := ""
-		var errJSON map[string]any
-		if json.Unmarshal(respBody, &errJSON) == nil {
-			if m, ok := errJSON["errorMsg"].(string); ok && m != "" {
-				errMsg = m
-			}
-			if l, ok := errJSON["logId"].(string); ok {
-				logID = l
-			}
-		}
-
-		// Fail-fast on non-retryable client errors.
-		switch resp.StatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestEntityTooLarge,
-			http.StatusUnprocessableEntity, http.StatusTooManyRequests, http.StatusBadRequest, http.StatusNotFound:
-			return nil, classifyHTTPStatusError(resp.StatusCode, errMsg, logID)
-		}
-
-		if resp.StatusCode >= 500 && resp.StatusCode <= 599 {
-			lastErr = &OCRError{
-				HTTPStatus: resp.StatusCode,
-				ErrorCode:  resp.StatusCode,
-				LogID:      logID,
-				Message:    fmt.Sprintf("OCR 服务端错误 (%d): %s", resp.StatusCode, errMsg),
-			}
-			if attempt < c.Config.MaxRetries && ctx.Err() == nil {
-				if sleepErr := sleepBackoff(ctx, c.Config.RetryBackoffBase, attempt); sleepErr != nil {
-					return nil, lastErr
-				}
-				continue
-			}
-			return nil, lastErr
-		}
-
-		return nil, &OCRError{
-			HTTPStatus: resp.StatusCode,
-			ErrorCode:  resp.StatusCode,
-			LogID:      logID,
-			Message:    fmt.Sprintf("未预期的 HTTP 状态码 (%d): %s", resp.StatusCode, errMsg),
-		}
-	}
-
-	if lastErr != nil {
-		return nil, lastErr
-	}
-	return nil, &OCRError{Message: "调用 OCR 转写服务失败"}
-}
-
 func classifyHTTPStatusError(status int, msg, logID string) *OCRError {
 	prefix := "服务端异常"
 	switch status {
@@ -608,76 +458,6 @@ func classifyHTTPStatusError(status int, msg, logID string) *OCRError {
 		ErrorCode:  status,
 		LogID:      logID,
 		Message:    fmt.Sprintf("%s: %s", prefix, msg),
-	}
-}
-
-func parseOfficialLayoutResponse(data map[string]any) *LayoutParsingResponse {
-	resultObj := asMap(data["result"])
-	rawPages, _ := resultObj["layoutParsingResults"].([]any)
-	pages := make([]LayoutParsingPage, 0, len(rawPages))
-
-	for _, item := range rawPages {
-		pageItem := asMap(item)
-		pruned := asMap(pageItem["prunedResult"])
-		preproc := asMap(pruned["doc_preprocessor_res"])
-
-		rawBlocks, _ := pruned["parsing_res_list"].([]any)
-		blocks := make([]ParsingBlock, 0, len(rawBlocks))
-		for idx, rb := range rawBlocks {
-			bm := asMap(rb)
-			var bbox []float64
-			if rawBBox, ok := bm["block_bbox"].([]any); ok {
-				bbox = make([]float64, 0, len(rawBBox))
-				for _, coord := range rawBBox {
-					bbox = append(bbox, safeFloat(coord, 0))
-				}
-			}
-			var orderPtr *int
-			if bm["block_order"] != nil {
-				o := safeInt(bm["block_order"], 0)
-				orderPtr = &o
-			}
-			label := "text"
-			if s, ok := bm["block_label"].(string); ok && s != "" {
-				label = s
-			}
-			content := ""
-			if s, ok := bm["block_content"].(string); ok {
-				content = s
-			}
-			blocks = append(blocks, ParsingBlock{
-				BlockLabel:   label,
-				BlockContent: content,
-				BlockBBox:    bbox,
-				BlockID:      safeInt(bm["block_id"], idx),
-				BlockOrder:   orderPtr,
-			})
-		}
-
-		mdObj := asMap(pageItem["markdown"])
-		mdText, _ := mdObj["text"].(string)
-
-		pages = append(pages, LayoutParsingPage{
-			Width:           safeInt(pruned["width"], 0),
-			Height:          safeInt(pruned["height"], 0),
-			Angle:           safeInt(preproc["angle"], 0),
-			ParsingResList:  blocks,
-			MarkdownText:    mdText,
-			RawPrunedResult: pruned,
-		})
-	}
-
-	logID, _ := data["logId"].(string)
-	errMsg, _ := data["errorMsg"].(string)
-	if errMsg == "" {
-		errMsg = "Success"
-	}
-	return &LayoutParsingResponse{
-		LogID:     logID,
-		ErrorCode: safeInt(data["errorCode"], 0),
-		ErrorMsg:  errMsg,
-		Pages:     pages,
-		DataInfo:  asMap(resultObj["dataInfo"]),
 	}
 }
 

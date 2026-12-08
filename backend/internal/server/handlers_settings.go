@@ -16,11 +16,7 @@ import (
 const settingsKeyEngineConfig = "engine_config"
 
 type storedEngineConfig struct {
-	PaddleOCRVLBaseURL        *string `json:"paddleocr_vl_base_url,omitempty"`
-	PaddleOCRVLToken          *string `json:"paddleocr_vl_token,omitempty"`
-	PaddleOCRVLMockMode       *bool   `json:"paddleocr_vl_mock_mode,omitempty"`
-	PaddleOCRVLUseOrientation *bool   `json:"paddleocr_vl_use_orientation,omitempty"`
-	PaddleOCRVLUseUnwarping   *bool   `json:"paddleocr_vl_use_unwarping,omitempty"`
+	OcrPrompt                 *string `json:"ocr_prompt,omitempty"`
 	LLMAPIBaseURL             *string `json:"llm_api_base_url,omitempty"`
 	LLMAPIKey                 *string `json:"llm_api_key,omitempty"`
 	LLMModelName              *string `json:"llm_model_name,omitempty"`
@@ -30,11 +26,6 @@ type storedEngineConfig struct {
 
 func (s *Server) loadRuntimeSettings(includeSecrets bool) model.RuntimeSettings {
 	rt := model.RuntimeSettings{
-		PaddleOCRVLBaseURL:         s.cfg.PaddleOCRVLBaseURL,
-		PaddleOCRVLToken:           s.cfg.PaddleOCRVLToken,
-		PaddleOCRVLMockMode:        s.cfg.PaddleOCRVLMockMode,
-		PaddleOCRVLUseOrientation:  s.cfg.PaddleOCRVLUseOrientation,
-		PaddleOCRVLUseUnwarping:    s.cfg.PaddleOCRVLUseUnwarping,
 		LLMAPIBaseURL:              s.cfg.LLMAPIBaseURL,
 		LLMAPIKey:                  s.cfg.LLMAPIKey,
 		LLMModelName:               s.cfg.LLMModelName,
@@ -48,20 +39,8 @@ func (s *Server) loadRuntimeSettings(includeSecrets bool) model.RuntimeSettings 
 	if err == nil && strings.TrimSpace(raw) != "" {
 		var saved storedEngineConfig
 		if json.Unmarshal([]byte(raw), &saved) == nil {
-			if saved.PaddleOCRVLBaseURL != nil {
-				rt.PaddleOCRVLBaseURL = *saved.PaddleOCRVLBaseURL
-			}
-			if saved.PaddleOCRVLToken != nil {
-				rt.PaddleOCRVLToken = *saved.PaddleOCRVLToken
-			}
-			if saved.PaddleOCRVLMockMode != nil {
-				rt.PaddleOCRVLMockMode = *saved.PaddleOCRVLMockMode
-			}
-			if saved.PaddleOCRVLUseOrientation != nil {
-				rt.PaddleOCRVLUseOrientation = *saved.PaddleOCRVLUseOrientation
-			}
-			if saved.PaddleOCRVLUseUnwarping != nil {
-				rt.PaddleOCRVLUseUnwarping = *saved.PaddleOCRVLUseUnwarping
+			if saved.OcrPrompt != nil {
+				rt.OcrPrompt = *saved.OcrPrompt
 			}
 			if saved.LLMAPIBaseURL != nil {
 				rt.LLMAPIBaseURL = *saved.LLMAPIBaseURL
@@ -96,7 +75,6 @@ func (s *Server) loadRuntimeSettings(includeSecrets bool) model.RuntimeSettings 
 	}
 
 	if !includeSecrets {
-		rt.PaddleOCRVLToken = security.MaskSecret(rt.PaddleOCRVLToken)
 		rt.LLMAPIKey = security.MaskSecret(rt.LLMAPIKey)
 	}
 	return rt
@@ -115,14 +93,6 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 
 	cur := s.loadRuntimeSettings(true)
 
-	if req.PaddleOCRVLBaseURL != nil {
-		canonical, err := security.ValidateOutboundURL(*req.PaddleOCRVLBaseURL, "OCR 服务地址")
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		cur.PaddleOCRVLBaseURL = canonical
-	}
 	if req.LLMAPIBaseURL != nil {
 		canonical, err := security.ValidateOutboundURL(*req.LLMAPIBaseURL, "大模型服务地址")
 		if err != nil {
@@ -132,21 +102,12 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		cur.LLMAPIBaseURL = canonical
 	}
 
-	if req.PaddleOCRVLToken != nil && !security.IsMaskedPlaceholder(*req.PaddleOCRVLToken) {
-		cur.PaddleOCRVLToken = strings.TrimSpace(*req.PaddleOCRVLToken)
-	}
 	if req.LLMAPIKey != nil && !security.IsMaskedPlaceholder(*req.LLMAPIKey) {
 		cur.LLMAPIKey = strings.TrimSpace(*req.LLMAPIKey)
 	}
 
-	if req.PaddleOCRVLMockMode != nil {
-		cur.PaddleOCRVLMockMode = *req.PaddleOCRVLMockMode
-	}
-	if req.PaddleOCRVLUseOrientation != nil {
-		cur.PaddleOCRVLUseOrientation = *req.PaddleOCRVLUseOrientation
-	}
-	if req.PaddleOCRVLUseUnwarping != nil {
-		cur.PaddleOCRVLUseUnwarping = *req.PaddleOCRVLUseUnwarping
+	if req.OcrPrompt != nil {
+		cur.OcrPrompt = strings.TrimSpace(*req.OcrPrompt)
 	}
 	if req.LLMModelName != nil {
 		if trimmed := strings.TrimSpace(*req.LLMModelName); trimmed != "" {
@@ -161,11 +122,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	toStore := map[string]any{
-		"paddleocr_vl_base_url":         cur.PaddleOCRVLBaseURL,
-		"paddleocr_vl_token":            cur.PaddleOCRVLToken,
-		"paddleocr_vl_mock_mode":        cur.PaddleOCRVLMockMode,
-		"paddleocr_vl_use_orientation":  cur.PaddleOCRVLUseOrientation,
-		"paddleocr_vl_use_unwarping":    cur.PaddleOCRVLUseUnwarping,
+		"ocr_prompt":                    cur.OcrPrompt,
 		"llm_api_base_url":              cur.LLMAPIBaseURL,
 		"llm_api_key":                   cur.LLMAPIKey,
 		"llm_model_name":                cur.LLMModelName,
@@ -195,7 +152,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleTestOCR(w http.ResponseWriter, r *http.Request) {
 	rt := s.loadRuntimeSettings(true)
-	if _, err := security.ValidateOutboundURL(rt.PaddleOCRVLBaseURL, "OCR 服务地址"); err != nil {
+	if _, err := security.ValidateOutboundURL(rt.LLMAPIBaseURL, "OCR 服务地址"); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}

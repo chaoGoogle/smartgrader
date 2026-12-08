@@ -412,7 +412,7 @@ func TestGradeAssignmentConcurrentlyAndExcelExport(t *testing.T) {
 
 	cfg := config.Load()
 	cfg.StorageDir = storageDir
-	cfg.PaddleOCRVLMockMode = true
+	cfg.LLMMockMode = true
 	cfg.LLMMockMode = true
 
 	graded, err := GradeAssignmentConcurrently(ctx, conn, cfg, storageDir, assignmentID, nil, nil, nil)

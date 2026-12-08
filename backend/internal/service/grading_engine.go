@@ -22,50 +22,41 @@ import (
 // Auto-selects ModeOpenAIVision when !mockMode and baseURL ends with /v1 or /chat/completions.
 func BuildOCRClientFromSettings(cfg *config.Config, rt *model.RuntimeSettings) *OCRClient {
 	mockMode := true
-	baseURL := "http://localhost:8080"
+	baseURL := "http://localhost:1234/v1"
 	token := ""
 	modelName := "mmpro"
-	useOrientation := true
-	useUnwarping := true
-	timeoutSec := 120.0
+	prompt := ""
+	timeoutSec := 60.0
 
 	if cfg != nil {
-		mockMode = cfg.PaddleOCRVLMockMode
-		baseURL = cfg.PaddleOCRVLBaseURL
-		token = cfg.PaddleOCRVLToken
+		mockMode = cfg.LLMMockMode
+		baseURL = cfg.LLMAPIBaseURL
+		token = cfg.LLMAPIKey
 		modelName = cfg.LLMModelName
-		useOrientation = cfg.PaddleOCRVLUseOrientation
-		useUnwarping = cfg.PaddleOCRVLUseUnwarping
-		if cfg.PaddleOCRVLTimeoutSeconds > 0 {
-			timeoutSec = cfg.PaddleOCRVLTimeoutSeconds
+		if cfg.LLMTimeoutSeconds > 0 {
+			timeoutSec = cfg.LLMTimeoutSeconds
 		}
 	}
 	if rt != nil {
-		mockMode = rt.PaddleOCRVLMockMode
-		if strings.TrimSpace(rt.PaddleOCRVLBaseURL) != "" {
-			baseURL = rt.PaddleOCRVLBaseURL
+		mockMode = rt.LLMMockMode
+		if strings.TrimSpace(rt.LLMAPIBaseURL) != "" {
+			baseURL = rt.LLMAPIBaseURL
 		}
-		if strings.TrimSpace(rt.PaddleOCRVLToken) != "" {
-			token = rt.PaddleOCRVLToken
+		if strings.TrimSpace(rt.LLMAPIKey) != "" {
+			token = rt.LLMAPIKey
 		}
 		if strings.TrimSpace(rt.LLMModelName) != "" {
 			modelName = rt.LLMModelName
 		}
-		useOrientation = rt.PaddleOCRVLUseOrientation
-		useUnwarping = rt.PaddleOCRVLUseUnwarping
+		if strings.TrimSpace(rt.OcrPrompt) != "" {
+			prompt = rt.OcrPrompt
+		}
 	}
 
-	normalized := strings.ToLower(strings.TrimRight(strings.TrimSpace(baseURL), "/"))
-	var mode DeploymentMode
-	switch {
-	case mockMode:
+	// OCR 直连本地 LLM 多模态端点（OpenAI 兼容 /chat/completions）；Mock 供离线演示。
+	mode := ModeOpenAIVision
+	if mockMode {
 		mode = ModeMock
-	case strings.HasSuffix(normalized, "/v1") || strings.HasSuffix(normalized, "/chat/completions"):
-		mode = ModeOpenAIVision
-	case strings.Contains(normalized, "aistudio") || strings.TrimSpace(token) != "":
-		mode = ModeAIStudio
-	default:
-		mode = ModeSelfHosted
 	}
 
 	return NewOCRClient(OCRConfig{
@@ -73,12 +64,11 @@ func BuildOCRClientFromSettings(cfg *config.Config, rt *model.RuntimeSettings) *
 		BaseURL:        baseURL,
 		APIToken:       token,
 		ModelName:      modelName,
+		SystemPrompt:   prompt,
 		MaxImageSide:   1536,
 		MaxTokens:      2048,
 		TimeoutSeconds: timeoutSec,
 		MaxRetries:     2,
-		UseOrientation: useOrientation,
-		UseUnwarping:   useUnwarping,
 	}, nil)
 }
 
@@ -395,7 +385,7 @@ var (
 	reL2Prod = regexp.MustCompile(`X\s*[·*]\s*Y\s*=\s*([+-]?0\.[01]+)`)
 )
 
-func gradeL2BinaryVertical(q *model.AssignmentQuestion, text string) gradeOutcome {
+func gradeL2BinaryVertical(ctx context.Context, q *model.AssignmentQuestion, text string, llmClient *LLMClient) gradeOutcome {
 	pluginID := verifiers.SignMagMulPluginID
 	if q.VerifierPlugin != nil && strings.TrimSpace(*q.VerifierPlugin) != "" {
 		pluginID = strings.TrimSpace(*q.VerifierPlugin)
@@ -423,6 +413,28 @@ func gradeL2BinaryVertical(q *model.AssignmentQuestion, text string) gradeOutcom
 			}
 			steps = append(steps, stepObj)
 		}
+		// 转写未匹配竖式步骤格式（自由文本）时确定性验算器无步可核 → LLM 语义判分兜底
+		if len(steps) == 0 && llmClient != nil && llmClient.Config.Mode != LLMModeMock {
+			score, fb, degraded := llmClient.RefineL1Text(
+				ctx, q.Title, q.CustomPrompt, text, 0.0, q.MaxScore,
+				"OCR 转写未匹配竖式步骤格式，确定性验算器无步可核，转 LLM 语义判分",
+			)
+			if !degraded {
+				s := math.Min(q.MaxScore, math.Max(0, math.Round(score*10)/10))
+				return gradeOutcome{
+					Score:           s,
+					NeedsAttention:  s < q.MaxScore,
+					AttentionReason: "",
+					Feedback:        fb,
+					Diff: map[string]any{
+						"llm_fallback":  true,
+						"model":         llmClient.Config.ModelName,
+						"baseline_score": 0.0,
+					},
+				}
+			}
+		}
+
 		if _, ok := payload["x"]; !ok {
 			payload["x"] = "+0.1101"
 		}
@@ -760,7 +772,7 @@ func persistSubmissionGrades(
 		case model.TierL1DiagramCalc:
 			out = gradeL1DiagramCalc(q, qText)
 		case model.TierL2BinaryVertical:
-			out = gradeL2BinaryVertical(q, qText)
+			out = gradeL2BinaryVertical(ctx, q, qText, llmClient)
 		default:
 			out = gradeL3CircuitDrawing(q, qText, firstAsset, bbox, pageW, pageH, storageDir, sub.ID)
 		}

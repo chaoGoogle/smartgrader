@@ -36,11 +36,6 @@ func newTestServer(t *testing.T) *Server {
 		MaxUploadMB:                10,
 		MaxImagePixels:             40_000_000,
 		GradingConcurrency:         2,
-		PaddleOCRVLBaseURL:         "http://localhost:8080",
-		PaddleOCRVLMockMode:        true,
-		PaddleOCRVLUseOrientation:  true,
-		PaddleOCRVLUseUnwarping:    true,
-		PaddleOCRVLTimeoutSeconds:  10,
 		LLMAPIBaseURL:              "http://localhost:1234/v1",
 		LLMModelName:               "mmpro",
 		LLMMockMode:                true,
@@ -254,7 +249,7 @@ func TestSettingsAdminAndSecretPreservation(t *testing.T) {
 		t.Fatalf("teacher GET settings = %d", rec.Code)
 	}
 	rec = doJSON(t, srv, http.MethodPut, "/api/settings", teacherTok, map[string]any{
-		"paddleocr_vl_base_url": "http://127.0.0.1:9000",
+		"llm_api_base_url": "http://127.0.0.1:9000",
 	})
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("teacher PUT settings = %d, want 403", rec.Code)
@@ -266,8 +261,6 @@ func TestSettingsAdminAndSecretPreservation(t *testing.T) {
 
 	// Admin updates URL with leading/trailing spaces + real secrets
 	rec = doJSON(t, srv, http.MethodPut, "/api/settings", adminTok, map[string]any{
-		"paddleocr_vl_base_url": "  http://127.0.0.1:9000/layout-parsing  ",
-		"paddleocr_vl_token":    "ocr-secret-token-9876",
 		"llm_api_base_url":      "  http://127.0.0.1:1234/v1  ",
 		"llm_api_key":           "sk-live-secret-1234",
 	})
@@ -276,11 +269,8 @@ func TestSettingsAdminAndSecretPreservation(t *testing.T) {
 	}
 	var masked model.RuntimeSettings
 	_ = json.Unmarshal(rec.Body.Bytes(), &masked)
-	if masked.PaddleOCRVLBaseURL != "http://127.0.0.1:9000/layout-parsing" {
-		t.Fatalf("URL not normalized: %q", masked.PaddleOCRVLBaseURL)
-	}
-	if masked.PaddleOCRVLToken != "ocr-****9876" {
-		t.Fatalf("OCR token not masked properly: %q", masked.PaddleOCRVLToken)
+	if masked.LLMAPIBaseURL != "http://127.0.0.1:1234/v1" {
+		t.Fatalf("URL not normalized: %q", masked.LLMAPIBaseURL)
 	}
 	if masked.LLMAPIKey != "sk-l****1234" {
 		t.Fatalf("LLM key not masked properly: %q", masked.LLMAPIKey)
@@ -291,20 +281,19 @@ func TestSettingsAdminAndSecretPreservation(t *testing.T) {
 
 	// Admin saves again with masked placeholders -> real secrets must be preserved
 	rec = doJSON(t, srv, http.MethodPut, "/api/settings", adminTok, map[string]any{
-		"paddleocr_vl_token": "ocr-****9876",
-		"llm_api_key":        "sk-l****1234",
+		"llm_api_key": "sk-l****1234",
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("admin second PUT settings = %d", rec.Code)
 	}
 	unmasked := srv.loadRuntimeSettings(true)
-	if unmasked.PaddleOCRVLToken != "ocr-secret-token-9876" || unmasked.LLMAPIKey != "sk-live-secret-1234" {
-		t.Fatalf("secrets were clobbered: ocr=%q llm=%q", unmasked.PaddleOCRVLToken, unmasked.LLMAPIKey)
+	if unmasked.LLMAPIKey != "sk-live-secret-1234" {
+		t.Fatalf("secrets were clobbered: llm=%q", unmasked.LLMAPIKey)
 	}
 
 	// SSRF metadata URL rejected
 	rec = doJSON(t, srv, http.MethodPut, "/api/settings", adminTok, map[string]any{
-		"paddleocr_vl_base_url": "http://169.254.169.254/latest/meta-data",
+		"llm_api_base_url": "http://169.254.169.254/latest/meta-data",
 	})
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("SSRF URL should be 400, got %d", rec.Code)

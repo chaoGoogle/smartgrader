@@ -163,11 +163,7 @@ type VerifierPluginMeta struct {
 
 // RuntimeSettings matches the frontend RuntimeSettings payload on /api/settings.
 type RuntimeSettings struct {
-	PaddleOCRVLBaseURL         string               `json:"paddleocr_vl_base_url"`
-	PaddleOCRVLToken           string               `json:"paddleocr_vl_token"`
-	PaddleOCRVLMockMode        bool                 `json:"paddleocr_vl_mock_mode"`
-	PaddleOCRVLUseOrientation  bool                 `json:"paddleocr_vl_use_orientation"`
-	PaddleOCRVLUseUnwarping    bool                 `json:"paddleocr_vl_use_unwarping"`
+	OcrPrompt                  string               `json:"ocr_prompt"`
 	LLMAPIBaseURL              string               `json:"llm_api_base_url"`
 	LLMAPIKey                  string               `json:"llm_api_key"`
 	LLMModelName               string               `json:"llm_model_name"`

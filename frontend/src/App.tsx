@@ -477,19 +477,12 @@ export default function App(): React.ReactElement {
     }
   }, [activeId, checklistEdits, currentSub, scoreEdits, teacherComment]);
 
-  const handleSaveSettings = async (
-    newOcrToken: string,
-    newLlmKey: string,
-  ): Promise<boolean> => {
+  const handleSaveSettings = async (newLlmKey: string): Promise<boolean> => {
     if (!runtimeSettings) return false;
     setBusy(true);
     try {
       const payload: Partial<RuntimeSettings> = {
-        paddleocr_vl_base_url: runtimeSettings.paddleocr_vl_base_url,
-        paddleocr_vl_token: newOcrToken.trim() ? newOcrToken : '',
-        paddleocr_vl_mock_mode: runtimeSettings.paddleocr_vl_mock_mode,
-        paddleocr_vl_use_orientation: runtimeSettings.paddleocr_vl_use_orientation,
-        paddleocr_vl_use_unwarping: runtimeSettings.paddleocr_vl_use_unwarping,
+        ocr_prompt: runtimeSettings.ocr_prompt,
         llm_api_base_url: runtimeSettings.llm_api_base_url,
         llm_api_key: newLlmKey.trim() ? newLlmKey : '',
         llm_model_name: runtimeSettings.llm_model_name,

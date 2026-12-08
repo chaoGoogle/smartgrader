@@ -152,11 +152,7 @@ export interface SubmissionDetail {
 }
 
 export interface RuntimeSettings {
-  paddleocr_vl_base_url: string;
-  paddleocr_vl_token: string;
-  paddleocr_vl_mock_mode: boolean;
-  paddleocr_vl_use_orientation: boolean;
-  paddleocr_vl_use_unwarping: boolean;
+  ocr_prompt: string;
   llm_api_base_url: string;
   llm_api_key: string;
   llm_model_name: string;

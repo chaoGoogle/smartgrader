@@ -133,11 +133,7 @@ function makeSubmission(id: number, name: string): SubmissionDetail {
 }
 
 const settings: RuntimeSettings = {
-  paddleocr_vl_base_url: 'http://localhost:8080',
-  paddleocr_vl_token: '',
-  paddleocr_vl_mock_mode: true,
-  paddleocr_vl_use_orientation: true,
-  paddleocr_vl_use_unwarping: false,
+  ocr_prompt: '',
   llm_api_base_url: '',
   llm_api_key: '',
   llm_model_name: '',

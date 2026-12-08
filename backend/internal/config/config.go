@@ -20,11 +20,6 @@ const (
 	defaultMaxImagePixels     = 40_000_000
 	defaultGradingConcurrency = 4
 
-	// 默认直连本地 OpenAI 兼容多模态端点（LM Studio 等），地址以 /v1 结尾时
-	// ocr_client 自动走 OPENAI_VISION 模式；自建 PaddleOCR-VL 请改回 http://localhost:8080。
-	defaultPaddleOCRVLBaseURL        = "http://localhost:1234/v1"
-	defaultPaddleOCRVLTimeoutSeconds = 120.0
-
 	defaultLLMAPIBaseURL     = "http://localhost:1234/v1"
 	defaultLLMModelName      = "mmpro"
 	defaultLLMTimeoutSeconds = 60.0
@@ -41,13 +36,6 @@ type Config struct {
 	MaxUploadMB        int
 	MaxImagePixels     int
 	GradingConcurrency int
-
-	PaddleOCRVLBaseURL        string
-	PaddleOCRVLToken          string
-	PaddleOCRVLMockMode       bool
-	PaddleOCRVLUseOrientation bool
-	PaddleOCRVLUseUnwarping   bool
-	PaddleOCRVLTimeoutSeconds float64
 
 	LLMAPIBaseURL     string
 	LLMAPIKey         string
@@ -105,13 +93,6 @@ func Load() *Config {
 		MaxUploadMB:        maxUploadMB,
 		MaxImagePixels:     getEnvInt("MAX_IMAGE_PIXELS", defaultMaxImagePixels),
 		GradingConcurrency: concurrency,
-
-		PaddleOCRVLBaseURL:        getEnvString("PADDLEOCR_VL_BASE_URL", defaultPaddleOCRVLBaseURL),
-		PaddleOCRVLToken:          getEnvString("PADDLEOCR_VL_TOKEN", ""),
-		PaddleOCRVLMockMode:       getEnvBool("PADDLEOCR_VL_MOCK_MODE", false),
-		PaddleOCRVLUseOrientation: getEnvBool("PADDLEOCR_VL_USE_ORIENTATION", true),
-		PaddleOCRVLUseUnwarping:   getEnvBool("PADDLEOCR_VL_USE_UNWARPING", true),
-		PaddleOCRVLTimeoutSeconds: getEnvFloat("PADDLEOCR_VL_TIMEOUT_SECONDS", defaultPaddleOCRVLTimeoutSeconds),
 
 		LLMAPIBaseURL:     getEnvString("LLM_API_BASE_URL", defaultLLMAPIBaseURL),
 		LLMAPIKey:         getEnvString("LLM_API_KEY", ""),

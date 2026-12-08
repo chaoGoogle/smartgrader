@@ -30,8 +30,8 @@ npm run build    # = tsc && vite build，tsc 即类型门禁
 ## 配置与环境坑
 
 - `internal/config/config.go` 通过 `godotenv` 读进程 CWD 下的 `.env`（不存在则全走环境变量默认值），模板在仓库根 `.env.example`。
-- `PADDLEOCR_VL_MOCK_MODE` / `LLM_MOCK_MODE` 默认 `false`（真实调用）；无 GPU / 无本地推理框架时在「引擎设置」页勾选离线仿真即可跑通全流程与测试。默认 OCR 地址 `http://localhost:1234/v1`（本地 OpenAI 兼容多模态端点，自动走 `OPENAI_VISION`）；自建 PaddleOCR-VL 填 `http://localhost:8080`。
-- **本地加速框架直连（防 OOM）**：在「引擎设置」页将 OCR 地址设为 `http://localhost:1234/v1`（或任意以 `/v1` / `/chat/completions` 结尾的 OpenAI 兼容多模态端点）并关闭 Mock 时，`ocr_client` 自动启用 `DeploymentMode.OPENAI_VISION`：EXIF 旋正 + 长边缩放至 `1536px` JPEG Q88、单图无历史上下文、强制纯文本/Markdown 逐行提示词，`grading_engine` 自动将并发压为 `1`（逐张顺序推理，避免显存 OOM）。
+- OCR 与 LLM 共用同一本地多模态端点（配置 `LLM_*`；OCR 直连 OpenAI 兼容 `/chat/completions`，转写系统提示词在设置页「OCR 转写系统提示词」配置，留空用内置默认）。`LLM_MOCK_MODE` 默认 `false`（真实调用）；离线 / e2e 置 `true`。
+- **本地加速框架直连（防 OOM）**：`LLM_MOCK_MODE=false` 时 `ocr_client` 走 `OPENAI_VISION`：EXIF 旋正 + 长边缩放至 `1536px` JPEG Q88、单图无历史上下文、强制纯文本/Markdown 逐行提示词，`grading_engine` 自动将并发压为 `1`（逐张顺序推理，避免显存 OOM）。
 - 默认 SQLite `./data/smartgrader.db`（`modernc.org/sqlite` 纯 Go 驱动，WAL + `foreign_keys=ON` + `MaxOpenConns(1)`）+ 存储 `./data/storage`。
 - `JWT_SECRET_KEY` 留空时每次进程生成随机 32 字节密钥（重启即掉登录）；持久会话必须显式配置。
 - **免登录访客会话**：`POST /api/auth/guest` 幂等创建/复用 `teacher`（默认教师, admin）并下发 `HttpOnly` Cookie；前端 bootstrap 与 401 过期静默重建；`register`/`login`/`logout` 路由保留供多教师隔离与测试使用。

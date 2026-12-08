@@ -7,7 +7,7 @@ interface SettingsPageProps {
   currentUser: TeacherProfile;
   busy: boolean;
   onChangeSettings: (next: RuntimeSettings) => void;
-  onSaveSettings: (newOcrToken: string, newLlmKey: string) => Promise<boolean>;
+  onSaveSettings: (newLlmKey: string) => Promise<boolean>;
   onTestOcr: () => Promise<void>;
   onTestLlm: () => Promise<string[]>;
 }
@@ -21,7 +21,6 @@ export function SettingsPage({
   onTestOcr,
   onTestLlm,
 }: SettingsPageProps): React.ReactElement {
-  const [newOcrToken, setNewOcrToken] = useState('');
   const [newLlmKey, setNewLlmKey] = useState('');
   // 连通性探测只锁当前按钮，不动全局 busy，避免整页表单禁用/恢复造成的闪烁。
   const [testing, setTesting] = useState<'ocr' | 'llm' | null>(null);
@@ -61,9 +60,8 @@ export function SettingsPage({
 
   const handleSave = async () => {
     if (!isAdmin) return;
-    const ok = await onSaveSettings(newOcrToken, newLlmKey);
+    const ok = await onSaveSettings(newLlmKey);
     if (ok) {
-      setNewOcrToken('');
       setNewLlmKey('');
     }
   };
@@ -92,70 +90,20 @@ export function SettingsPage({
         >
           <div className="space-y-4">
             <div>
-              <label htmlFor="ocr-base-url" className="mb-1 block text-sm font-medium text-slate-700">
-                服务地址
+              <label htmlFor="ocr-prompt" className="mb-1 block text-sm font-medium text-slate-700">
+                OCR 转写系统提示词（留空用内置默认）
               </label>
-              <Input
-                id="ocr-base-url"
+              <Input.TextArea
+                id="ocr-prompt"
                 disabled={disabled}
-                value={runtimeSettings.paddleocr_vl_base_url}
-                onChange={(e) =>
-                  onChangeSettings({ ...runtimeSettings, paddleocr_vl_base_url: e.target.value })
-                }
-                placeholder="http://127.0.0.1:8080/layout-parsing"
-                className="font-mono"
+                rows={4}
+                value={runtimeSettings.ocr_prompt}
+                onChange={(e) => onChangeSettings({ ...runtimeSettings, ocr_prompt: e.target.value })}
+                placeholder="例如：你是一个高精度的中文手写与印刷体 OCR 转写引擎……"
               />
-            </div>
-
-            <div>
-              <label htmlFor="ocr-token" className="mb-1 block text-sm font-medium text-slate-700">
-                访问 Token
-              </label>
-              <Input.Password
-                id="ocr-token"
-                disabled={disabled}
-                value={newOcrToken}
-                onChange={(e) => setNewOcrToken(e.target.value)}
-                placeholder={
-                  runtimeSettings.paddleocr_vl_token
-                    ? `已配置（${runtimeSettings.paddleocr_vl_token}），留空保持不变`
-                    : '自建本地服务可留空'
-                }
-                className="font-mono"
-              />
-            </div>
-
-            <div className="space-y-3 pt-1">
-              <div className="flex items-center justify-between text-sm text-slate-700">
-                <span>启用离线仿真（Mock）模式</span>
-                <Switch
-                  disabled={disabled}
-                  checked={runtimeSettings.paddleocr_vl_mock_mode}
-                  onChange={(checked) =>
-                    onChangeSettings({ ...runtimeSettings, paddleocr_vl_mock_mode: checked })
-                  }
-                />
-              </div>
-              <div className="flex items-center justify-between text-sm text-slate-700">
-                <span>自动方向校正（Orientation）</span>
-                <Switch
-                  disabled={disabled}
-                  checked={runtimeSettings.paddleocr_vl_use_orientation}
-                  onChange={(checked) =>
-                    onChangeSettings({ ...runtimeSettings, paddleocr_vl_use_orientation: checked })
-                  }
-                />
-              </div>
-              <div className="flex items-center justify-between text-sm text-slate-700">
-                <span>纸张弯曲矫正（Unwarping）</span>
-                <Switch
-                  disabled={disabled}
-                  checked={runtimeSettings.paddleocr_vl_use_unwarping}
-                  onChange={(checked) =>
-                    onChangeSettings({ ...runtimeSettings, paddleocr_vl_use_unwarping: checked })
-                  }
-                />
-              </div>
+              <p className="mt-1 text-xs text-slate-500">
+                OCR 直连下方大模型的多模态端点与 Key；此处提示词覆盖内置转写系统提示词。
+              </p>
             </div>
           </div>
         </Card>
