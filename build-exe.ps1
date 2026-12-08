@@ -5,7 +5,6 @@
 #   .\build-exe.ps1                 打包 release\SmartGrader.exe（自动构建前端并内嵌）
 #   .\build-exe.ps1 -SkipFrontend   跳过前端 npm run build（复用已有 frontend/dist）
 #   .\build-exe.ps1 -OutName foo    自定义输出文件名（默认 SmartGrader）
-# 双击入口：build-exe.cmd
 # =============================================================================
 param(
     [switch]$SkipFrontend,

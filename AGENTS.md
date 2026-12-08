@@ -8,9 +8,10 @@
 > PowerShell 5.1 不支持 `&&`，用 `;` 分隔；若 `C:` 盘剩余空间紧张，可设置 `$env:GOMODCACHE` / `$env:GOCACHE` / `$env:GOTMPDIR` 到大空间磁盘（如 `F:\ocr\.gocache`）。
 
 ```bash
-# 一键启动 / 停止（仓库根；ps1 存为 UTF-8 BOM，PS 5.1 才读得动中文）
-.\start-dev.cmd              # 自动编译 smartgrader-server.exe、补齐 .env/node_modules 后拉起 8000+5173；-NoBrowser 不开浏览器
+# 一键启动 / 停止 / 打包（仓库根；ps1 存为 UTF-8 BOM，PS 5.1 才读得动中文）
+.\start-dev.ps1              # 自动编译 smartgrader-server.exe、补齐 .env/node_modules 后拉起 8000+5173；-NoBrowser 不开浏览器
 .\start-dev.ps1 -Stop        # 停止前后端
+.\build-exe.ps1              # 构建前端并内嵌编译单文件 release\SmartGrader.exe
 
 # Go 后端（backend/ 下，纯 Go CGO_ENABLED=0）
 go vet ./...
@@ -24,10 +25,6 @@ npm run dev      # 5173 端口，/api 代理到 127.0.0.1:8000
 npm run test     # Vitest 单元/组件测试（45 个用例，经 scripts/run-vitest.mjs 规范化盘符）
 npm run test:e2e # Playwright 全栈 E2E（webServer 自动拉起 Go 后端 + vite，7 个 spec）
 npm run build    # = tsc && vite build，tsc 即类型门禁
-
-# Docker：多阶段编译 Go 静态二进制 + 前端静态产物，运行于 alpine:3.21
-docker compose up --build -d
-docker compose --profile paddle-gpu up -d   # 可选：OCR 转写服务 GPU 容器（需 NVIDIA）
 ```
 
 ## 配置与环境坑

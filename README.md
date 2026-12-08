@@ -42,8 +42,7 @@ smartgrader/
 │   │   └── utils/               # imageSlimmer（浏览器端 EXIF 旋正与 WebP 压缩）
 │   ├── scripts/run-vitest.mjs   # Windows 盘符大小写规范化启动包装
 │   └── e2e/                     # Playwright 全栈 E2E 用例（7 个 spec）
-├── start-dev.cmd / start-dev.ps1
-├── Dockerfile / docker-compose.yml
+├── start-dev.ps1 / build-exe.ps1
 └── .env.example
 ```
 
@@ -58,7 +57,7 @@ smartgrader/
 
 > **免登录访客会话**：首开前端自动调用 `POST /api/auth/guest` 幂等建立默认教师会话，无需手动注册/登录即可使用；多教师租户隔离仍通过注册/登录 API 支持。
 >
-> **一键启动（Windows）**：在仓库根目录执行 `.\start-dev.cmd`（或 `.\start-dev.ps1`），自动编译 Go 后端 `smartgrader-server.exe` 并拉起后端 `:8000` 与前端 `:5173`；停止执行 `.\start-dev.ps1 -Stop`。
+> **一键启动（Windows）**：在仓库根目录执行 `.\start-dev.ps1`，自动编译 Go 后端 `smartgrader-server.exe` 并拉起后端 `:8000` 与前端 `:5173`；停止执行 `.\start-dev.ps1 -Stop`。
 >
 > **直连本地加速框架（如 LM Studio）**：默认离线 Mock；在前端「引擎设置」页取消勾选 Mock 模式，并将 OCR 与大模型地址均指向 `http://localhost:1234/v1`（模型名 `mmpro`），系统会自动启用单图防 OOM 逐行 OCR 调度（EXIF 旋正 + 1536px 缩放 + 并发=1）。
 
@@ -86,16 +85,8 @@ npm run dev                            # http://localhost:5173（/api 代理到 
 ## 打包单文件 EXE（Windows）
 
 ```powershell
-# 自动构建 React 前端并内嵌到纯 Go 静态二进制中，生成 release\SmartGrader.exe（约 17 MB，免配置双击运行）
-.\build-exe.cmd              # 或 .\build-exe.ps1（支持 -SkipFrontend / -OutName 自定义名称）
-```
-
-## Docker 部署
-
-```bash
-docker compose up --build -d
-# 可选：同时启动 OCR GPU 容器（需 NVIDIA GPU）
-docker compose --profile paddle-gpu up -d
+# 自动构建 React 前端并内嵌到纯 Go 静态二进制中，生成 release\SmartGrader.exe（约 17 MB，免配置直接运行）
+.\build-exe.ps1              # 支持 -SkipFrontend / -OutName 自定义名称
 ```
 
 ## 开源协议

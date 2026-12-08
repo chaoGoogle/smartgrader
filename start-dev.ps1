@@ -6,7 +6,6 @@
 #   .\start-dev.ps1              启动（自动编译 Go 后端、补齐 node_modules / .env；已占端口跳过）
 #   .\start-dev.ps1 -Stop        停止前后端
 #   .\start-dev.ps1 -NoBrowser   启动后不自动打开浏览器
-# 双击入口：start-dev.cmd（停止：start-dev.cmd -Stop）
 # =============================================================================
 param(
     [switch]$Stop,
