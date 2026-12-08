@@ -3,6 +3,7 @@ import { Button, Card, Empty, Form, Input, InputNumber, Modal, Select, Table, Ta
 import type { ColumnsType } from 'antd/es/table';
 import { AssignmentSummary } from '../api/client';
 import { PageId } from '../types';
+import { parseRosterText } from '../utils/roster';
 
 /** 常见课程与满分预设：优先下拉选择，特殊情况再手动输入。 */
 const COURSE_PRESETS = ['计算机组成原理', '数据结构', '操作系统', '计算机网络'];
@@ -20,7 +21,12 @@ interface OverviewPageProps {
   }) => Promise<boolean>;
   onUpdateAssignment: (
     assignmentId: number,
-    payload: { title: string; course_name: string; total_score: number },
+    payload: {
+      title?: string;
+      course_name?: string;
+      total_score?: number;
+      roster_json?: Array<{ student_no: string; student_name: string; note?: string }>;
+    },
   ) => Promise<boolean>;
   onDeleteAssignment: (assignmentId: number, title: string) => Promise<void>;
   onOpenAssignment: (assignmentId: number, targetPage: PageId) => Promise<void>;
@@ -77,6 +83,7 @@ export function OverviewPage({
     setCourseCustom('');
     setScoreSelect(100);
     setScoreCustom(100);
+    setRosterText('');
   };
 
   const openCreate = () => {
@@ -106,6 +113,8 @@ export function OverviewPage({
       setScoreSelect(CUSTOM);
       setScoreCustom(a.total_score);
     }
+    // 回填现有学生名单，避免编辑任务时把名单清空
+    setRosterText(a.roster_json.map((r) => `${r.student_no},${r.student_name}`).join('\n'));
     setFormError('');
     setModalOpen(true);
   };
@@ -124,15 +133,7 @@ export function OverviewPage({
       return;
     }
     setFormError('');
-    const roster = rosterText
-      .split(/\n/)
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .map((line) => {
-        const [no, name] = line.split(/[,，	]/).map((x) => x.trim());
-        return { student_no: no, student_name: name || no };
-      })
-      .filter((r) => r.student_no);
+    const roster = parseRosterText(rosterText);
     const payload = {
       title: cleanedTitle,
       course_name: cleanedCourse,

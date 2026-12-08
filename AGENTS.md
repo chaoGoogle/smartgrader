@@ -52,8 +52,8 @@ npm run build    # = tsc && vite build，tsc 即类型门禁
 - **前端模块化结构**（状态路由在 `src/App.tsx`）：
   - `src/App.tsx`、`src/types.ts`、`src/api/client.ts`
   - `src/components/`：`Sidebar.tsx`、`Header.tsx`、`EmptyState.tsx`
-  - `src/pages/`：`OverviewPage.tsx`、`RubricPage.tsx`、`UploadPage.tsx`、`ReviewPage.tsx`（得分点明细面板 + OCR 证据颜色加重 + 一键 AI 复测本份/全班）、`AnalyticsPage.tsx`、`SettingsPage.tsx`
-  - `src/utils/imageSlimmer.ts`、`src/hooks/usePrefetchNext.ts`
+  - `src/pages/`：`OverviewPage.tsx`、`RubricPage.tsx`、`UploadPage.tsx`（按学生/批量上传：名单导入、学生搜索绑定、待上传队列按文件名学号自动匹配、排队上传 + 一键判分）、`ReviewPage.tsx`（得分点明细面板 + OCR 证据颜色加重 + 一键 AI 复测本份/全班）、`AnalyticsPage.tsx`、`SettingsPage.tsx`
+  - `src/utils/imageSlimmer.ts`、`src/utils/roster.ts`（名单文本解析，总览/收图共用）、`src/hooks/usePrefetchNext.ts`
 
 ## 约定
 

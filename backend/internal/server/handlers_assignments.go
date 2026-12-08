@@ -22,6 +22,7 @@ type AssignmentSummary struct {
 	TotalScore         float64 `json:"total_score"`
 	QuestionCount      int     `json:"question_count"`
 	RosterCount        int     `json:"roster_count"`
+	RosterJSON         []model.RosterEntry `json:"roster_json"`
 	SubmittedCount     int     `json:"submitted_count"`
 	GradedCount        int     `json:"graded_count"`
 	ConfirmedCount     int     `json:"confirmed_count"`
@@ -684,7 +685,12 @@ func (s *Server) buildAssignmentSummary(assignmentID int64) (*AssignmentSummary,
 
 	var roster []model.RosterEntry
 	_ = json.Unmarshal([]byte(rosterRaw), &roster)
+	if roster == nil {
+		roster = []model.RosterEntry{}
+	}
 	sum.RosterCount = len(roster)
+	// 名单全量下发：收图页学生搜索/批量绑定与名单导入回显共用。
+	sum.RosterJSON = roster
 
 	_ = s.db.QueryRow(`SELECT COUNT(1) FROM assignment_questions WHERE assignment_id = ?`, assignmentID).Scan(&sum.QuestionCount)
 

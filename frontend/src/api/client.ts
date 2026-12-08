@@ -17,6 +17,7 @@ export interface AssignmentSummary {
   total_score: number;
   question_count: number;
   roster_count: number;
+  roster_json: Array<{ student_no: string; student_name: string; note?: string }>;
   submitted_count: number;
   graded_count: number;
   confirmed_count: number;
@@ -259,7 +260,7 @@ export function createAssignment(payload: {
   });
 }
 
-/** 更新作业任务基础信息。 */
+/** 更新作业任务基础信息（可选同步学生名单 roster_json）。 */
 export function updateAssignment(
   assignmentId: number,
   payload: {

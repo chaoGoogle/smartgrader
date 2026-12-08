@@ -67,6 +67,7 @@ const summary: AssignmentSummary = {
   total_score: 100,
   question_count: 3,
   roster_count: 10,
+  roster_json: [],
   submitted_count: 2,
   graded_count: 2,
   confirmed_count: 0,

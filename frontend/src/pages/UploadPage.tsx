@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
-import { Button, Card, Checkbox, Empty, Input, Progress, Table, Tag, Upload } from 'antd';
+import React, { useMemo, useState } from 'react';
+import { Button, Card, Checkbox, Empty, Input, Modal, Progress, Segmented, Select, Table, Tag, Upload } from 'antd';
 import { InboxOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import { AssignmentDetail, GradeProgress, SubmissionDetail } from '../api/client';
 import { EmptyState } from '../components/EmptyState';
 import { UploadLogItem } from '../types';
+import { parseRosterText } from '../utils/roster';
 
 const IMAGE_EXT_RE = /\.(jpe?g|png|webp|bmp|gif|heic)$/i;
 
@@ -21,10 +22,26 @@ interface UploadPageProps {
     files: File[],
     autoGrade: boolean,
   ) => Promise<boolean>;
+  onBatchUploadHomework: (
+    groups: Array<{ student_no: string; student_name: string; files: File[] }>,
+    autoGrade: boolean,
+  ) => Promise<boolean>;
+  onSaveRoster: (roster: Array<{ student_no: string; student_name: string }>) => Promise<boolean>;
   onTriggerGrading: () => Promise<void>;
   onDeleteSubmission: (submissionId: number, studentName: string) => Promise<void>;
   onOpenReviewForStudent: (submissionId: number) => void;
   onGoOverview: () => void;
+}
+
+type UploadMode = 'single' | 'batch';
+
+/** 批量上传待处理照片：绑定学生前停留在队列中，可按文件名学号自动匹配。 */
+interface PendingPhoto {
+  key: string;
+  file: File;
+  studentNo: string;
+  studentName: string;
+  matched: boolean;
 }
 
 export function UploadPage({
@@ -35,6 +52,8 @@ export function UploadPage({
   gradingProgress,
   busy,
   onUploadHomework,
+  onBatchUploadHomework,
+  onSaveRoster,
   onTriggerGrading,
   onDeleteSubmission,
   onOpenReviewForStudent,
@@ -44,6 +63,57 @@ export function UploadPage({
   const [studentName, setStudentName] = useState('');
   const [autoGrade, setAutoGrade] = useState(true);
   const [localError, setLocalError] = useState('');
+  const [uploadMode, setUploadMode] = useState<UploadMode>('single');
+  const [pending, setPending] = useState<PendingPhoto[]>([]);
+  const [rosterModalOpen, setRosterModalOpen] = useState(false);
+  const [rosterDraft, setRosterDraft] = useState('');
+  const [rosterError, setRosterError] = useState('');
+
+  // 学生索引：已提交 > 名单/缺交，供搜索选择与批量绑定；同名学号以已提交姓名为准。
+  const studentIndex = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!detail) return map;
+    for (const s of submissions) map.set(s.student_no, s.student_name);
+    for (const m of detail.missing_students) {
+      if (!map.has(m.student_no)) map.set(m.student_no, m.student_name);
+    }
+    for (const r of detail.roster_json) {
+      if (!map.has(r.student_no)) map.set(r.student_no, r.student_name);
+    }
+    return map;
+  }, [detail, submissions]);
+
+  const studentOptions = useMemo(
+    () =>
+      [...studentIndex.entries()]
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([no, name]) => ({ value: no, label: `${name} (${no})` })),
+    [studentIndex],
+  );
+
+  const filterStudentOption = (input: string, option?: { value?: string; label?: string }) => {
+    const q = input.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      (option?.label ?? '').toLowerCase().includes(q) ||
+      (option?.value ?? '').toLowerCase().includes(q)
+    );
+  };
+
+  // 待上传队列按学号分组：确认批量上传时每组创建一个学生提交。
+  const batchGroups = useMemo(() => {
+    const map = new Map<string, { student_no: string; student_name: string; files: File[] }>();
+    for (const p of pending) {
+      if (!p.studentNo) continue;
+      const g =
+        map.get(p.studentNo) ||
+        { student_no: p.studentNo, student_name: p.studentName, files: [] };
+      g.files.push(p.file);
+      map.set(p.studentNo, g);
+    }
+    return [...map.values()];
+  }, [pending]);
+  const unboundCount = pending.filter((p) => !p.studentNo).length;
 
   if (!detail) {
     return (
@@ -61,7 +131,7 @@ export function UploadPage({
     const cleanedNo = studentNo.trim();
     const cleanedName = studentName.trim();
     if (!cleanedNo || !cleanedName) {
-      setLocalError('请先填写学号和姓名（也可点击下方缺交学生快速填入）');
+      setLocalError('请先选择或填写学号和姓名（也可在下方名单点击缺交学生快速填入）');
       return;
     }
     setLocalError('');
@@ -70,6 +140,33 @@ export function UploadPage({
       setStudentNo('');
       setStudentName('');
     }
+  };
+
+  // 批量模式：照片先进待上传队列，按文件名中的学号自动匹配名单学生。
+  const addPendingFiles = (files: File[]) => {
+    setPending((prev) => {
+      const next = [...prev];
+      for (const f of files) {
+        const m = f.name.match(/(\d{3,})/);
+        const autoNo = m && studentIndex.has(m[1]) ? m[1] : '';
+        next.push({
+          key: `${f.name}-${f.size}-${f.lastModified}-${next.length}`,
+          file: f,
+          studentNo: autoNo,
+          studentName: autoNo ? studentIndex.get(autoNo) || '' : '',
+          matched: Boolean(autoNo),
+        });
+      }
+      return next;
+    });
+  };
+
+  const openRosterModal = () => {
+    setRosterDraft(
+      detail.roster_json.map((r) => `${r.student_no},${r.student_name}`).join('\n'),
+    );
+    setRosterError('');
+    setRosterModalOpen(true);
   };
 
   const statusTag = (s: SubmissionDetail) => {
@@ -108,75 +205,237 @@ export function UploadPage({
     },
   ];
 
+  const draggerBody = (onFiles: (files: File[]) => void, tip: string) => (
+    <Upload.Dragger
+      multiple
+      accept="image/*"
+      disabled={busy}
+      showUploadList={false}
+      beforeUpload={(file, fileList) => {
+        const all = (fileList ?? []).filter(
+          (f) => f.type.startsWith('image/') || IMAGE_EXT_RE.test(f.name),
+        );
+        if (all.length === 0) {
+          setLocalError('未检测到支持的图片文件，请拖入 JPG / PNG / WebP 等格式图片');
+          return false;
+        }
+        // 仅在批量中的最后一个文件上触发一次，避免重复提交
+        if (file === fileList[fileList.length - 1]) {
+          onFiles(all as File[]);
+        }
+        return false;
+      }}
+      className="!rounded-xl"
+    >
+      <p className="ant-upload-drag-icon">
+        <InboxOutlined className="text-indigo-500" />
+      </p>
+      <p className="text-base font-semibold text-slate-900">{tip}</p>
+      <p className="mt-1 text-sm text-slate-500">支持 JPG / PNG / WebP，上传前自动压缩</p>
+    </Upload.Dragger>
+  );
+
   return (
     <div className="space-y-6">
-      {/* 上传卡片 */}
+      {/* 上传卡片：按学生上传 / 批量上传 */}
       <Card bordered style={{ borderRadius: 14 }} bodyStyle={{ padding: 24 }}>
-        <Upload.Dragger
-          multiple
-          accept="image/*"
-          disabled={busy}
-          showUploadList={false}
-          beforeUpload={(file, fileList) => {
-            const all = (fileList ?? []).filter(
-              (f) => f.type.startsWith('image/') || IMAGE_EXT_RE.test(f.name),
-            );
-            if (all.length === 0) {
-              setLocalError('未检测到支持的图片文件，请拖入 JPG / PNG / WebP 等格式图片');
-              return false;
-            }
-            // 仅在批量中的最后一个文件上触发一次上传，避免重复提交
-            if (file === fileList[fileList.length - 1]) {
-              void handleFiles(all as File[]);
-            }
-            return false;
-          }}
-          className="!rounded-xl"
-        >
-          <p className="ant-upload-drag-icon">
-            <InboxOutlined className="text-indigo-500" />
-          </p>
-          <p className="text-base font-semibold text-slate-900">拖拽或选择学生答卷图片</p>
-          <p className="mt-1 text-sm text-slate-500">支持 JPG / PNG / WebP，上传前自动压缩</p>
-        </Upload.Dragger>
-
-        <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
-          <Input
-            value={studentNo}
-            onChange={(e) => setStudentNo(e.target.value)}
-            placeholder="学号"
-            aria-label="学号"
-            disabled={busy}
-            className="w-36"
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <Segmented
+            value={uploadMode}
+            onChange={(v) => setUploadMode(v as UploadMode)}
+            options={[
+              { label: '按学生上传', value: 'single' },
+              { label: '批量上传', value: 'batch' },
+            ]}
           />
-          <Input
-            value={studentName}
-            onChange={(e) => setStudentName(e.target.value)}
-            placeholder="姓名"
-            aria-label="姓名"
-            disabled={busy}
-            className="w-36"
-          />
-          <Upload
-            accept="image/*"
-            showUploadList={false}
-            disabled={busy}
-            beforeUpload={(file, fileList) => {
-              if (file === fileList[fileList.length - 1]) {
-                void handleFiles(fileList as File[]);
-              }
-              return false;
-            }}
-          >
-            <Button type="primary" loading={busy}>
-              {busy ? '处理中…' : '选择答卷图片上传'}
-            </Button>
-          </Upload>
+          <span className="text-xs text-slate-500">
+            {uploadMode === 'single'
+              ? '选定学生后拖入其答卷（可多页），上传即排队初评'
+              : '整班照片一次拖入，按名单绑定学生后排队上传 + 一键判分'}
+          </span>
         </div>
+
+        {uploadMode === 'single' ? (
+          <>
+            {draggerBody((files) => void handleFiles(files), '拖拽或选择学生答卷图片')}
+
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+              <Select
+                showSearch
+                allowClear
+                aria-label="搜索或选择学生"
+                placeholder="搜索或选择学生（名单 / 已提交）"
+                options={studentOptions}
+                value={studentNo && studentIndex.has(studentNo) ? studentNo : undefined}
+                onChange={(v?: string) => {
+                  if (v) {
+                    setStudentNo(v);
+                    setStudentName(studentIndex.get(v) || '');
+                    setLocalError('');
+                  } else {
+                    setStudentNo('');
+                    setStudentName('');
+                  }
+                }}
+                filterOption={filterStudentOption}
+                disabled={busy}
+                style={{ width: 280 }}
+              />
+              <Input
+                value={studentNo}
+                onChange={(e) => setStudentNo(e.target.value)}
+                placeholder="学号"
+                aria-label="学号"
+                disabled={busy}
+                className="w-36"
+              />
+              <Input
+                value={studentName}
+                onChange={(e) => setStudentName(e.target.value)}
+                placeholder="姓名"
+                aria-label="姓名"
+                disabled={busy}
+                className="w-36"
+              />
+              <Upload
+                accept="image/*"
+                showUploadList={false}
+                disabled={busy}
+                beforeUpload={(file, fileList) => {
+                  if (file === fileList[fileList.length - 1]) {
+                    void handleFiles(fileList as File[]);
+                  }
+                  return false;
+                }}
+              >
+                <Button type="primary" loading={busy}>
+                  {busy ? '处理中…' : '选择答卷图片上传'}
+                </Button>
+              </Upload>
+            </div>
+          </>
+        ) : (
+          <>
+            {draggerBody(addPendingFiles, '拖入整班答卷照片（可一次多张）')}
+            <p className="mt-2 text-center text-xs text-slate-500">
+              照片先进入下方待上传队列；文件名含学号（如 202601.jpg）时自动匹配名单学生，其余手动搜索绑定。
+            </p>
+
+            {pending.length > 0 && (
+              <div className="mt-4 rounded-xl border border-slate-200">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-2.5">
+                  <span className="text-sm font-semibold text-slate-800">
+                    待上传队列（{pending.length} 张 · {batchGroups.length} 名学生）
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {unboundCount > 0 && (
+                      <Tag color="orange">{unboundCount} 张待绑定学生</Tag>
+                    )}
+                    <Button size="small" disabled={busy} onClick={() => setPending([])}>
+                      清空
+                    </Button>
+                    <Button
+                      size="small"
+                      type="primary"
+                      disabled={busy || unboundCount > 0}
+                      loading={busy}
+                      onClick={async () => {
+                        const ok = await onBatchUploadHomework(batchGroups, autoGrade);
+                        if (ok) setPending([]);
+                      }}
+                    >
+                      确认批量上传（{batchGroups.length} 名学生 · {pending.length} 张）
+                    </Button>
+                  </div>
+                </div>
+                <Table
+                  rowKey="key"
+                  size="small"
+                  pagination={pending.length > 8 ? { pageSize: 8, size: 'small' } : false}
+                  columns={[
+                    {
+                      title: '文件',
+                      key: 'name',
+                      render: (_v, p) => (
+                        <span className="font-mono text-xs" title={p.file.name}>
+                          {p.file.name}
+                        </span>
+                      ),
+                    },
+                    {
+                      title: '大小',
+                      key: 'size',
+                      render: (_v, p) => `${Math.max(1, Math.round(p.file.size / 1024))} KB`,
+                    },
+                    {
+                      title: '绑定学生',
+                      key: 'student',
+                      render: (_v, p) => (
+                        <Select
+                          showSearch
+                          size="small"
+                          aria-label={`绑定学生 ${p.file.name}`}
+                          placeholder="搜索绑定学生"
+                          options={studentOptions}
+                          value={p.studentNo || undefined}
+                          onChange={(v?: string) =>
+                            setPending((prev) =>
+                              prev.map((x) =>
+                                x.key === p.key
+                                  ? {
+                                      ...x,
+                                      studentNo: v ?? '',
+                                      studentName: v ? studentIndex.get(v) || '' : '',
+                                    }
+                                  : x,
+                              ),
+                            )
+                          }
+                          filterOption={filterStudentOption}
+                          disabled={busy}
+                          style={{ minWidth: 190 }}
+                        />
+                      ),
+                    },
+                    {
+                      title: '状态',
+                      key: 'status',
+                      render: (_v, p) =>
+                        p.matched ? (
+                          <Tag color="green">自动匹配</Tag>
+                        ) : p.studentNo ? (
+                          <Tag color="blue">已绑定</Tag>
+                        ) : (
+                          <Tag color="orange">待绑定</Tag>
+                        ),
+                    },
+                    {
+                      title: '',
+                      key: 'rm',
+                      align: 'right',
+                      render: (_v, p) => (
+                        <Button
+                          size="small"
+                          type="text"
+                          danger
+                          disabled={busy}
+                          onClick={() => setPending((prev) => prev.filter((x) => x.key !== p.key))}
+                        >
+                          移除
+                        </Button>
+                      ),
+                    },
+                  ]}
+                  dataSource={pending}
+                />
+              </div>
+            )}
+          </>
+        )}
 
         <div className="mt-3 flex items-center justify-center">
           <Checkbox checked={autoGrade} onChange={(e) => setAutoGrade(e.target.checked)} disabled={busy}>
-            上传后立即执行初评
+            上传后立即执行初评（批量上传为全部上传完成后一键判分）
           </Checkbox>
         </div>
 
@@ -195,10 +454,30 @@ export function UploadPage({
         {localError && <p className="mt-3 text-center text-sm font-medium text-rose-600">{localError}</p>}
       </Card>
 
-      {/* 缺交学生快捷填入 */}
-      {detail.missing_students.length > 0 && (
-        <Card bordered style={{ borderRadius: 14 }} title={`未提交学生 (${detail.missing_students.length})`}>
-          <div className="mb-3 text-xs text-slate-500">点击学生自动填入上方学号与姓名</div>
+      {/* 学生名单与未提交快捷填入 */}
+      <Card
+        bordered
+        style={{ borderRadius: 14 }}
+        title={
+          <span className="text-base font-semibold text-slate-900">
+            学生名单（{detail.roster_count}）
+            {detail.missing_students.length > 0 && (
+              <span className="ml-2 text-sm font-normal text-amber-700">
+                未提交 {detail.missing_students.length}
+              </span>
+            )}
+          </span>
+        }
+        extra={
+          <Button size="small" disabled={busy} onClick={openRosterModal}>
+            导入 / 更新名单
+          </Button>
+        }
+      >
+        <div className="mb-3 text-xs text-slate-500">
+          名单用于批量上传绑定与学生搜索；点击缺交学生自动填入上方学号与姓名。
+        </div>
+        {detail.missing_students.length > 0 ? (
           <div className="flex flex-wrap gap-2">
             {detail.missing_students.map((m) => (
               <Button
@@ -214,8 +493,45 @@ export function UploadPage({
               </Button>
             ))}
           </div>
-        </Card>
-      )}
+        ) : (
+          <div className="text-sm text-slate-400">
+            {detail.roster_count > 0 ? '名单学生均已提交。' : '尚未导入名单：点击右上角「导入 / 更新名单」粘贴「学号,姓名」。'}
+          </div>
+        )}
+      </Card>
+
+      {/* 名单导入弹窗 */}
+      <Modal
+        open={rosterModalOpen}
+        title="导入学生名单"
+        okText="保存名单"
+        cancelText="取消"
+        confirmLoading={busy}
+        onOk={async () => {
+          const parsed = parseRosterText(rosterDraft);
+          if (parsed.length === 0) {
+            setRosterError('请至少填写一行「学号,姓名」');
+            return;
+          }
+          const ok = await onSaveRoster(parsed);
+          if (ok) {
+            setRosterModalOpen(false);
+            setRosterError('');
+          }
+        }}
+      >
+        <Input.TextArea
+          rows={8}
+          value={rosterDraft}
+          onChange={(e) => setRosterDraft(e.target.value)}
+          placeholder={'每行：学号,姓名\n202601,张小明\n202602,王雨桐'}
+        />
+        <p className="mt-2 text-xs text-slate-500">
+          解析到 {parseRosterText(rosterDraft).length} 名学生（支持英文逗号 / 中文逗号 / Tab
+          分隔，姓名缺省时以学号兜底）。保存后批量上传与复测队列即时生效。
+        </p>
+        {rosterError && <p className="mt-1 text-sm text-rose-600">{rosterError}</p>}
+      </Modal>
 
       {/* 上传记录 */}
       {uploadLogs.length > 0 && (
@@ -234,7 +550,7 @@ export function UploadPage({
         </Card>
       )}
 
-      {/* 已提交答卷列表 + 批量初评 */}
+      {/* 已提交答卷列表 + 一键判分 */}
       <Card
         bordered
         style={{ borderRadius: 14 }}
@@ -242,7 +558,7 @@ export function UploadPage({
         title={
           <div>
             <div className="text-base font-semibold text-slate-900">已提交答卷 ({submissions.length})</div>
-            <div className="mt-0.5 text-sm font-normal text-slate-500">可随时触发批量初评或删除错误提交</div>
+            <div className="mt-0.5 text-sm font-normal text-slate-500">可随时触发一键判分（批量初评）或删除错误提交</div>
           </div>
         }
         extra={
@@ -252,7 +568,7 @@ export function UploadPage({
             loading={busy}
             onClick={() => void onTriggerGrading()}
           >
-            开始批量初评
+            一键判分（批量初评）
           </Button>
         }
       >
@@ -284,7 +600,7 @@ export function UploadPage({
         )}
         {submissions.length === 0 ? (
           <div className="px-6 py-10">
-            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂未收到学生答卷，请在上方填写学生信息并上传图片。" />
+            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂未收到学生答卷，请在上方上传或批量绑定学生上传。" />
           </div>
         ) : (
           <Table

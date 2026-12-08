@@ -251,7 +251,12 @@ export default function App(): React.ReactElement {
 
   const handleUpdateAssignment = async (
     assignmentId: number,
-    payload: { title: string; course_name: string; total_score: number },
+    payload: {
+      title?: string;
+      course_name?: string;
+      total_score?: number;
+      roster_json?: Array<{ student_no: string; student_name: string; note?: string }>;
+    },
   ): Promise<boolean> => {
     setBusy(true);
     try {
@@ -506,6 +511,35 @@ export default function App(): React.ReactElement {
     }
   }, []);
 
+  // 单张瘦身上传（单学生 / 批量上传共用）：按全局序号推改进度并产出瘦身日志条目。
+  const uploadFilesWithProgress = async (
+    files: File[],
+    startOffset: number,
+    totalCount: number,
+    newLogs: UploadLogItem[],
+  ): Promise<number[]> => {
+    const assetIds: number[] = [];
+    for (const [i, f] of files.entries()) {
+      const slim: SlimmedImageResult = await slimImageBeforeUpload(f, 2560);
+      const uploaded = await uploadHomeworkImage(slim.file, (p) => {
+        setUploadProgress({
+          current: startOffset + i + p / 100,
+          total: totalCount,
+          percent: Math.round(((startOffset + i + p / 100) / totalCount) * 100),
+        });
+      });
+      assetIds.push(uploaded.asset_id);
+      const origMb = (slim.originalSize / 1024 / 1024).toFixed(2);
+      const slimKb = (slim.slimmedSize / 1024).toFixed(0);
+      newLogs.push({
+        id: ++uploadLogSeq,
+        name: f.name,
+        info: `${origMb}MB → ${slimKb}KB (${slim.mimeType}, 节省 ${slim.savedPercent})${uploaded.deduplicated ? ' · 已去重复用' : ''}`,
+      });
+    }
+    return assetIds;
+  };
+
   const handleUploadHomework = async (
     studentNo: string,
     studentName: string,
@@ -516,29 +550,14 @@ export default function App(): React.ReactElement {
     setBusy(true);
     setUploadProgress({ current: 0, total: files.length, percent: 0 });
     try {
-      const assetIds: number[] = [];
       const newLogs: UploadLogItem[] = [];
-      for (const [i, f] of files.entries()) {
-        const slim: SlimmedImageResult = await slimImageBeforeUpload(f, 2560);
-        const uploaded = await uploadHomeworkImage(slim.file, (p) => {
-          setUploadProgress({
-            current: i + 1,
-            total: files.length,
-            percent: Math.round(((i + p / 100) / files.length) * 100),
-          });
-        });
-        assetIds.push(uploaded.asset_id);
-        const origMb = (slim.originalSize / 1024 / 1024).toFixed(2);
-        const slimKb = (slim.slimmedSize / 1024).toFixed(0);
-        newLogs.push({
-          id: ++uploadLogSeq,
-          name: f.name,
-          info: `${origMb}MB → ${slimKb}KB (${slim.mimeType}, 节省 ${slim.savedPercent})${uploaded.deduplicated ? ' · 已去重复用' : ''}`,
-        });
-      }
+      const assetIds = await uploadFilesWithProgress(files, 0, files.length, newLogs);
       setUploadProgress({ current: files.length, total: files.length, percent: 100 });
       await createSubmission(activeId, studentNo, studentName, assetIds);
       setUploadLogs((prev) => [...newLogs, ...prev]);
+      // 先刷新提交列表（判分进行中也能看到新提交），再执行初评
+      await refreshActiveAssignment(activeId);
+      setAssignments(await fetchAssignments());
       if (autoGrade) {
         await runGradingWithProgress(activeId);
       }
@@ -553,6 +572,58 @@ export default function App(): React.ReactElement {
       setBusy(false);
       window.setTimeout(() => setUploadProgress(null), 800);
     }
+  };
+
+  // 批量上传：多张照片按学号分组绑定到不同学生，逐份排队上传建提交；
+  // 勾选自动初评时全部完成后对全班一键判分。
+  const handleBatchUploadHomework = async (
+    groups: Array<{ student_no: string; student_name: string; files: File[] }>,
+    autoGrade: boolean,
+  ): Promise<boolean> => {
+    if (groups.length === 0 || !activeId) return false;
+    const totalCount = groups.reduce((acc, g) => acc + g.files.length, 0);
+    setBusy(true);
+    setUploadProgress({ current: 0, total: totalCount, percent: 0 });
+    try {
+      const newLogs: UploadLogItem[] = [];
+      let done = 0;
+      for (const g of groups) {
+        const assetIds = await uploadFilesWithProgress(g.files, done, totalCount, newLogs);
+        done += g.files.length;
+        await createSubmission(activeId, g.student_no, g.student_name, assetIds);
+      }
+      setUploadProgress({ current: totalCount, total: totalCount, percent: 100 });
+      setUploadLogs((prev) => [...newLogs, ...prev]);
+      // 先刷新提交列表（判分进行中也能看到新提交），再一键判分
+      await refreshActiveAssignment(activeId);
+      setAssignments(await fetchAssignments());
+      if (autoGrade) {
+        await runGradingWithProgress(activeId);
+      }
+      await refreshActiveAssignment(activeId);
+      setAssignments(await fetchAssignments());
+      notify('成功', 'success');
+      return true;
+    } catch {
+      notify('失败', 'error');
+      return false;
+    } finally {
+      setBusy(false);
+      window.setTimeout(() => setUploadProgress(null), 800);
+    }
+  };
+
+  // 收图页保存学生名单：导入 / 更新本任务的班级名单（批量上传按名单绑定学生）。
+  const handleSaveRoster = async (
+    roster: Array<{ student_no: string; student_name: string }>,
+  ): Promise<boolean> => {
+    if (!activeId || !detail) return false;
+    return handleUpdateAssignment(activeId, {
+      title: detail.title,
+      course_name: detail.course_name,
+      total_score: detail.total_score,
+      roster_json: roster,
+    });
   };
 
   const handleTriggerGrading = async () => {
@@ -782,6 +853,8 @@ export default function App(): React.ReactElement {
               gradingProgress={gradingProgress}
               busy={busy}
               onUploadHomework={handleUploadHomework}
+              onBatchUploadHomework={handleBatchUploadHomework}
+              onSaveRoster={handleSaveRoster}
               onTriggerGrading={handleTriggerGrading}
               onDeleteSubmission={handleDeleteSubmission}
               onOpenReviewForStudent={(subId) => {
