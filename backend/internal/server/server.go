@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"net"
 	"net/http"
@@ -186,6 +187,23 @@ func (s *Server) handleSPAFallback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "接口不存在")
 		return
 	}
+
+	if efs := embeddedSPAFS(); efs != nil {
+		cleaned := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(r.URL.Path)), "/")
+		if cleaned != "" && cleaned != "." && !strings.HasPrefix(cleaned, "..") {
+			if info, err := fs.Stat(efs, cleaned); err == nil && !info.IsDir() {
+				http.FileServer(http.FS(efs)).ServeHTTP(w, r)
+				return
+			}
+		}
+		if data, err := fs.ReadFile(efs, "index.html"); err == nil {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+			return
+		}
+	}
+
 	if s.spaDir == "" {
 		writeError(w, http.StatusNotFound, "Not Found")
 		return
