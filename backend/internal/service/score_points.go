@@ -3,6 +3,7 @@ package service
 import (
 	"fmt"
 	"math"
+	"regexp"
 	"strings"
 
 	"smartgrader/backend/internal/model"
@@ -101,12 +102,14 @@ func findEvidenceSnippet(text string, keywords []string) string {
 	return sb.String()
 }
 
-// l1DimSpec 是 L1 简答维度与命中关键词（初评与得分点明细共用同一份定义）。
+// l1DimSpec 是 L1 简答的判分维度：采分点名、命中关键词与分值（≤0 表示按满分均分）。
 type l1DimSpec struct {
 	Name     string
 	Keywords []string
+	Points   float64
 }
 
+// l1TextDimensions 是题目未配置采分清单时的内置兜底维度（CISC/RISC 对比预置）。
 var l1TextDimensions = []l1DimSpec{
 	{Name: "指令长度", Keywords: []string{"变长", "定长", "精简", "复杂"}},
 	{Name: "控制器", Keywords: []string{"微程序", "硬布线", "硬步线"}},
@@ -114,28 +117,59 @@ var l1TextDimensions = []l1DimSpec{
 	{Name: "寄存器", Keywords: []string{"寄存器"}},
 }
 
-// dimensionKeywordsFor 返回某维度名用于证据检索的关键词组（维度名 + 预置关键词，
-// 未知维度退化为维度名分词），保证 LLM 语义维度也能摘录到原文证据。
-func dimensionKeywordsFor(name string) []string {
-	for _, d := range l1TextDimensions {
-		if d.Name == name {
-			return append([]string{name}, d.Keywords...)
+var l1LabelTagRe = regexp.MustCompile(`^\[[^\]]*\]\s*`)
+
+// rubricKeywordTokens 从评标准文本（清单 label/desc/标准答案）提取 ≥2 字符关键词，
+// 供基准命中检索与证据摘录使用。
+func rubricKeywordTokens(s string) []string {
+	return relevanceTokenRe.FindAllString(strings.ToLower(strings.TrimSpace(s)), -1)
+}
+
+// l1DimensionsFor 返回题目的 L1 简答判分维度：题目配置了采分核查清单时，
+// 按题目自身清单逐项建维度（label+desc 提取关键词、清单项分值），
+// 新增题目即按自身要求严谨判分；无清单时回退内置 CISC/RISC 预置维度。
+func l1DimensionsFor(q *model.AssignmentQuestion) []l1DimSpec {
+	if q != nil && len(q.ChecklistItems) > 0 {
+		dims := make([]l1DimSpec, 0, len(q.ChecklistItems))
+		for _, item := range q.ChecklistItems {
+			label := l1LabelTagRe.ReplaceAllString(strings.TrimSpace(item.Label), "")
+			if label == "" {
+				continue
+			}
+			kws := rubricKeywordTokens(label)
+			if desc := strings.TrimSpace(item.Desc); desc != "" {
+				kws = append(kws, rubricKeywordTokens(desc)...)
+			}
+			pts := item.Points
+			if math.IsNaN(pts) || math.IsInf(pts, 0) || pts < 0 {
+				pts = 0
+			}
+			dims = append(dims, l1DimSpec{Name: label, Keywords: kws, Points: pts})
+		}
+		if len(dims) > 0 {
+			return dims
 		}
 	}
-	return relevanceTokenRe.FindAllString(strings.ToLower(strings.TrimSpace(name)), -1)
+	return l1TextDimensions
 }
 
 // dimensionScorePoints 由命中/漏掉维度清单生成得分点明细：命中项在 OCR 原文中
-// 摘录证据片段（供颜色加重），漏掉项注明未见的相关表述。
+// 摘录证据片段（供颜色加重），漏掉项注明未见的相关表述。关键词与分值优先取
+// 题目自身采分清单（l1DimensionsFor），清单未覆盖的维度退化为名称分词与均分。
 func dimensionScorePoints(q *model.AssignmentQuestion, diff map[string]any, qText string) []ScorePoint {
 	matched := asStringSlice(diff["matched_dimensions"])
 	missed := asStringSlice(diff["missed_dimensions"])
 	if len(matched)+len(missed) == 0 {
 		return nil
 	}
-	per := 0.0
+	dims := l1DimensionsFor(q)
+	byName := make(map[string]l1DimSpec, len(dims))
+	for _, d := range dims {
+		byName[d.Name] = d
+	}
+	evenPoints := 0.0
 	if q.MaxScore > 0 {
-		per = math.Round(q.MaxScore/float64(len(matched)+len(missed))*10) / 10
+		evenPoints = math.Round(q.MaxScore/float64(len(matched)+len(missed))*10) / 10
 	}
 
 	out := make([]ScorePoint, 0, len(matched)+len(missed))
@@ -144,8 +178,16 @@ func dimensionScorePoints(q *model.AssignmentQuestion, diff map[string]any, qTex
 		if name == "" {
 			return
 		}
-		kws := dimensionKeywordsFor(name)
-		sp := ScorePoint{Label: name, Points: per, Status: ScorePointMiss}
+		d := byName[name]
+		kws := d.Keywords
+		if len(kws) == 0 {
+			kws = rubricKeywordTokens(name)
+		}
+		pts := d.Points
+		if pts <= 0 {
+			pts = evenPoints
+		}
+		sp := ScorePoint{Label: name, Points: pts, Status: ScorePointMiss}
 		if hit {
 			sp.Status = ScorePointHit
 			sp.Evidence = findEvidenceSnippet(qText, kws)

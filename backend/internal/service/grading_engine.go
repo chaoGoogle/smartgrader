@@ -185,12 +185,28 @@ type gradeOutcome struct {
 
 func gradeL1Text(ctx context.Context, q *model.AssignmentQuestion, text string, llmClient *LLMClient) gradeOutcome {
 	lower := strings.ToLower(text)
-	if !strings.Contains(lower, "cisc") && !strings.Contains(lower, "risc") && !strings.Contains(text, "指令") {
+	// 题目采分清单驱动的判分维度：新增题目按自身清单/标准答案严谨判分。
+	dimensions := l1DimensionsFor(q)
+
+	// 跑题预检：转写未触及本题任一采分点关键词 → 疑似跑题（LLM 相关性复核兜底）。
+	anyHit := false
+	for _, d := range dimensions {
+		for _, kw := range d.Keywords {
+			if strings.Contains(lower, kw) {
+				anyHit = true
+				break
+			}
+		}
+		if anyHit {
+			break
+		}
+	}
+	if !anyHit {
 		base := gradeOutcome{
 			Score:           0.0,
 			NeedsAttention:  true,
-			AttentionReason: "L1 疑似跑题（未提及 CISC/RISC 核心概念）",
-			Feedback:        "相关性前置校验未通过：回答内容偏向其他知识点，暂评 0 分，请教师人工核验。",
+			AttentionReason: "L1 疑似跑题（作答未触及本题采分点关键词）",
+			Feedback:        "相关性前置校验未通过：回答内容未触及本题任一采分点关键词，暂评 0 分，请教师人工核验。",
 			Diff: map[string]any{
 				"relevance_passed":   false,
 				"matched_dimensions": []string{},
@@ -199,13 +215,14 @@ func gradeL1Text(ctx context.Context, q *model.AssignmentQuestion, text string, 
 		return applyLLMRefinement(ctx, q, text, base, llmClient)
 	}
 
-	// 维度与关键词定义与得分点明细（score_points.go）共用 l1TextDimensions。
-	dimensions := l1TextDimensions
-
 	matched := make([]string, 0, len(dimensions))
 	missed := make([]string, 0, len(dimensions))
 	score := 0.0
-	dimPoints := q.MaxScore / float64(len(dimensions))
+	// 清单未配分值的维度按满分均分兜底。
+	dimPoints := 0.0
+	if q.MaxScore > 0 {
+		dimPoints = q.MaxScore / float64(len(dimensions))
+	}
 
 	for _, d := range dimensions {
 		hit := false
@@ -217,34 +234,34 @@ func gradeL1Text(ctx context.Context, q *model.AssignmentQuestion, text string, 
 		}
 		if hit {
 			matched = append(matched, d.Name)
-			score += dimPoints
+			if d.Points > 0 {
+				score += d.Points
+			} else {
+				score += dimPoints
+			}
 		} else {
 			missed = append(missed, d.Name)
 		}
 	}
+	score = math.Min(q.MaxScore, math.Round(score*10)/10)
 
 	typoNotes := make([]string, 0, 1)
 	if strings.Contains(text, "硬步线") {
 		typoNotes = append(typoNotes, "检测到错别字“硬步线”，已按专业容错免扣")
 	}
 
-	if len(matched) == len(dimensions)-1 {
-		score = q.MaxScore * 17.0 / 20.0
-	}
-	score = math.Min(q.MaxScore, math.Round(score*10)/10)
-
-	fb := fmt.Sprintf("相关性通过 · 命中 %d/%d 维度", len(matched), len(dimensions))
+	fb := fmt.Sprintf("相关性通过 · 命中 %d/%d 采分点，基准得分 %g/%g", len(matched), len(dimensions), score, q.MaxScore)
 	if len(typoNotes) > 0 {
 		fb += "，" + strings.Join(typoNotes, "；")
 	}
 	if len(missed) > 0 {
-		fb += fmt.Sprintf("，未见「%s」对比。", strings.Join(missed, "、"))
+		fb += fmt.Sprintf("，未见「%s」采分点。", strings.Join(missed, "、"))
 	}
 
 	needsAttn := len(missed) > 0 || len(typoNotes) > 0
 	attnReason := ""
 	if needsAttn {
-		attnReason = "L1 维度不完整或存在错别字待确认"
+		attnReason = "L1 采分点不完整或存在错别字待确认"
 	}
 
 	base := gradeOutcome{
@@ -267,7 +284,7 @@ func applyLLMRefinement(ctx context.Context, q *model.AssignmentQuestion, qText 
 		return base
 	}
 	res := llmClient.RefineL1Text(
-		ctx, q.Title, q.CustomPrompt, q.StandardAnswer, qText, base.Score, q.MaxScore, base.Feedback,
+		ctx, q.Title, q.CustomPrompt, q.StandardAnswer, qText, base.Score, q.MaxScore, base.Feedback, q.ChecklistItems,
 	)
 	if res.Degraded {
 		base.Feedback = base.Feedback + "；LLM 语义精修不可用，保留基准"
@@ -414,6 +431,7 @@ func gradeL2BinaryVertical(ctx context.Context, q *model.AssignmentQuestion, tex
 			res := llmClient.RefineL1Text(
 				ctx, q.Title, q.CustomPrompt, q.StandardAnswer, text, 0.0, q.MaxScore,
 				"OCR 转写未匹配竖式步骤格式，确定性验算器无步可核，转 LLM 语义判分",
+				q.ChecklistItems,
 			)
 			if !res.Degraded {
 				s := math.Min(q.MaxScore, math.Max(0, math.Round(res.Score*10)/10))

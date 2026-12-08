@@ -413,6 +413,16 @@ export function ReviewPage({
             份
           </span>
 
+          {currentSub.question_grades.length < detail.questions.length && (
+            <span
+              className="rounded-lg border border-amber-300 bg-amber-50/70 px-2 py-1 text-xs font-medium text-amber-800"
+              title="题目与标准页新增或改动题目后，旧判分不会自动更新"
+            >
+              任务共 {detail.questions.length} 题，本份已判 {currentSub.question_grades.length} 题 —
+              点「AI 复测本份」按最新题目要求补判
+            </span>
+          )}
+
           {l3Grades.length > 0 && (
             <Segmented
               size="small"

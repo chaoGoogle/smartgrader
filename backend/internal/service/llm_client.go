@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"smartgrader/backend/internal/model"
 )
 
 // LLMMode represents the semantic LLM deployment mode.
@@ -94,11 +96,42 @@ func NewLLMClient(cfg LLMConfig, httpClient *http.Client) *LLMClient {
 }
 
 const l1RefineSystemPrompt = "你是高校《计算机组成原理》课程的 L1 语义初评助手。根据题目、满分值与" +
-	"学生作答文本做语义判分：逐维度判断作答是否命中采分点（语义命中即可，不要求逐字关键词），" +
+	"学生作答文本做语义判分：按题目采分点清单逐项判断作答是否命中采分点（语义命中即可，不要求逐字关键词），" +
 	"给出 0 到满分的总分与供教师复核的中文反馈。" +
-	`只输出一个 JSON 对象：{"score": 数值, "feedback": 字符串, "matched_dimensions": [字符串], "missed_dimensions": [字符串], "uncertain": 布尔, "relevant": 布尔}。`
+	`只输出一个 JSON 对象：{"score": 数值, "feedback": 字符串, "matched_dimensions": [字符串], "missed_dimensions": [字符串], "uncertain": 布尔, "relevant": 布尔}。` +
+	"matched_dimensions / missed_dimensions 用清单 label 原文逐项填写。"
 
 var jsonFenceRe = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
+
+// buildChecklistPromptSection 把题目采分核查清单拼入用户提示词：逐项 label/desc/分值，
+// 要求模型按清单原文逐项填写命中/漏掉，实现新增题目按自身要求严谨判分。
+func buildChecklistPromptSection(items []model.ChecklistItem) string {
+	if len(items) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("\n采分点清单（逐项判断作答命中与否，命中的写入 matched_dimensions、漏掉的写入 missed_dimensions，均用 label 原文）：\n")
+	seq := 0
+	for _, item := range items {
+		label := strings.TrimSpace(item.Label)
+		if label == "" {
+			continue
+		}
+		seq++
+		fmt.Fprintf(&sb, "%d. %s", seq, label)
+		if desc := strings.TrimSpace(item.Desc); desc != "" {
+			fmt.Fprintf(&sb, "（%s）", truncateStr(desc, 120))
+		}
+		if item.Points > 0 {
+			fmt.Fprintf(&sb, "，%g 分", item.Points)
+		}
+		sb.WriteString("\n")
+	}
+	if seq == 0 {
+		return ""
+	}
+	return sb.String()
+}
 
 func extractJSONObject(content string) (map[string]any, error) {
 	text := strings.TrimSpace(content)
@@ -129,6 +162,7 @@ type llmRefineResult struct {
 }
 
 // RefineL1Text refines an L1 text question's baseline score and feedback via the configured LLM.
+// checklistItems 为题目采分核查清单：逐项写入提示词，令模型按题目自身要求严谨判分。
 // On any error in local mode, it gracefully degrades to the baseline (Degraded=true).
 func (c *LLMClient) RefineL1Text(
 	ctx context.Context,
@@ -139,6 +173,7 @@ func (c *LLMClient) RefineL1Text(
 	baseScore float64,
 	maxScore float64,
 	baseFeedback string,
+	checklistItems []model.ChecklistItem,
 ) llmRefineResult {
 	if c == nil {
 		return llmRefineResult{Score: baseScore, Feedback: baseFeedback, Relevant: true}
@@ -152,9 +187,10 @@ func (c *LLMClient) RefineL1Text(
 	if trimmed := strings.TrimSpace(standardAnswer); trimmed != "" {
 		standardSection = "\n标准答案：\n" + truncateStr(standardAnswer, 1000)
 	}
+	checklistSection := buildChecklistPromptSection(checklistItems)
 	userPrompt := fmt.Sprintf(
-		"题目：%s\n满分：%g\n基准初评分：%g（%s）%s%s\n学生作答：\n%s",
-		questionTitle, maxScore, baseScore, baseFeedback, customSection, standardSection, truncateStr(ocrText, 2000),
+		"题目：%s\n满分：%g\n基准初评分：%g（%s）%s%s%s\n学生作答：\n%s",
+		questionTitle, maxScore, baseScore, baseFeedback, customSection, standardSection, checklistSection, truncateStr(ocrText, 2000),
 	)
 
 	payload := map[string]any{

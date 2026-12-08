@@ -310,7 +310,10 @@ func TestLLMClientMockAndLocalAndFallback(t *testing.T) {
 		t.Fatalf("expected local LLM health check ok=true")
 	}
 
-	res := localLLM.RefineL1Text(ctx, "CISC vs RISC", "重点核查硬布线控制器", "", "RISC采用硬布线", 15.0, 20.0, "基准反馈")
+	res := localLLM.RefineL1Text(ctx, "CISC vs RISC", "重点核查硬布线控制器", "", "RISC采用硬布线", 15.0, 20.0, "基准反馈",
+		[]model.ChecklistItem{
+			{ID: "t1", Label: "指令复杂度与字长", Desc: "CISC 复杂变长 vs RISC 精简定长", Points: 5},
+		})
 	if res.Degraded {
 		t.Fatalf("expected degraded=false on valid response")
 	}
@@ -324,10 +327,14 @@ func TestLLMClientMockAndLocalAndFallback(t *testing.T) {
 	if !strings.Contains(capturedPrompt, "重点核查硬布线控制器") {
 		t.Fatalf("expected custom_prompt to be forwarded in user prompt, got %q", capturedPrompt)
 	}
+	// 题目采分清单应逐项写入提示词，实现按题目自身要求严谨判分
+	if !strings.Contains(capturedPrompt, "采分点清单") || !strings.Contains(capturedPrompt, "指令复杂度与字长") {
+		t.Fatalf("expected checklist items in user prompt, got %q", capturedPrompt)
+	}
 
 	// 3. Fallback on server error
 	force500 = true
-	res = localLLM.RefineL1Text(ctx, "CISC vs RISC", "", "", "RISC", 14.0, 20.0, "基准反馈")
+	res = localLLM.RefineL1Text(ctx, "CISC vs RISC", "", "", "RISC", 14.0, 20.0, "基准反馈", nil)
 	if !res.Degraded || res.Score != 14.0 || res.Feedback != "基准反馈" {
 		t.Fatalf("expected graceful degradation to baseline, got score=%v fb=%q degraded=%v", res.Score, res.Feedback, res.Degraded)
 	}

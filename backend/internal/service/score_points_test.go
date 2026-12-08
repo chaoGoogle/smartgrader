@@ -115,6 +115,67 @@ func TestAnnotateScorePointsL2AndL3(t *testing.T) {
 	}
 }
 
+// TestL1RigorousGradingByQuestionChecklist 新增题目（死锁/银行家算法清单）：
+// l1DimensionsFor 按题目自身清单逐项建维度，gradeL1Text 逐项计分，
+// 得分点明细使用清单 label 与分值——新增题目即按自身要求严谨判分。
+func TestL1RigorousGradingByQuestionChecklist(t *testing.T) {
+	q := &model.AssignmentQuestion{
+		ID: 9, QuestionNo: "新增题", Title: "死锁与银行家算法",
+		CapabilityTier: model.TierL1Text, MaxScore: 10,
+		ChecklistItems: []model.ChecklistItem{
+			{ID: "n1", Label: "死锁四个必要条件", Desc: "互斥、持有并等待、不可剥夺、循环等待", Points: 5},
+			{ID: "n2", Label: "银行家算法", Desc: "安全序列与安全状态判定", Points: 5},
+		},
+	}
+
+	// 1. 维度构建：清单项 label+desc 关键词与逐项分值
+	dims := l1DimensionsFor(q)
+	if len(dims) != 2 || dims[0].Name != "死锁四个必要条件" || dims[0].Points != 5 {
+		t.Fatalf("unexpected dims: %+v", dims)
+	}
+	// 无清单题目回退内置预置维度
+	if fallback := l1DimensionsFor(&model.AssignmentQuestion{}); len(fallback) != len(l1TextDimensions) {
+		t.Fatalf("expected preset fallback dims, got %+v", fallback)
+	}
+	// [AI预检] 前缀标签应剥除
+	tagged := &model.AssignmentQuestion{
+		MaxScore: 5,
+		ChecklistItems: []model.ChecklistItem{
+			{ID: "x", Label: "[AI预检] 芯片数量与规格", Points: 5},
+		},
+	}
+	if d := l1DimensionsFor(tagged); len(d) != 1 || d[0].Name != "芯片数量与规格" {
+		t.Fatalf("expected label tag stripped, got %+v", d)
+	}
+
+	// 2. 逐项计分：命中两项 → 满分
+	text := "死锁有四个必要条件：互斥、持有并等待、不可剥夺、循环等待；银行家算法找安全序列判定安全状态。"
+	out := gradeL1Text(context.Background(), q, text, nil)
+	if out.Score != 10 {
+		t.Fatalf("expected full 10 for 2/2 checklist hits, got %v", out.Score)
+	}
+	if len(asStringSlice(out.Diff["matched_dimensions"])) != 2 {
+		t.Fatalf("expected 2 matched dims, got %+v", out.Diff["matched_dimensions"])
+	}
+
+	// 3. 跑题预检：未触及任一采分点关键词 → 0 分转人工
+	off := gradeL1Text(context.Background(), q, "虚拟内存页表与TLB快速地址翻译", nil)
+	if off.Score != 0 || off.Diff["relevance_passed"] != false {
+		t.Fatalf("expected off-topic 0 score, got %+v", off)
+	}
+
+	// 4. 得分点明细：清单 label + 分值 + 证据摘录
+	annotateScorePoints(q, &out, text)
+	pts := out.Diff["score_points"].([]ScorePoint)
+	if len(pts) != 2 || pts[0].Label != "死锁四个必要条件" || pts[0].Points != 5 ||
+		pts[0].Status != ScorePointHit || pts[0].Evidence == "" {
+		t.Fatalf("unexpected first score point: %+v", pts)
+	}
+	if pts[1].Label != "银行家算法" || pts[1].Points != 5 || pts[1].Status != ScorePointHit {
+		t.Fatalf("unexpected second score point: %+v", pts[1])
+	}
+}
+
 // TestRegradeSubmissionSingleCopy 验证单份一键 AI 复测：按最新题目要求重判并提交得分点明细。
 func TestRegradeSubmissionSingleCopy(t *testing.T) {
 	ctx := context.Background()

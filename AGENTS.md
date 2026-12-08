@@ -47,7 +47,7 @@ npm run build    # = tsc && vite build，tsc 即类型门禁
   - `internal/db`：`modernc.org/sqlite` 连接与 7 表自动迁移（含 `ON DELETE CASCADE`）。
   - `internal/auth`：bcrypt 密码哈希、HS256 JWT Cookie/Bearer 提取、滑动窗口限流器。
   - `internal/verifiers`：4 个确定性 408 验算插件（`sign_mag_mul` / `booth_mul` / `restoring_div` / `cache_direct_map`）+ `router.go` 分发。
-  - `internal/service`：`image_pipeline.go`（纯 Go EXIF 旋正、四级派生图与 SHA-256 去重、原子重命名 + Windows 重试、L3 ROI 裁切）、`ocr_client.go`（`mock`/`self_hosted`/`ai_studio`/`openai_vision`）、`llm_client.go`（OpenAI 兼容 L1 语义精修 + `custom_prompt` 透传，返回命中/漏掉维度）、`grading_engine.go`（有界并发初评 + 逐题按题号切段）、`score_points.go`（得分点明细：L1 维度/验算项/L2 逐轮/L3 清单 → 带 OCR 证据摘录写入 `verifier_diff_json.score_points`）、`question_split.go`（整页 OCR 按题号锚点切段）、`regrade.go`/`regrade_all.go`（单题作答页改判 + 一键 AI 复测：全班/单份按最新题目要求重判）、`excel_exporter.go`（`excelize/v2` 双 Sheet 导出与终审门禁）。
+  - `internal/service`：`image_pipeline.go`（纯 Go EXIF 旋正、四级派生图与 SHA-256 去重、原子重命名 + Windows 重试、L3 ROI 裁切）、`ocr_client.go`（`mock`/`self_hosted`/`ai_studio`/`openai_vision`）、`llm_client.go`（OpenAI 兼容 L1 语义精修 + `custom_prompt`/采分清单透传逐项判断，返回命中/漏掉维度）、`grading_engine.go`（有界并发初评 + 逐题按题号切段 + L1 按题目采分清单逐项严谨计分）、`score_points.go`（`l1DimensionsFor` 题目采分清单驱动维度：label+desc 关键词与逐项分值、无清单回退预置；得分点明细：L1 维度/验算项/L2 逐轮/L3 清单 → 带 OCR 证据摘录写入 `verifier_diff_json.score_points`）、`question_split.go`（整页 OCR 按题号锚点切段）、`regrade.go`/`regrade_all.go`（单题作答页改判 + 一键 AI 复测：全班/单份按最新题目要求重判）、`excel_exporter.go`（`excelize/v2` 双 Sheet 导出与终审门禁）。
   - `internal/server`：Go 1.22+ `http.ServeMux` 全量路由（含任务/题目/提交 CRUD、删除题目自动重算提交总分、一键复测 `POST /api/assignments/{id}/regrade`（全班）与 `POST /api/submissions/{id}/regrade`（单份）、ETag/304 图像缓存、静态 SPA 托管）。
 - **前端模块化结构**（状态路由在 `src/App.tsx`）：
   - `src/App.tsx`、`src/types.ts`、`src/api/client.ts`
