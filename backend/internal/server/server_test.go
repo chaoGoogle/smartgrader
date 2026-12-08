@@ -311,6 +311,30 @@ func TestSettingsAdminAndSecretPreservation(t *testing.T) {
 }
 
 // createDemoAssignment 通过公开 API 创建 4 题（L1/L1-Diagram/L2/L3）示例任务。
+func TestSettingsOcrPromptRoundtrip(t *testing.T) {
+	srv := newTestServer(t)
+	tok, _ := registerUser(t, srv, "prompt_admin", "提示词管理员", "password123")
+
+	rec := doJSON(t, srv, http.MethodPut, "/api/settings", tok, map[string]any{
+		"ocr_prompt": "  自定义转写提示词  ",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT settings = %d: %s", rec.Code, rec.Body.String())
+	}
+	var masked model.RuntimeSettings
+	_ = json.Unmarshal(rec.Body.Bytes(), &masked)
+	if masked.OcrPrompt != "自定义转写提示词" {
+		t.Fatalf("ocr_prompt not persisted trimmed: %q", masked.OcrPrompt)
+	}
+
+	rec = doJSON(t, srv, http.MethodGet, "/api/settings", tok, nil)
+	var got model.RuntimeSettings
+	_ = json.Unmarshal(rec.Body.Bytes(), &got)
+	if got.OcrPrompt != "自定义转写提示词" {
+		t.Fatalf("GET settings ocr_prompt = %q", got.OcrPrompt)
+	}
+}
+
 func createDemoAssignment(t *testing.T, srv *Server, tok string) AssignmentSummary {
 	t.Helper()
 	rec := doJSON(t, srv, http.MethodPost, "/api/assignments", tok, map[string]any{

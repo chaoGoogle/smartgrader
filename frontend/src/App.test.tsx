@@ -11,6 +11,12 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import App from './App';
 import * as client from './api/client';
+// 预热懒加载 chunk：React.lazy 的 import() 命中模块缓存，避免 jsdom 高负载下 transform 停滞
+import './pages/AnalyticsPage';
+import './pages/ReviewPage';
+import './pages/RubricPage';
+import './pages/SettingsPage';
+import './pages/UploadPage';
 import type {
   AssignmentDetail,
   AssignmentSummary,
@@ -194,21 +200,21 @@ describe('App 冒烟', () => {
     vi.mocked(client.fetchAssignments).mockResolvedValue([]);
     const user = userEvent.setup();
     render(<App />);
-    expect(await screen.findByText(/暂无作业任务/)).toBeInTheDocument();
+    expect(await screen.findByText(/暂无作业任务/, undefined, { timeout: 10000 })).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: '题目与标准' }));
     expect(
-      await screen.findByText('尚未选择作业任务', {}, { timeout: 5000 }),
+      await screen.findByText('尚未选择作业任务', {}, { timeout: 10000 }),
     ).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: '收图与初评' }));
     expect(
-      await screen.findByText('尚未选择作业任务', {}, { timeout: 5000 }),
+      await screen.findByText('尚未选择作业任务', {}, { timeout: 10000 }),
     ).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: '学情与导出' }));
     expect(
-      await screen.findByText('尚未选择作业任务', {}, { timeout: 5000 }),
+      await screen.findByText('尚未选择作业任务', {}, { timeout: 10000 }),
     ).toBeInTheDocument();
   });
 });
