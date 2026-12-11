@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -43,6 +44,53 @@ func TestOcrClientSystemPromptOverride(t *testing.T) {
 	}
 	if strings.Contains(st.seen[0], OpenAIVisionSystemPrompt) {
 		t.Fatalf("default prompt should be overridden by config")
+	}
+}
+
+func TestOcrClientSystemPromptExactReplacementAndFallback(t *testing.T) {
+	// 1. Non-empty SystemPrompt with whitespace is trimmed and completely replaces OpenAIVisionSystemPrompt
+	st := &stubRoundTripper{body: `{"id":"x","choices":[{"message":{"content":"ok"}}]}`}
+	custom := NewOCRClient(OCRConfig{
+		Mode:         ModeOpenAIVision,
+		BaseURL:      "http://localhost:1234/v1",
+		ModelName:    "mmpro",
+		SystemPrompt: "  ONLY-THIS-OCR-PROMPT  ",
+	}, &http.Client{Transport: st})
+	if _, err := custom.ParseImageBytes(context.Background(), []byte("mock-bytes"), "202601"); err != nil {
+		t.Fatalf("parse custom: %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(st.seen[0]), &payload); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	msgs := payload["messages"].([]any)
+	sysMsg := msgs[0].(map[string]any)
+	if sysMsg["role"] != "system" || sysMsg["content"] != "ONLY-THIS-OCR-PROMPT" {
+		t.Fatalf("expected exact custom system prompt, got %+v", sysMsg)
+	}
+	if strings.Contains(sysMsg["content"].(string), "中文手写与印刷体 OCR") {
+		t.Fatalf("default OCR prompt leaked into custom system message")
+	}
+
+	// 2. Empty/whitespace SystemPrompt falls back to OpenAIVisionSystemPrompt
+	st2 := &stubRoundTripper{body: `{"id":"y","choices":[{"message":{"content":"ok"}}]}`}
+	fallback := NewOCRClient(OCRConfig{
+		Mode:         ModeOpenAIVision,
+		BaseURL:      "http://localhost:1234/v1",
+		ModelName:    "mmpro",
+		SystemPrompt: "   ",
+	}, &http.Client{Transport: st2})
+	if _, err := fallback.ParseImageBytes(context.Background(), []byte("mock-bytes"), "202601"); err != nil {
+		t.Fatalf("parse fallback: %v", err)
+	}
+	var payload2 map[string]any
+	if err := json.Unmarshal([]byte(st2.seen[0]), &payload2); err != nil {
+		t.Fatalf("unmarshal payload2: %v", err)
+	}
+	msgs2 := payload2["messages"].([]any)
+	sysMsg2 := msgs2[0].(map[string]any)
+	if sysMsg2["role"] != "system" || sysMsg2["content"] != OpenAIVisionSystemPrompt {
+		t.Fatalf("expected OpenAIVisionSystemPrompt fallback, got %+v", sysMsg2)
 	}
 }
 

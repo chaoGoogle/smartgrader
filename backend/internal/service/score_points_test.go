@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"image/color"
+	"math"
 	"strings"
 	"testing"
 
 	"smartgrader/backend/internal/config"
 	"smartgrader/backend/internal/db"
 	"smartgrader/backend/internal/model"
+	"smartgrader/backend/internal/verifiers"
 )
 
 func TestFindEvidenceSnippet(t *testing.T) {
@@ -258,5 +260,163 @@ func TestRegradeSubmissionSingleCopy(t *testing.T) {
 	// 不存在的提交应报错
 	if err := RegradeSubmission(ctx, conn, cfg, storageDir, 9999, nil); err == nil {
 		t.Fatalf("expected error for missing submission")
+	}
+}
+
+func TestFindEvidenceSnippetUTF8Centering(t *testing.T) {
+	// 前 60 个汉字（180 字节）+ 关键词 "变长" + 后 60 个汉字
+	long := strings.Repeat("甲", 60) + "变长" + strings.Repeat("乙", 60)
+	snip := findEvidenceSnippet(long, []string{"变长"})
+	if !strings.Contains(snip, "变长") {
+		t.Fatalf("snippet lost keyword: %q", snip)
+	}
+	// 以变长为中心截取 80 字符：前后应同时出现甲与乙
+	if !strings.Contains(snip, "甲") || !strings.Contains(snip, "乙") {
+		t.Fatalf("expected centered UTF-8 snippet with both 甲 and 乙, got %q", snip)
+	}
+}
+
+func TestReconcileOutcomeScorePointsInvariants(t *testing.T) {
+	q := &model.AssignmentQuestion{
+		ID: 10, QuestionNo: "Q1", Title: "CISC 与 RISC",
+		CapabilityTier: model.TierL1Text, MaxScore: 20,
+		ChecklistItems: []model.ChecklistItem{
+			{ID: "a", Label: "指令长度", Points: 5},
+			{ID: "b", Label: "控制器", Points: 5},
+			{ID: "c", Label: "访存方式", Points: 5},
+			{ID: "d", Label: "寄存器", Points: 5},
+		},
+	}
+
+	// 1. !relevant 必须清零 earned_points 并清空 matched_dimensions
+	off := gradeOutcome{
+		Score: 10,
+		Diff: map[string]any{
+			"llm_relevant":       false,
+			"matched_dimensions": []string{"指令长度", "控制器"},
+			"missed_dimensions":  []string{"访存方式", "寄存器"},
+		},
+	}
+	annotateScorePoints(q, &off, "指令长度 控制器")
+	reconcileOutcomeScorePoints(q, &off)
+	if off.Score != 0 {
+		t.Fatalf("expected score=0 when !relevant, got %v", off.Score)
+	}
+	if len(asStringSlice(off.Diff["matched_dimensions"])) != 0 {
+		t.Fatalf("expected empty matched_dimensions when !relevant, got %+v", off.Diff["matched_dimensions"])
+	}
+	for _, sp := range off.Diff["score_points"].([]ScorePoint) {
+		if sp.Status != ScorePointMiss || sp.EarnedPoints != 0 {
+			t.Fatalf("expected miss & 0 earned when !relevant, got %+v", sp)
+		}
+	}
+
+	// 2. LLM 分数低于命中维度之和（命中 3 项 = 15 分，但 LLM 给 12.0）
+	down := gradeOutcome{
+		Score: 12.0,
+		Diff: map[string]any{
+			"relevance_passed":   true,
+			"matched_dimensions": []string{"指令长度", "控制器", "访存方式"},
+			"missed_dimensions":  []string{"寄存器"},
+		},
+	}
+	annotateScorePoints(q, &down, "指令长度 控制器 访存方式")
+	reconcileOutcomeScorePoints(q, &down)
+	sumDown := 0.0
+	for _, sp := range down.Diff["score_points"].([]ScorePoint) {
+		if sp.EarnedPoints < 0 || sp.EarnedPoints > sp.Points {
+			t.Fatalf("out of bounds earned_points: %+v", sp)
+		}
+		sumDown += sp.EarnedPoints
+	}
+	if math.Abs(round1Service(sumDown)-12.0) > 1e-6 {
+		t.Fatalf("sum(earned_points)=%v, want 12.0", sumDown)
+	}
+
+	// 3. LLM 分数高于命中维度之和（命中 1 项 = 5 分，但 LLM 给 8.5）
+	up := gradeOutcome{
+		Score: 8.5,
+		Diff: map[string]any{
+			"relevance_passed":   true,
+			"matched_dimensions": []string{"指令长度"},
+			"missed_dimensions":  []string{"控制器", "访存方式", "寄存器"},
+		},
+	}
+	annotateScorePoints(q, &up, "指令长度")
+	reconcileOutcomeScorePoints(q, &up)
+	sumUp := 0.0
+	hasPartial := false
+	for _, sp := range up.Diff["score_points"].([]ScorePoint) {
+		if sp.EarnedPoints < 0 || sp.EarnedPoints > sp.Points {
+			t.Fatalf("out of bounds earned_points: %+v", sp)
+		}
+		if sp.Status == ScorePointPartial {
+			hasPartial = true
+		}
+		sumUp += sp.EarnedPoints
+	}
+	if math.Abs(round1Service(sumUp)-8.5) > 1e-6 || !hasPartial {
+		t.Fatalf("sum(earned_points)=%v hasPartial=%v, want 8.5 & partial", sumUp, hasPartial)
+	}
+}
+
+func TestSmallMaxScoreWeightPointsZeroPreserved(t *testing.T) {
+	// 1. cache_direct_map with MaxScore = 0.2 -> early checks have weight_points: 0.0, last has 0.2
+	cacheDiff, err := verifiers.Verify(verifiers.CacheDirectMapPluginID, map[string]any{
+		"max_score": 0.2,
+		"student_boxes": []map[string]any{
+			{"label": "主存字块标记", "bits": 18},
+			{"label": "Cache字块标记", "bits": 10},
+			{"label": "字块内地址", "bits": 4},
+		},
+		"student_tag_entry_bits": 20,
+		"student_total_capacity": "18.5KB",
+	})
+	if err != nil {
+		t.Fatalf("Verify cache_direct_map error: %v", err)
+	}
+	cacheQ := &model.AssignmentQuestion{ID: 1, CapabilityTier: model.TierL1DiagramCalc, MaxScore: 0.2}
+	cacheOut := gradeOutcome{Score: cacheDiff["suggested_score"].(float64), Diff: cacheDiff}
+	annotateScorePoints(cacheQ, &cacheOut, "")
+	reconcileOutcomeScorePoints(cacheQ, &cacheOut)
+	cPts := cacheOut.Diff["score_points"].([]ScorePoint)
+	cWeightSum, cEarnedSum := 0.0, 0.0
+	for _, sp := range cPts {
+		cWeightSum += sp.Points
+		cEarnedSum += sp.EarnedPoints
+	}
+	if math.Abs(round1Service(cWeightSum)-0.2) > 1e-6 || math.Abs(round1Service(cEarnedSum)-cacheOut.Score) > 1e-6 {
+		t.Fatalf("cache MaxScore=0.2 weightSum=%v earnedSum=%v out.Score=%v pts=%+v", cWeightSum, cEarnedSum, cacheOut.Score, cPts)
+	}
+
+	// 2. sign_mag_mul with MaxScore = 0.2 -> step_diffs & sign_check have weight_points: 0.0, final_product has 0.2
+	smDiff, err := verifiers.Verify(verifiers.SignMagMulPluginID, map[string]any{
+		"x":         "+0.1101",
+		"y":         "+0.1011",
+		"max_score": 0.2,
+		"steps": []map[string]any{
+			{"step": 1, "operation": "+X", "shifted_partial_product": "000110", "shifted_multiplier_low": "1101"},
+			{"step": 2, "operation": "+X", "shifted_partial_product": "001001", "shifted_multiplier_low": "1110"},
+			{"step": 3, "operation": "+0", "shifted_partial_product": "000100", "shifted_multiplier_low": "1111"},
+			{"step": 4, "operation": "+X", "shifted_partial_product": "001000", "shifted_multiplier_low": "1111"},
+		},
+		"final_sign_bit": "0",
+		"final_product":  "+0.10001111",
+	})
+	if err != nil {
+		t.Fatalf("Verify sign_mag_mul error: %v", err)
+	}
+	smQ := &model.AssignmentQuestion{ID: 2, CapabilityTier: model.TierL2BinaryVertical, MaxScore: 0.2}
+	smOut := gradeOutcome{Score: smDiff["suggested_score"].(float64), Diff: smDiff}
+	annotateScorePoints(smQ, &smOut, "")
+	reconcileOutcomeScorePoints(smQ, &smOut)
+	sPts := smOut.Diff["score_points"].([]ScorePoint)
+	sWeightSum, sEarnedSum := 0.0, 0.0
+	for _, sp := range sPts {
+		sWeightSum += sp.Points
+		sEarnedSum += sp.EarnedPoints
+	}
+	if math.Abs(round1Service(sWeightSum)-0.2) > 1e-6 || math.Abs(round1Service(sEarnedSum)-smOut.Score) > 1e-6 {
+		t.Fatalf("sign_mag_mul MaxScore=0.2 weightSum=%v earnedSum=%v out.Score=%v pts=%+v", sWeightSum, sEarnedSum, smOut.Score, sPts)
 	}
 }

@@ -47,6 +47,9 @@ type BoothStepDiff struct {
 	StudentQ        string      `json:"student_q"`
 	Status          FieldStatus `json:"status"`
 	MismatchIndices []int       `json:"mismatch_indices"`
+	WeightPoints    float64     `json:"weight_points"`
+	EarnedPoints    float64     `json:"earned_points"`
+	DeductedPoints  float64     `json:"deducted_points"`
 	Note            string      `json:"note"`
 }
 
@@ -120,9 +123,16 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 	}
 
 	totalSteps := n + 1
+	nominals := make([]float64, totalSteps)
+	for i := range nominals {
+		nominals[i] = 1.0
+	}
+	stepWeights := scaleWeights(nominals, req.MaxScore)
+
 	stepDiffs := make([]BoothStepDiff, 0, totalSteps)
 	independentErrors := 0
 	carryExemptions := 0
+	totalEarned := 0.0
 
 	for stepIdx := 1; stepIdx <= totalSteps; stepIdx++ {
 		isFinal := stepIdx == totalSteps
@@ -171,6 +181,7 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 			coNextP = coSum[:1] + coSum[:len(coSum)-1]
 		}
 
+		w := stepWeights[stepIdx-1]
 		stu, exists := stepMap[stepIdx]
 		if !exists {
 			independentErrors++
@@ -183,6 +194,9 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 				ExpectedQ:       stdNextQ,
 				Status:          StatusMissing,
 				MismatchIndices: []int{},
+				WeightPoints:    w,
+				EarnedPoints:    0.0,
+				DeductedPoints:  w,
 				Note:            fmt.Sprintf("第 %d 步缺失", stepIdx),
 			})
 		} else {
@@ -212,11 +226,15 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 
 			var (
 				status     FieldStatus
+				earned     float64
+				deduct     float64
 				mismatches []int
 				note       string
 			)
 			if diffStd.IsExactMatch && qStdOK {
 				status = StatusExactMatch
+				earned = w
+				deduct = 0.0
 				mismatches = []int{}
 				if isFinal {
 					note = "末步不移位精确匹配"
@@ -226,11 +244,15 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 			} else if req.AllowCarryOverTolerance && coNextP != stdNextP && diffCo.IsExactMatch && qCoOK {
 				status = StatusCarryOverExempt
 				carryExemptions++
+				earned = w
+				deduct = 0.0
 				mismatches = []int{}
 				note = "按前步错值顺延推演正确，连带免扣"
 			} else {
 				status = StatusIndependentError
 				independentErrors++
+				earned = 0.0
+				deduct = w
 				mismatches = diffStd.MismatchIndices
 				if diffStd.IsExactMatch && !qStdOK {
 					note = fmt.Sprintf("第 %d 步右栏低位与标准不符（期望 %s，实填 %s）", stepIdx, stdNextQ, stuQRaw)
@@ -238,6 +260,7 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 					note = fmt.Sprintf("第 %d 步错位（期望 %s，实填 %s）", stepIdx, stdNextP, stuP)
 				}
 			}
+			totalEarned += earned
 
 			stepDiffs = append(stepDiffs, BoothStepDiff{
 				Step:            stepIdx,
@@ -250,6 +273,9 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 				StudentQ:        stuQRaw,
 				Status:          status,
 				MismatchIndices: mismatches,
+				WeightPoints:    w,
+				EarnedPoints:    earned,
+				DeductedPoints:  deduct,
 				Note:            note,
 			})
 
@@ -271,7 +297,12 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 
 	prodBits := stdP[1:] + stdQ[:n]
 	expectedProd := prodBits[:1] + "." + prodBits[1:]
-	suggested := math.Max(0.0, round1(req.MaxScore-float64(independentErrors)*5.0))
+	suggested := math.Max(0.0, round1(totalEarned))
+	if req.MaxScore > 0 {
+		suggested = math.Min(round1(req.MaxScore), suggested)
+	} else {
+		suggested = 0.0
+	}
 	passed := independentErrors == 0
 	attentionReason := ""
 	if !passed {

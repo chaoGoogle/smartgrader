@@ -1,8 +1,10 @@
 # Go 后端构建产物
 backend/smartgrader-server
 backend/*.exe
+backend/*.exe~
 backend/internal/server/webdist/
 release/
+tools/
 
 # Node / Frontend
 frontend/node_modules/

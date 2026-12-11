@@ -8,6 +8,11 @@ import (
 	"smartgrader/backend/internal/model"
 )
 
+type markerHit struct {
+	qIdx       int
+	start, end int
+}
+
 // questionTextSlice 是单题的 OCR 文本切片。
 // Matched 表示是否按题号在整页文本中定位到作答区域；
 // 未定位到时会退回“按版面块顺序分配”，但绝不与其他题共用同一段文本。
@@ -47,22 +52,33 @@ func splitQuestionTexts(
 		return []questionTextSlice{{Text: fullText, BBox: bbox, Matched: true}}
 	}
 
-	type markerHit struct {
-		qIdx       int
-		start, end int
-	}
-	hits := make([]markerHit, 0, len(questions))
-
+	// Pass 1: 优先匹配显式强锚点「第 N 题」「QN」。
+	strongHits := make([]markerHit, 0, len(questions))
+	hasStrong := make([]bool, len(questions))
 	for i := range questions {
-		marker := questionMarkerRegexp(questions[i].QuestionNo)
-		if marker == nil {
+		if s, e, ok := findStrongQuestionMarker(fullText, questions[i].QuestionNo); ok {
+			strongHits = append(strongHits, markerHit{qIdx: i, start: s, end: e})
+			hasStrong[i] = true
+		}
+	}
+	sort.SliceStable(strongHits, func(a, b int) bool { return strongHits[a].start < strongHits[b].start })
+
+	// Pass 2: 未命中强锚点的题目再尝试弱锚点「N.」「N、」，但禁止把强锚点题干内的
+	// 子列表「1. ... 2. ...」或小数「3.17」「3.13」误判为题号。
+	hits := make([]markerHit, 0, len(questions))
+	hits = append(hits, strongHits...)
+	for i := range questions {
+		if hasStrong[i] {
 			continue
 		}
-		loc := marker.FindStringIndex(fullText)
-		if loc == nil {
-			continue
+		candidates := findWeakQuestionMarkers(fullText, questions[i].QuestionNo)
+		for _, c := range candidates {
+			if shouldIgnoreWeakMarker(fullText, c[0], strongHits) {
+				continue
+			}
+			hits = append(hits, markerHit{qIdx: i, start: c[0], end: c[1]})
+			break
 		}
-		hits = append(hits, markerHit{qIdx: i, start: loc[0], end: loc[1]})
 	}
 	sort.SliceStable(hits, func(a, b int) bool { return hits[a].start < hits[b].start })
 
@@ -77,8 +93,8 @@ func splitQuestionTexts(
 		ordered = append(ordered, h)
 	}
 
-	if len(ordered) >= 2 {
-		claimedBlocks := make(map[int]bool, len(ordered))
+	if len(ordered) >= 1 {
+		claimedBlocks := make(map[int]bool, len(blocks))
 		for idx, h := range ordered {
 			sectionEnd := len(fullText)
 			if idx+1 < len(ordered) {
@@ -91,8 +107,19 @@ func splitQuestionTexts(
 			if blockIdx >= 0 {
 				claimedBlocks[blockIdx] = true
 			}
+			secBody := strings.TrimSpace(fullText[h.end:sectionEnd])
+			// 同一段切分覆盖的续块也标记为已占用，避免被 assignUnclaimedBlocks 误分给前面的题。
+			for bi, b := range blocks {
+				bt := strings.TrimSpace(b.BlockContent)
+				if bt == "" {
+					continue
+				}
+				if strings.Contains(fullText[h.start:sectionEnd], bt) {
+					claimedBlocks[bi] = true
+				}
+			}
 			out[h.qIdx] = questionTextSlice{
-				Text:    strings.TrimSpace(fullText[h.end:sectionEnd]),
+				Text:    secBody,
 				BBox:    bbox,
 				Matched: true,
 			}
@@ -101,22 +128,122 @@ func splitQuestionTexts(
 		return out
 	}
 
-	// 锚点不足：全部按版面块顺序分配，不做整页复用。
+	// 零锚点：按版面块顺序分配，不做整页复用，且跳过携带其他题显式锚点的块。
 	assignUnclaimedBlocks(questions, blocks, map[int]bool{}, out)
 	return out
 }
 
-// questionMarkerRegexp 根据题号生成锚点正则，例如「第 1 题」「1.」「1、」。
-func questionMarkerRegexp(questionNo string) *regexp.Regexp {
+var reSubListStart = regexp.MustCompile(`(?m)^\s*0*1\s*[.、．)）]`)
+
+// findStrongQuestionMarker 匹配显式题号锚点「第 N 题」「QN」（优先于数字列表 N.）。
+func findStrongQuestionMarker(text, questionNo string) (int, int, bool) {
+	trimmed := strings.TrimSpace(questionNo)
+	if trimmed == "" {
+		return 0, 0, false
+	}
+	num := reQuestionNoDigits.FindString(trimmed)
+	if num == "" {
+		re := regexp.MustCompile(`(?m)` + regexp.QuoteMeta(trimmed))
+		if loc := re.FindStringIndex(text); loc != nil {
+			return loc[0], loc[1], true
+		}
+		return 0, 0, false
+	}
+
+	// 1. 「第 N 题」
+	reZh := regexp.MustCompile(`(?m)第\s*0*` + num + `\s*题(?:\s*[：:])?`)
+	if loc := reZh.FindStringIndex(text); loc != nil {
+		return loc[0], loc[1], true
+	}
+
+	// 2. 「QN」（例如 Q1: / Q1. / Q1 简答，排除 Q10、Q1.5）
+	reQ := regexp.MustCompile(`(?im)^\s*Q\s*0*` + num + `\b`)
+	for _, loc := range reQ.FindAllStringIndex(text, -1) {
+		end := loc[1]
+		if end < len(text) && text[end] >= '0' && text[end] <= '9' {
+			continue
+		}
+		// 消费紧随其后的标点分隔符（但不消费小数点后的数字）。
+		rest := text[end:]
+		if m := regexp.MustCompile(`^\s*([：:、)）]|[.．])`).FindStringSubmatchIndex(rest); m != nil {
+			sep := rest[m[2]:m[3]]
+			afterSep := end + m[1]
+			if (sep == "." || sep == "．") && afterSep < len(text) && text[afterSep] >= '0' && text[afterSep] <= '9' {
+				continue
+			}
+			end = afterSep
+		}
+		return loc[0], end, true
+	}
+	return 0, 0, false
+}
+
+// findWeakQuestionMarkers 匹配行首「N.」「N、」列表式题号，自动排除「3.17」「3.13」等小数/章节号。
+func findWeakQuestionMarkers(text, questionNo string) [][2]int {
 	trimmed := strings.TrimSpace(questionNo)
 	if trimmed == "" {
 		return nil
 	}
-	if num := reQuestionNoDigits.FindString(trimmed); num != "" {
-		pattern := `(?m)第\s*0*` + num + `\s*题|^\s*0*` + num + `\s*[.、．)）]`
-		return regexp.MustCompile(pattern)
+	num := reQuestionNoDigits.FindString(trimmed)
+	if num == "" {
+		return nil
 	}
-	return regexp.MustCompile(`(?m)` + regexp.QuoteMeta(trimmed))
+	re := regexp.MustCompile(`(?m)^\s*0*` + num + `\s*([.、．)）])`)
+	matches := re.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	out := make([][2]int, 0, len(matches))
+	for _, m := range matches {
+		sep := text[m[2]:m[3]]
+		end := m[1]
+		if (sep == "." || sep == "．") && end < len(text) && text[end] >= '0' && text[end] <= '9' {
+			continue
+		}
+		out = append(out, [2]int{m[0], end})
+	}
+	return out
+}
+
+// shouldIgnoreWeakMarker 判断弱锚点（如 "2."）是否落在强锚点题目的内部子列表中。
+func shouldIgnoreWeakMarker(fullText string, pos int, strongHits []markerHit) bool {
+	if len(strongHits) == 0 {
+		return false
+	}
+	// 找到包含 pos 的最近前置强锚点
+	ownerIdx := -1
+	for i, sh := range strongHits {
+		if sh.start <= pos {
+			ownerIdx = i
+		} else {
+			break
+		}
+	}
+	if ownerIdx < 0 {
+		return false
+	}
+	// 页面已使用 >=2 个显式「第 N 题 / QN」强锚点时，不以行首 "2." 强行切分强锚点内部。
+	if len(strongHits) >= 2 {
+		return true
+	}
+	// 仅 1 个强锚点时，若该强锚点正文在 pos 之前已出现 "1. ..." 子列表起始项，则视为子列表。
+	segBetween := fullText[strongHits[ownerIdx].end:pos]
+	return reSubListStart.MatchString(segBetween)
+}
+
+func blockHasOtherQuestionAnchor(blockContent string, questions []model.AssignmentQuestion, selfIdx int) bool {
+	for k := range questions {
+		if k == selfIdx {
+			continue
+		}
+		if _, _, ok := findStrongQuestionMarker(blockContent, questions[k].QuestionNo); ok {
+			return true
+		}
+		if len(findWeakQuestionMarkers(blockContent, questions[k].QuestionNo)) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // bboxForMarker 返回包含题号锚点的版面块坐标与块下标（-1 表示未找到）。
@@ -147,15 +274,26 @@ func assignUnclaimedBlocks(
 			unclaimed = append(unclaimed, i)
 		}
 	}
-	next := 0
+	used := make([]bool, len(unclaimed))
 	for i := range questions {
 		if out[i].Matched {
 			continue
 		}
-		if next < len(unclaimed) {
-			b := blocks[unclaimed[next]]
-			next++
+		assigned := false
+		for uIdx, bIdx := range unclaimed {
+			if used[uIdx] {
+				continue
+			}
+			b := blocks[bIdx]
+			if blockHasOtherQuestionAnchor(b.BlockContent, questions, i) {
+				continue
+			}
+			used[uIdx] = true
 			out[i] = questionTextSlice{Text: strings.TrimSpace(b.BlockContent), BBox: b.BlockBBox}
+			assigned = true
+			break
+		}
+		if assigned {
 			continue
 		}
 		// 没有可分配文本：留空并标记未匹配，由判分环节转人工，而不是把整页文本塞进来。

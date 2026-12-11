@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"smartgrader/backend/internal/config"
@@ -942,5 +943,154 @@ func TestCRUDDeleteQuestionRecalculationAndTenantIsolation(t *testing.T) {
 	}
 	if doJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/assignments/%d", asg.ID), tokA, nil).Code != http.StatusNotFound {
 		t.Fatalf("deleted assignment should return 404")
+	}
+}
+
+func TestRegradeGradePageAndConcurrencyGuards(t *testing.T) {
+	var capturedOCRSystem string
+	mockVision := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Messages) >= 2 {
+			if _, isStr := body.Messages[1].Content.(string); !isStr {
+				if sys, ok := body.Messages[0].Content.(string); ok {
+					capturedOCRSystem = sys
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id": "ocr-regrade-1",
+					"choices": []map[string]any{{"message": map[string]any{
+						"content": "第 1 题\nCISC 变长微程序；RISC 定长硬布线\n第 4 题\n8 片 16K×4 芯片与 2/4 译码器",
+					}}},
+				})
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "llm-regrade-1",
+			"choices": []map[string]any{{"message": map[string]any{
+				"content": `{"score": 18.0, "feedback": "完整", "matched_dimensions": ["指令复杂度与字长"], "missed_dimensions": [], "relevant": true}`,
+			}}},
+		})
+	}))
+	defer mockVision.Close()
+
+	srv := newTestServer(t)
+	tokA, _ := registerUser(t, srv, "rg_admin", "改判管理员", "password123")
+	tokB, _ := registerUser(t, srv, "rg_other", "其他老师", "password123")
+
+	// 设置自定义 ocr_prompt 与模拟大模型端点
+	putRes := doJSON(t, srv, http.MethodPut, "/api/settings", tokA, map[string]any{
+		"llm_api_base_url": mockVision.URL + "/v1",
+		"llm_model_name":   "mmpro",
+		"ocr_prompt":       "CUSTOM_REGRADE_OCR_PROMPT",
+	})
+	if putRes.Code != http.StatusOK {
+		t.Fatalf("put settings = %d: %s", putRes.Code, putRes.Body.String())
+	}
+
+	asg := createDemoAssignment(t, srv, tokA)
+	u1 := doMultipartUpload(t, srv, "/api/images/upload", tokA, "p1.png", makeTestPNG(t, 200, 200, 5), nil)
+	u2 := doMultipartUpload(t, srv, "/api/images/upload", tokA, "p2.png", makeTestPNG(t, 200, 200, 9), nil)
+	var up1, up2 struct {
+		AssetID int64 `json:"asset_id"`
+	}
+	_ = json.Unmarshal(u1.Body.Bytes(), &up1)
+	_ = json.Unmarshal(u2.Body.Bytes(), &up2)
+
+	subRec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/submissions", asg.ID), tokA, map[string]any{
+		"student_no": "202699", "student_name": "改判测试生", "page_image_ids": []int64{up1.AssetID, up2.AssetID},
+	})
+	if subRec.Code != http.StatusOK {
+		t.Fatalf("create sub = %d: %s", subRec.Code, subRec.Body.String())
+	}
+	var sub SubmissionDetail
+	_ = json.Unmarshal(subRec.Body.Bytes(), &sub)
+
+	if gRec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/grade", asg.ID), tokA, nil); gRec.Code != http.StatusOK {
+		t.Fatalf("grade = %d: %s", gRec.Code, gRec.Body.String())
+	}
+	qRec := doJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/assignments/%d/review-queue", asg.ID), tokA, nil)
+	var qr struct {
+		Items []SubmissionDetail `json:"items"`
+	}
+	_ = json.Unmarshal(qRec.Body.Bytes(), &qr)
+	if len(qr.Items) != 1 || len(qr.Items[0].QuestionGrades) != 4 {
+		t.Fatalf("unexpected queue: %+v", qr)
+	}
+
+	// 验证每题得分点之和 == ai_draft_score 且 ∈ [0, max_score]
+	for _, g := range qr.Items[0].QuestionGrades {
+		if g.AIDraftScore < 0 || g.AIDraftScore > g.MaxScore+1e-6 {
+			t.Fatalf("score out of bounds for %s: %v / %v", g.QuestionNo, g.AIDraftScore, g.MaxScore)
+		}
+		if rawPts, ok := g.VerifierDiffJSON["score_points"].([]any); ok && len(rawPts) > 0 {
+			sumEarned := 0.0
+			for _, item := range rawPts {
+				m := item.(map[string]any)
+				sumEarned += m["earned_points"].(float64)
+			}
+			if math.Abs(round1(sumEarned)-g.AIDraftScore) > 1e-6 {
+				t.Fatalf("question %s sum(earned_points)=%v != ai_draft_score=%v", g.QuestionNo, sumEarned, g.AIDraftScore)
+			}
+		}
+	}
+
+	l3Grade := qr.Items[0].QuestionGrades[3]
+
+	// 跨租户改判必须 403
+	if code := doJSON(t, srv, http.MethodPost,
+		fmt.Sprintf("/api/submissions/%d/grades/%d/regrade", sub.ID, l3Grade.ID),
+		tokB, map[string]any{"page_index": 1}).Code; code != http.StatusForbidden {
+		t.Fatalf("cross-tenant regrade grade = %d, want 403", code)
+	}
+
+	// 正在批量初评时，单份复测与逐题改判均返回 409 Conflict
+	service.StartGradeProgress(asg.ID, 1)
+	if code := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/submissions/%d/regrade", sub.ID), tokA, nil).Code; code != http.StatusConflict {
+		service.FinishGradeProgress(asg.ID)
+		t.Fatalf("regrade submission during active grading = %d, want 409", code)
+	}
+	if code := doJSON(t, srv, http.MethodPost,
+		fmt.Sprintf("/api/submissions/%d/grades/%d/regrade", sub.ID, l3Grade.ID),
+		tokA, map[string]any{"page_index": 1}).Code; code != http.StatusConflict {
+		service.FinishGradeProgress(asg.ID)
+		t.Fatalf("regrade grade during active grading = %d, want 409", code)
+	}
+	service.FinishGradeProgress(asg.ID)
+
+	// 执行 L3 逐题指定第 2 页改判：必须走自定义 ocr_prompt、保存裁切图可访问 200、更新 question_page_index=1
+	capturedOCRSystem = ""
+	rgRec := doJSON(t, srv, http.MethodPost,
+		fmt.Sprintf("/api/submissions/%d/grades/%d/regrade", sub.ID, l3Grade.ID),
+		tokA, map[string]any{"page_index": 1})
+	if rgRec.Code != http.StatusOK {
+		t.Fatalf("regrade grade = %d: %s", rgRec.Code, rgRec.Body.String())
+	}
+	if capturedOCRSystem != "CUSTOM_REGRADE_OCR_PROMPT" {
+		t.Fatalf("RegradeGradePage ignored RuntimeSettings.OcrPrompt: got %q", capturedOCRSystem)
+	}
+	var updated SubmissionDetail
+	_ = json.Unmarshal(rgRec.Body.Bytes(), &updated)
+	updatedL3 := updated.QuestionGrades[3]
+	if updatedL3.QuestionPageIndex == nil || *updatedL3.QuestionPageIndex != 1 {
+		t.Fatalf("expected question_page_index=1, got %v", updatedL3.QuestionPageIndex)
+	}
+	if updatedL3.CroppedDiagramURL == nil || !strings.Contains(*updatedL3.CroppedDiagramURL, "/cropped-diagram") {
+		t.Fatalf("expected cropped_diagram_url after L3 regrade, got %v", updatedL3.CroppedDiagramURL)
+	}
+	cropGet := doJSON(t, srv, http.MethodGet, *updatedL3.CroppedDiagramURL, tokA, nil)
+	if cropGet.Code != http.StatusOK {
+		t.Fatalf("cropped diagram GET after regrade = %d: %s", cropGet.Code, cropGet.Body.String())
 	}
 }

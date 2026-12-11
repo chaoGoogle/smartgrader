@@ -128,9 +128,16 @@ export type ScorePointStatus = 'hit' | 'miss' | 'partial' | 'manual';
 export interface ScorePoint {
   label: string;
   points: number;
+  earned_points?: number;
   status: ScorePointStatus;
   evidence?: string;
   note?: string;
+}
+
+export interface UploadProgressState {
+  currentFile: number;
+  total: number;
+  percent: number;
 }
 
 export interface SubmissionQuestionGrade {
@@ -179,6 +186,7 @@ export interface SubmissionDetail {
 
 export interface RuntimeSettings {
   ocr_prompt: string;
+  analyze_rubric_prompt: string;
   llm_api_base_url: string;
   llm_api_key: string;
   llm_model_name: string;
@@ -315,16 +323,23 @@ export function uploadHomeworkImage(
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/images/upload');
     xhr.withCredentials = true;
+    let interim = 0;
     xhr.upload.onprogress = (ev) => {
-      if (onProgress && ev.lengthComputable && ev.total > 0) {
-        onProgress(Math.round((ev.loaded / ev.total) * 100));
+      if (!onProgress) return;
+      if (ev.lengthComputable && ev.total > 0) {
+        onProgress(Math.min(100, Math.max(0, Math.round((ev.loaded / ev.total) * 100))));
+      } else {
+        interim = Math.min(90, interim + 20);
+        onProgress(interim);
       }
     };
     xhr.onload = () => {
       const text = xhr.responseText || '';
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
-          resolve(JSON.parse(text));
+          const parsed = JSON.parse(text);
+          onProgress?.(100);
+          resolve(parsed);
         } catch {
           reject(new Error('解析上传响应失败'));
         }
@@ -413,10 +428,11 @@ export function confirmSubmission(
   });
 }
 
-/** 上传标准参考图自动反推核查清单草案。 */
-export async function reverseRubricImage(
+/** 上传标准参考图（兼容接口，使用 XHR 支持上传进度回调）。 */
+export function reverseRubricImage(
   capabilityTier: string,
   file: File,
+  onProgress?: (percent: number) => void,
 ): Promise<{
   reference_image_id: number;
   reference_image_url: string;
@@ -426,10 +442,51 @@ export async function reverseRubricImage(
   note: string;
   checklist_items: Array<{ id: string; label: string; desc: string; points: number; mode: string }>;
 }> {
-  const fd = new FormData();
-  fd.append('capability_tier', capabilityTier);
-  fd.append('file', file);
-  return requestJson('/api/questions/reverse-rubric', { method: 'POST', body: fd });
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/questions/reverse-rubric');
+    xhr.withCredentials = true;
+    let interim = 0;
+    xhr.upload.onprogress = (ev) => {
+      if (!onProgress) return;
+      if (ev.lengthComputable && ev.total > 0) {
+        onProgress(Math.min(100, Math.max(0, Math.round((ev.loaded / ev.total) * 100))));
+      } else {
+        interim = Math.min(90, interim + 20);
+        onProgress(interim);
+      }
+    };
+    xhr.onload = () => {
+      const text = xhr.responseText || '';
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          const parsed = JSON.parse(text);
+          onProgress?.(100);
+          resolve(parsed);
+        } catch {
+          reject(new Error('解析上传响应失败'));
+        }
+        return;
+      }
+      if (xhr.status === 401) {
+        onUnauthorizedCb?.();
+      }
+      let message = text || `HTTP ${xhr.status}`;
+      try {
+        const parsed = JSON.parse(text) as { detail?: unknown };
+        if (typeof parsed.detail === 'string' && parsed.detail) message = parsed.detail;
+      } catch {
+        // 非 JSON 响应保持原文本
+      }
+      reject(new Error(message));
+    };
+    xhr.onerror = () => reject(new Error('上传请求失败，请检查网络'));
+    xhr.ontimeout = () => reject(new Error('上传超时，请重试'));
+    const fd = new FormData();
+    fd.append('capability_tier', capabilityTier);
+    fd.append('file', file);
+    xhr.send(fd);
+  });
 }
 
 /** 新增单题评价标准。 */
@@ -473,14 +530,37 @@ export function saveSettings(payload: Partial<RuntimeSettings>): Promise<Runtime
   });
 }
 
-/** 连通性探测结果：后端按模式返回 mode / status_code，OpenAI 兼容端点还会带 models 列表。 */
+/** 连通性探测结果：后端按模式返回 mode / status_code，OpenAI 兼容端点还会带 models 列表与诊断信息。 */
 export interface ConnectionProbe {
   ok: boolean;
   endpoint: string;
   detail: string;
   mode?: string;
   status_code?: number;
+  latency_ms?: number;
   models?: string[];
+  configured_model?: string;
+  model_matched?: boolean;
+}
+
+export interface ProbeOverridePayload {
+  llm_api_base_url?: string;
+  llm_api_key?: string;
+  llm_model_name?: string;
+}
+
+export interface SystemLogEntry {
+  id: number;
+  timestamp: string;
+  level: 'INFO' | 'WARN' | 'ERROR';
+  source: string;
+  message: string;
+  detail?: string;
+}
+
+export interface SystemLogsResponse {
+  entries: SystemLogEntry[];
+  last_id: number;
 }
 
 /** 测试 OCR 服务接口连通性。 */
@@ -548,13 +628,45 @@ export function analyzeRubric(payload: RubricAnalyzePayload): Promise<RubricAnal
   });
 }
 
-export function testOcrConnection(): Promise<ConnectionProbe> {
-  return requestJson('/api/settings/test-ocr', { method: 'POST' });
+/** 启动或刷新时探测当前已保存的 AI（LLM/OCR）服务连通性，所有已登录角色均可调用。 */
+export function fetchAiStatus(signal?: AbortSignal): Promise<ConnectionProbe> {
+  return requestJson('/api/settings/ai-status', { signal });
 }
 
-/** 测试语义大模型（LLM）接口连通性。 */
-export function testLlmConnection(): Promise<ConnectionProbe> {
-  return requestJson('/api/settings/test-llm', { method: 'POST' });
+export function testOcrConnection(override?: ProbeOverridePayload): Promise<ConnectionProbe> {
+  return requestJson('/api/settings/test-ocr', {
+    method: 'POST',
+    headers: override ? { 'Content-Type': 'application/json' } : undefined,
+    body: override ? JSON.stringify(override) : undefined,
+  });
+}
+
+/** 测试语义大模型（LLM）接口连通性（支持直接探测当前表单未保存的地址与模型）。 */
+export function testLlmConnection(override?: ProbeOverridePayload): Promise<ConnectionProbe> {
+  return requestJson('/api/settings/test-llm', {
+    method: 'POST',
+    headers: override ? { 'Content-Type': 'application/json' } : undefined,
+    body: override ? JSON.stringify(override) : undefined,
+  });
+}
+
+/** 读取后端运行日志与连接诊断记录。 */
+export function fetchSystemLogs(
+  sinceId = 0,
+  level = '',
+  limit = 300,
+): Promise<SystemLogsResponse> {
+  const params = new URLSearchParams();
+  if (sinceId > 0) params.set('since_id', String(sinceId));
+  if (level) params.set('level', level);
+  if (limit > 0) params.set('limit', String(limit));
+  const qs = params.toString();
+  return requestJson(`/api/logs${qs ? `?${qs}` : ''}`);
+}
+
+/** 管理员清空后端运行日志缓冲区。 */
+export function clearSystemLogs(): Promise<SystemLogsResponse> {
+  return requestJson('/api/logs', { method: 'DELETE' });
 }
 
 /** 查询当前登录教师身份（未登录时返回 null）。 */

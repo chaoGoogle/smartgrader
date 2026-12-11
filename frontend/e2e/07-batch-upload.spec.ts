@@ -37,7 +37,7 @@ test('批量上传:导入名单 + 多学生绑定 + 排队上传一键判分', a
   await expect(page.getByText(/未提交 4/)).toBeVisible();
 
   // 2. 切批量上传模式，一次加入两张照片 → 待上传队列
-  await page.locator('.ant-segmented-item', { hasText: '批量上传' }).click();
+  await page.getByRole('radio', { name: '批量上传' }).click();
   await page.locator('input[type="file"][multiple]').setInputFiles([FIXTURE, FIXTURE]);
   await expect(page.getByText(/待上传队列（2 张/)).toBeVisible();
   await expect(page.getByText('2 张待绑定学生')).toBeVisible();

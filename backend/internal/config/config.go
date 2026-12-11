@@ -14,19 +14,24 @@ import (
 const (
 	defaultDatabaseURL        = "sqlite:///./data/smartgrader.db"
 	defaultStorageDir         = "./data/storage"
+	defaultHost               = ""
+	defaultPort               = "8000"
 	defaultJWTExpireMinutes   = 1440
-	defaultCORSAllowOrigins   = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000"
 	defaultMaxUploadMB        = 25
 	defaultMaxImagePixels     = 40_000_000
 	defaultGradingConcurrency = 4
 
-	defaultLLMAPIBaseURL     = "http://localhost:1234/v1"
-	defaultLLMModelName      = "mmpro"
-	defaultLLMTimeoutSeconds = 60.0
+	// DefaultLLMAPIBaseURL is the single source of truth for local OpenAI-compatible endpoints (e.g. LM Studio).
+	// Uses 127.0.0.1 instead of localhost to avoid Windows IPv6 ::1 vs IPv4 127.0.0.1 mismatch.
+	DefaultLLMAPIBaseURL     = "http://127.0.0.1:1234/v1"
+	DefaultLLMModelName      = ""
+	DefaultLLMTimeoutSeconds = 60.0
 )
 
 // Config holds all runtime settings for the SmartGrader backend.
 type Config struct {
+	Host               string
+	Port               string
 	DatabaseURL        string
 	StorageDir         string
 	JWTSecretKey       string
@@ -82,21 +87,30 @@ func Load() *Config {
 		concurrency = 16
 	}
 
+	host := getEnvString("HOST", defaultHost)
+	port := getEnvString("PORT", defaultPort)
+	if port == "" {
+		port = defaultPort
+	}
+	defaultCORS := "http://localhost:5173,http://127.0.0.1:5173,http://localhost:" + port + ",http://127.0.0.1:" + port
+
 	return &Config{
+		Host:               host,
+		Port:               port,
 		DatabaseURL:        getEnvString("SMARTGRADER_DATABASE_URL", defaultDatabaseURL),
 		StorageDir:         getEnvString("SMARTGRADER_STORAGE_DIR", defaultStorageDir),
 		JWTSecretKey:       secret,
 		JWTExpireMinutes:   expireMin,
 		CookieSecure:       getEnvBool("COOKIE_SECURE", false),
-		CORSAllowOrigins:   getEnvString("CORS_ALLOW_ORIGINS", defaultCORSAllowOrigins),
+		CORSAllowOrigins:   getEnvString("CORS_ALLOW_ORIGINS", defaultCORS),
 		MaxUploadMB:        maxUploadMB,
 		MaxImagePixels:     getEnvInt("MAX_IMAGE_PIXELS", defaultMaxImagePixels),
 		GradingConcurrency: concurrency,
 
-		LLMAPIBaseURL:     getEnvString("LLM_API_BASE_URL", defaultLLMAPIBaseURL),
+		LLMAPIBaseURL:     getEnvString("LLM_API_BASE_URL", DefaultLLMAPIBaseURL),
 		LLMAPIKey:         getEnvString("LLM_API_KEY", ""),
-		LLMModelName:      getEnvString("LLM_MODEL_NAME", defaultLLMModelName),
-		LLMTimeoutSeconds: getEnvFloat("LLM_TIMEOUT_SECONDS", defaultLLMTimeoutSeconds),
+		LLMModelName:      getEnvString("LLM_MODEL_NAME", DefaultLLMModelName),
+		LLMTimeoutSeconds: getEnvFloat("LLM_TIMEOUT_SECONDS", DefaultLLMTimeoutSeconds),
 
 		ImageArchiveMaxEdge: getEnvInt("IMAGE_ARCHIVE_MAX_EDGE", 2560),
 		ImageOCRMaxEdge:     getEnvInt("IMAGE_OCR_MAX_EDGE", 2048),
@@ -106,6 +120,32 @@ func Load() *Config {
 
 		MandatoryHumanReviewLocked: true,
 	}
+}
+
+// ListenAddr returns the TCP listen address (e.g. ":8000" or "127.0.0.1:8000").
+func (c *Config) ListenAddr() string {
+	port := strings.TrimSpace(c.Port)
+	if port == "" {
+		port = defaultPort
+	}
+	host := strings.TrimSpace(c.Host)
+	if host == "" {
+		return ":" + port
+	}
+	return host + ":" + port
+}
+
+// LocalAccessURL returns the browser-accessible loopback URL (always http://127.0.0.1:<port> when bound to wildcard).
+func (c *Config) LocalAccessURL() string {
+	port := strings.TrimSpace(c.Port)
+	if port == "" {
+		port = defaultPort
+	}
+	host := strings.TrimSpace(c.Host)
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "[::]" {
+		return "http://127.0.0.1:" + port
+	}
+	return "http://" + host + ":" + port
 }
 
 // MaxUploadBytes returns the maximum allowed upload size in bytes.

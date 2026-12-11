@@ -490,3 +490,276 @@ func TestGradeAssignmentConcurrentlyAndExcelExport(t *testing.T) {
 		t.Fatalf("expected formula cell to be sanitized with leading quote, got %q", sanitizedName)
 	}
 }
+
+func TestMilestone2GradingPipelineFixesAndMultiPage(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. loadAssignmentQuestions 必须加载 standard_answer；BuildLLMClientFromSettings 必须透传 AnalyzeRubricPrompt
+	conn, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer conn.Close()
+
+	rt := &model.RuntimeSettings{
+		LLMAPIBaseURL:       "http://127.0.0.1:59999/v1",
+		LLMModelName:        "mmpro",
+		OcrPrompt:           "自定义OCR系统提示",
+		AnalyzeRubricPrompt: "自定义采分点提示",
+	}
+	llmCli := BuildLLMClientFromSettings(config.Load(), rt)
+	if llmCli.Config.AnalyzeRubricPrompt != "自定义采分点提示" {
+		t.Fatalf("expected AnalyzeRubricPrompt forwarded, got %q", llmCli.Config.AnalyzeRubricPrompt)
+	}
+
+	// 2. L1_DIAGRAM_CALC 无 cache_direct_map 插件且有自定义清单时，走 gradeL1Text 而非 32 位 Cache 验算
+	qCustomDiag := &model.AssignmentQuestion{
+		ID: 1, QuestionNo: "Q1", Title: "流水线时空图与加速比",
+		CapabilityTier: model.TierL1DiagramCalc, MaxScore: 20,
+		VerifierPlugin: nil,
+		ChecklistItems: []model.ChecklistItem{
+			{ID: "p1", Label: "吞吐率计算", Desc: "吞吐率公式正确", Points: 10},
+			{ID: "p2", Label: "加速比计算", Desc: "加速比公式正确", Points: 10},
+		},
+	}
+	if shouldUseCacheVerifier(qCustomDiag) {
+		t.Fatalf("custom L1_DIAGRAM_CALC without cache_direct_map must not route to Cache verifier")
+	}
+
+	// 3. L2_BINARY_VERTICAL：缺失符号位时不得伪造 "0"；booth_mul / restoring_div 解析与验算；无插件无步骤降级 gradeL1Text
+	qSignMag := &model.AssignmentQuestion{
+		ID: 2, QuestionNo: "Q2", Title: "原码一位乘",
+		CapabilityTier: model.TierL2BinaryVertical, MaxScore: 30,
+		VerifierPlugin: strPtrLocal("sign_mag_mul"),
+		VerifierParams: map[string]any{"x": "+0.1101", "y": "+0.1011", "guard_bits": 2},
+	}
+	noSignText := "第1轮: y=1 +X 001101 -> 右移 000110 | 1101\n第2轮: y=1 +X 010011 -> 右移 001001 | 1110\n第3轮: y=0 +0 001001 -> 右移 000100 | 1111\n第4轮: y=1 +X 010001 -> 右移 001000 | 1111\nX·Y = +0.10001111"
+	outNoSign := gradeL2BinaryVertical(ctx, qSignMag, noSignText, nil)
+	signChk, _ := outNoSign.Diff["sign_check"].(map[string]any)
+	if signChk == nil || signChk["status"] == "exact_match" {
+		t.Fatalf("missing sign bit must NOT fabricate 0 and pass exact_match: %+v", signChk)
+	}
+
+	// Booth 乘文本解析与评分
+	qBooth := &model.AssignmentQuestion{
+		ID: 3, QuestionNo: "Q3", Title: "Booth 补码一位乘",
+		CapabilityTier: model.TierL2BinaryVertical, MaxScore: 25,
+		VerifierPlugin: strPtrLocal("booth_mul"),
+		VerifierParams: map[string]any{"x": "-0.1101", "y": "+0.1011"},
+	}
+	boothText := "第1步: 110011 | 01011\n第2步: 111001 | 10101\n第3步: 000100 | 11010\n第4步: 111011 | 11101\n第5步: 110111 | 11101"
+	outBooth := gradeL2BinaryVertical(ctx, qBooth, boothText, nil)
+	if outBooth.Score <= 0 || outBooth.Diff["plugin_id"] != "booth_mul" {
+		t.Fatalf("expected booth_mul parsed & verified with positive score, got score=%v diff=%+v", outBooth.Score, outBooth.Diff)
+	}
+
+	// 原码恢复余数/加减交替除文本解析
+	qDiv := &model.AssignmentQuestion{
+		ID: 4, QuestionNo: "Q4", Title: "原码加减交替除",
+		CapabilityTier: model.TierL2BinaryVertical, MaxScore: 25,
+		VerifierPlugin: strPtrLocal("restoring_div"),
+		VerifierParams: map[string]any{"x": "+0.1011", "y": "+0.1101", "mode": "non_restoring"},
+	}
+	divText := "第0轮: 商位=0\n第1轮: 商位=1\n第2轮: 商位=1\n第3轮: 商位=0\n第4轮: 商位=1\nX/Y = +0.1101"
+	outDiv := gradeL2BinaryVertical(ctx, qDiv, divText, nil)
+	if outDiv.Score != 25.0 || outDiv.Diff["plugin_id"] != "restoring_div" {
+		t.Fatalf("expected restoring_div score=25.0, got score=%v diff=%+v", outDiv.Score, outDiv.Diff)
+	}
+
+	// 无插件 L2 + 无竖式步骤 + LLM 不可用 -> 降级 gradeL1Text
+	qFreeL2 := &model.AssignmentQuestion{
+		ID: 5, QuestionNo: "Q5", Title: "二进制补码表示",
+		CapabilityTier: model.TierL2BinaryVertical, MaxScore: 10,
+		ChecklistItems: []model.ChecklistItem{{ID: "c1", Label: "符号位扩展", Desc: "双符号位变形补码", Points: 10}},
+	}
+	outFreeL2 := gradeL2BinaryVertical(ctx, qFreeL2, "采用双符号位变形补码进行符号位扩展", nil)
+	if outFreeL2.Score != 10.0 {
+		t.Fatalf("expected L2 without plugin to fall back to gradeL1Text and score 10, got %v", outFreeL2.Score)
+	}
+
+	// 4. titleRelevant 中文 2-gram + StandardAnswer，以及 L3 自定义 ai_precheck & 空文本不盲勾
+	qTitle := &model.AssignmentQuestion{
+		Title: "计算机系统总线仲裁方式对比", StandardAnswer: "链式查询、计数器定时查询、独立请求",
+	}
+	if !titleRelevant(qTitle, "本题考察链式查询和独立请求") {
+		t.Fatalf("expected Chinese 2-gram + StandardAnswer to match titleRelevant")
+	}
+	qL3Custom := &model.AssignmentQuestion{
+		ID: 6, MaxScore: 10, CapabilityTier: model.TierL3CircuitDrawing,
+		ChecklistItems: []model.ChecklistItem{
+			{ID: "k1", Label: "[AI预检] 74181 ALU", Desc: "标出 74181 运算器与先行进位", Points: 5, Mode: "ai_precheck"},
+			{ID: "k2", Label: "[目视核线] 控制线", Desc: "连接 M 与 S0~S3", Points: 5, Mode: "human_visual"},
+		},
+	}
+	l3Empty := gradeL3CircuitDrawing(qL3Custom, "", nil, nil, 0, 0, "", 1)
+	if l3Empty.Score != 0 {
+		t.Fatalf("L3 with empty OCR must score 0, got %v", l3Empty.Score)
+	}
+	l3Hit := gradeL3CircuitDrawing(qL3Custom, "画出 74181 ALU 芯片与进位连接", nil, nil, 0, 0, "", 1)
+	if l3Hit.Score != 5.0 {
+		t.Fatalf("L3 custom ai_precheck expected score 5.0, got %v", l3Hit.Score)
+	}
+
+	// 5. 多页 OCR 隔离规则 + 题-页匹配 + standard_answer 入库查询
+	storageDir := t.TempDir()
+	p1Img := makeTestPNG(t, 400, 300, color.RGBA{R: 250, G: 250, B: 250, A: 255})
+	p2Img := makeTestPNG(t, 400, 300, color.RGBA{R: 230, G: 230, B: 230, A: 255})
+	a1, _, _ := IngestImage(conn, 1, storageDir, p1Img, "p1.png", 10*1024*1024)
+	a2, _, _ := IngestImage(conn, 1, storageDir, p2Img, "p2.png", 10*1024*1024)
+
+	asgRes, _ := conn.Exec(`INSERT INTO assignments (title, course_name, total_score) VALUES ('多页测试', '计组', 45)`)
+	asgID, _ := asgRes.LastInsertId()
+	c1JSON, _ := json.Marshal([]model.ChecklistItem{{ID: "c1", Label: "指令长度", Desc: "CISC 变长 RISC 定长", Points: 20, Mode: "l1_semantic"}})
+	c2JSON, _ := json.Marshal([]model.ChecklistItem{{ID: "c2", Label: "[AI预检] 芯片数量与规格", Desc: "8片16K×4", Points: 25, Mode: "ai_precheck"}})
+	_, _ = conn.Exec(
+		`INSERT INTO assignment_questions (assignment_id, order_index, question_no, title, capability_tier, max_score, checklist_items_json, standard_answer)
+		 VALUES (?, 1, '第 1 题', 'CISC 与 RISC', ?, 20, ?, '标准答案-指令长度变长定长')`,
+		asgID, model.TierL1Text, string(c1JSON),
+	)
+	_, _ = conn.Exec(
+		`INSERT INTO assignment_questions (assignment_id, order_index, question_no, title, capability_tier, max_score, checklist_items_json, standard_answer)
+		 VALUES (?, 2, '第 2 题', '存储器扩展图', ?, 25, ?, '')`,
+		asgID, model.TierL3CircuitDrawing, string(c2JSON),
+	)
+
+	loadedQs, err := loadAssignmentQuestions(conn, asgID)
+	if err != nil || len(loadedQs) != 2 || loadedQs[0].StandardAnswer != "标准答案-指令长度变长定长" {
+		t.Fatalf("loadAssignmentQuestions failed to load standard_answer: %+v err=%v", loadedQs, err)
+	}
+
+	pagesJSON, _ := json.Marshal([]int64{a1.ID, a2.ID})
+	subRes, _ := conn.Exec(
+		`INSERT INTO submissions (assignment_id, student_no, student_name, page_image_ids_json) VALUES (?, '202688', '多页生', ?)`,
+		asgID, string(pagesJSON),
+	)
+	subID, _ := subRes.LastInsertId()
+
+	// 模拟第 1 页成功、第 2 页失败：第 2 页不得混入 buildMockOCRResponse 假文本！
+	ocrCalls := 0
+	var capturedLLMUser string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		// 多模态图片消息为 OCR，纯文本消息为 LLM
+		isOCR := len(body.Messages) >= 2
+		if isOCR {
+			if _, ok := body.Messages[1].Content.(string); ok {
+				isOCR = false
+				capturedLLMUser = body.Messages[1].Content.(string)
+			}
+		}
+		if isOCR {
+			ocrCalls++
+			if ocrCalls == 2 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "ocr-p1",
+				"choices": []map[string]any{{"message": map[string]any{
+					"content": "第 1 题\nCISC 指令变长，RISC 定长",
+				}}},
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "llm-1",
+			"choices": []map[string]any{{"message": map[string]any{
+				"content": `{"score": 18, "feedback": "良好", "matched_dimensions": ["指令长度"], "missed_dimensions": [], "relevant": true}`,
+			}}},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := config.Load()
+	cfg.StorageDir = storageDir
+	cfg.LLMAPIBaseURL = srv.URL + "/v1"
+	cfg.LLMModelName = "mmpro"
+
+	ocrCli := NewOCRClient(OCRConfig{Mode: ModeOpenAIVision, BaseURL: srv.URL + "/v1", ModelName: "mmpro", MaxRetries: 0}, srv.Client())
+	llmCli2 := NewLLMClient(LLMConfig{Mode: LLMModeLocal, BaseURL: srv.URL + "/v1", ModelName: "mmpro"}, srv.Client())
+
+	graded, err := GradeAssignmentConcurrently(ctx, conn, cfg, storageDir, asgID, nil, ocrCli, llmCli2)
+	if err != nil || graded != 1 {
+		t.Fatalf("multi-page grade failed: graded=%d err=%v", graded, err)
+	}
+	if !strings.Contains(capturedLLMUser, "标准答案-指令长度变长定长") {
+		t.Fatalf("expected standard_answer in LLM prompt, got %q", capturedLLMUser)
+	}
+
+	// 验证第 2 题未混入 mock 假文本（score=0 且 extracted.ocr_text==""）
+	var q2TextRaw string
+	var q2Score float64
+	if err := conn.QueryRow(
+		`SELECT extracted_content_json, ai_draft_score FROM submission_question_grades WHERE submission_id = ? AND question_id = ?`,
+		subID, loadedQs[1].ID,
+	).Scan(&q2TextRaw, &q2Score); err != nil {
+		t.Fatalf("query q2 grade: %v", err)
+	}
+	if strings.Contains(q2TextRaw, "图 3.13") || q2Score != 0 {
+		t.Fatalf("failed page 2 must NOT mix in buildMockOCRResponse: text=%s score=%v", q2TextRaw, q2Score)
+	}
+}
+
+func TestGradeL1TextNoKeywordHitRescuedByLLMRelevance(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "llm-rescue",
+			"choices": []map[string]any{{"message": map[string]any{
+				"content": `{"score": 15, "feedback": "语义覆盖主要采分点", "matched_dimensions": ["指令长度", "控制器", "访存方式"], "missed_dimensions": ["寄存器"], "relevant": true}`,
+			}}},
+		})
+	}))
+	defer srv.Close()
+
+	q := &model.AssignmentQuestion{
+		ID: 99, QuestionNo: "Q1", Title: "CISC 与 RISC 对比",
+		CapabilityTier: model.TierL1Text, MaxScore: 20,
+		ChecklistItems: []model.ChecklistItem{
+			{ID: "d1", Label: "指令长度", Desc: "变长与定长", Points: 5},
+			{ID: "d2", Label: "控制器", Desc: "微程序与硬布线", Points: 5},
+			{ID: "d3", Label: "访存方式", Desc: "Load/Store", Points: 5},
+			{ID: "d4", Label: "寄存器", Desc: "通用寄存器数量", Points: 5},
+		},
+	}
+	llmCli := NewLLMClient(LLMConfig{Mode: LLMModeLocal, BaseURL: srv.URL + "/v1", ModelName: "mmpro"}, srv.Client())
+
+	// 作答文本刻意不含清单字面关键词（!anyHit），但语义相关且 LLM 返回 relevant:true, score:15
+	paraphraseText := "复杂指令集格式不固定且靠控制存储器译码，精简指令集长度统一、组合逻辑实现，读写主存仅限专用传送操作"
+	out := gradeL1Text(ctx, q, paraphraseText, llmCli)
+	annotateScorePoints(q, &out, paraphraseText)
+	reconcileOutcomeScorePoints(q, &out)
+
+	if out.Score != 15.0 {
+		t.Fatalf("expected LLM-rescued score 15.0, got %v (diff=%+v)", out.Score, out.Diff)
+	}
+	if rel, _ := out.Diff["relevance_passed"].(bool); !rel {
+		t.Fatalf("expected relevance_passed=true after LLM relevant=true, got %+v", out.Diff)
+	}
+	if strings.Contains(out.AttentionReason, "疑似跑题") {
+		t.Fatalf("expected precheck off-topic AttentionReason to be updated, got %q", out.AttentionReason)
+	}
+	pts, _ := out.Diff["score_points"].([]ScorePoint)
+	earnedSum := 0.0
+	for _, sp := range pts {
+		earnedSum += sp.EarnedPoints
+	}
+	if round1Service(earnedSum) != 15.0 {
+		t.Fatalf("expected sum(earned_points)=15.0, got %v (pts=%+v)", earnedSum, pts)
+	}
+}
+
+func strPtrLocal(s string) *string { return &s }

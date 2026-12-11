@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -9,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -111,11 +114,14 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/auth/guest", s.handleGuest)
 	mux.HandleFunc("GET /api/auth/me", s.requireAuth(s.handleMe))
 
-	// Settings
+	// Settings & Runtime Logs
 	mux.HandleFunc("GET /api/settings", s.requireAuth(s.handleGetSettings))
 	mux.HandleFunc("PUT /api/settings", s.requireAdmin(s.handlePutSettings))
+	mux.HandleFunc("GET /api/settings/ai-status", s.requireAuth(s.handleAIStatus))
 	mux.HandleFunc("POST /api/settings/test-ocr", s.requireAdmin(s.handleTestOCR))
 	mux.HandleFunc("POST /api/settings/test-llm", s.requireAdmin(s.handleTestLLM))
+	mux.HandleFunc("GET /api/logs", s.requireAuth(s.handleGetLogs))
+	mux.HandleFunc("DELETE /api/logs", s.requireAdmin(s.handleClearLogs))
 
 	// Assignments & Questions
 	mux.HandleFunc("GET /api/assignments", s.requireAuth(s.handleListAssignments))
@@ -166,6 +172,10 @@ func (s *Server) securityAndCORSMiddleware(next http.Handler) http.Handler {
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
 
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		if origin != "" {
@@ -187,6 +197,38 @@ func (s *Server) securityAndCORSMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func serveEmbeddedGzipFile(w http.ResponseWriter, r *http.Request, efs fs.FS, logicalName string) bool {
+	gzName := logicalName + ".gz"
+	gzBytes, err := fs.ReadFile(efs, gzName)
+	if err != nil {
+		return false
+	}
+	contentType := mime.TypeByExtension(filepath.Ext(logicalName))
+	if contentType == "" {
+		if strings.HasSuffix(logicalName, ".html") {
+			contentType = "text/html; charset=utf-8"
+		} else {
+			contentType = "application/octet-stream"
+		}
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Vary", "Accept-Encoding")
+	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(gzBytes)
+		return true
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(gzBytes))
+	if err != nil {
+		return false
+	}
+	defer gr.Close()
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, gr)
+	return true
+}
+
 func (s *Server) handleSPAFallback(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api" {
 		writeError(w, http.StatusNotFound, "接口不存在")
@@ -200,6 +242,12 @@ func (s *Server) handleSPAFallback(w http.ResponseWriter, r *http.Request) {
 				http.FileServer(http.FS(efs)).ServeHTTP(w, r)
 				return
 			}
+			if serveEmbeddedGzipFile(w, r, efs, cleaned) {
+				return
+			}
+		}
+		if serveEmbeddedGzipFile(w, r, efs, "index.html") {
+			return
 		}
 		if data, err := fs.ReadFile(efs, "index.html"); err == nil {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -278,15 +326,7 @@ func (s *Server) authenticateRequest(r *http.Request) (*model.TeacherUser, error
 }
 
 func (s *Server) setSessionCookie(w http.ResponseWriter, token string) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     auth.CookieName,
-		Value:    token,
-		Path:     "/",
-		MaxAge:   s.cfg.JWTExpireMinutes * 60,
-		HttpOnly: true,
-		Secure:   s.cfg.CookieSecure,
-		SameSite: http.SameSiteLaxMode,
-	})
+	auth.SetSessionCookieWithOptions(w, token, s.cfg.JWTExpireMinutes*60, s.cfg.CookieSecure)
 }
 
 // JSON & request parsing helpers
@@ -305,9 +345,13 @@ func writeError(w http.ResponseWriter, status int, detail string) {
 
 func decodeJSON(r *http.Request, dst any) error {
 	defer r.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
+	const maxJSONBodyBytes = 4 * 1024 * 1024
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1))
 	if err != nil {
 		return fmt.Errorf("读取请求体失败：%w", err)
+	}
+	if len(body) > maxJSONBodyBytes {
+		return errors.New("请求体超过最大限制（4MB）")
 	}
 	if len(strings.TrimSpace(string(body))) == 0 {
 		return errors.New("请求体不能为空")

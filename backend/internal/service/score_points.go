@@ -5,6 +5,7 @@ import (
 	"math"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"smartgrader/backend/internal/model"
 )
@@ -20,11 +21,12 @@ const (
 // ScorePoint 是单条得分点明细：AI 判分依据、对应分值与 OCR 原文证据摘录，
 // 供复核台颜色加重展示「得分的地方」，让教师人工核对得分是否正确。
 type ScorePoint struct {
-	Label    string  `json:"label"`
-	Points   float64 `json:"points"`
-	Status   string  `json:"status"`
-	Evidence string  `json:"evidence,omitempty"`
-	Note     string  `json:"note,omitempty"`
+	Label        string  `json:"label"`
+	Points       float64 `json:"points"`
+	EarnedPoints float64 `json:"earned_points"`
+	Status       string  `json:"status"`
+	Evidence     string  `json:"evidence,omitempty"`
+	Note         string  `json:"note,omitempty"`
 }
 
 // asStringSlice 兼容 []string 与 JSON 反序列化后的 []any 两种维度列表形态。
@@ -75,14 +77,21 @@ func findEvidenceSnippet(text string, keywords []string) string {
 		return trimmed
 	}
 
-	// 以命中点为中心截断，保证证据片段覆盖判分关键词。
-	lead := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
-	hitOff := bestIdx - lineStart - lead
-	if hitOff < 0 {
-		hitOff = 0
+	// 以命中点为中心截断，保证证据片段覆盖判分关键词（全程按 rune 偏移，避免中文 UTF-8 字节放大）。
+	leadBytes := len(rawLine) - len(strings.TrimLeft(rawLine, " \t\r"))
+	byteOff := bestIdx - lineStart - leadBytes
+	if byteOff < 0 {
+		byteOff = 0
 	}
+	if byteOff > len(trimmed) {
+		byteOff = len(trimmed)
+	}
+	for byteOff > 0 && byteOff < len(trimmed) && !utf8.RuneStart(trimmed[byteOff]) {
+		byteOff--
+	}
+	hitRuneOff := utf8.RuneCountInString(trimmed[:byteOff])
 	runes := []rune(trimmed)
-	start := hitOff - maxRunes/2
+	start := hitRuneOff - maxRunes/2
 	if start < 0 {
 		start = 0
 	}
@@ -119,10 +128,66 @@ var l1TextDimensions = []l1DimSpec{
 
 var l1LabelTagRe = regexp.MustCompile(`^\[[^\]]*\]\s*`)
 
-// rubricKeywordTokens 从评标准文本（清单 label/desc/标准答案）提取 ≥2 字符关键词，
+// rubricKeywordTokens 从评标准文本（清单 label/desc/标准答案）提取关键词，
 // 供基准命中检索与证据摘录使用。
 func rubricKeywordTokens(s string) []string {
-	return relevanceTokenRe.FindAllString(strings.ToLower(strings.TrimSpace(s)), -1)
+	return extractRelevanceTokens(s)
+}
+
+func normalizeDimName(s string) string {
+	return l1LabelTagRe.ReplaceAllString(strings.TrimSpace(s), "")
+}
+
+func alignDimensionNames(q *model.AssignmentQuestion, matched, missed []string) ([]string, []string) {
+	dims := l1DimensionsFor(q)
+	canonicalByLower := make(map[string]string, len(dims))
+	for _, d := range dims {
+		canonicalByLower[strings.ToLower(normalizeDimName(d.Name))] = d.Name
+	}
+	resolve := func(raw string) string {
+		norm := normalizeDimName(raw)
+		if norm == "" {
+			return ""
+		}
+		if c, ok := canonicalByLower[strings.ToLower(norm)]; ok {
+			return c
+		}
+		low := strings.ToLower(norm)
+		var uniqueMatch string
+		matchCnt := 0
+		for _, d := range dims {
+			dl := strings.ToLower(d.Name)
+			if strings.Contains(dl, low) || strings.Contains(low, dl) {
+				uniqueMatch = d.Name
+				matchCnt++
+			}
+		}
+		if matchCnt == 1 {
+			return uniqueMatch
+		}
+		return norm
+	}
+
+	seen := make(map[string]bool, len(matched)+len(missed))
+	outMatched := make([]string, 0, len(matched))
+	for _, m := range matched {
+		c := resolve(m)
+		if c == "" || seen[c] {
+			continue
+		}
+		seen[c] = true
+		outMatched = append(outMatched, c)
+	}
+	outMissed := make([]string, 0, len(missed))
+	for _, m := range missed {
+		c := resolve(m)
+		if c == "" || seen[c] {
+			continue
+		}
+		seen[c] = true
+		outMissed = append(outMissed, c)
+	}
+	return outMatched, outMissed
 }
 
 // l1DimensionsFor 返回题目的 L1 简答判分维度：题目配置了采分核查清单时，
@@ -166,19 +231,25 @@ func dimensionScorePoints(q *model.AssignmentQuestion, diff map[string]any, qTex
 	byName := make(map[string]l1DimSpec, len(dims))
 	for _, d := range dims {
 		byName[d.Name] = d
+		byName[strings.ToLower(d.Name)] = d
 	}
+	totalDims := len(matched) + len(missed)
 	evenPoints := 0.0
-	if q.MaxScore > 0 {
-		evenPoints = math.Round(q.MaxScore/float64(len(matched)+len(missed))*10) / 10
+	if q != nil && q.MaxScore > 0 && totalDims > 0 {
+		evenPoints = math.Round(q.MaxScore/float64(totalDims)*10) / 10
 	}
 
-	out := make([]ScorePoint, 0, len(matched)+len(missed))
+	out := make([]ScorePoint, 0, totalDims)
+	allEven := true
 	appendDim := func(raw string, hit bool) {
-		name := strings.TrimSpace(raw)
+		name := normalizeDimName(raw)
 		if name == "" {
 			return
 		}
-		d := byName[name]
+		d, ok := byName[name]
+		if !ok {
+			d = byName[strings.ToLower(name)]
+		}
 		kws := d.Keywords
 		if len(kws) == 0 {
 			kws = rubricKeywordTokens(name)
@@ -186,13 +257,17 @@ func dimensionScorePoints(q *model.AssignmentQuestion, diff map[string]any, qTex
 		pts := d.Points
 		if pts <= 0 {
 			pts = evenPoints
+		} else {
+			allEven = false
 		}
 		sp := ScorePoint{Label: name, Points: pts, Status: ScorePointMiss}
 		if hit {
 			sp.Status = ScorePointHit
+			sp.EarnedPoints = pts
 			sp.Evidence = findEvidenceSnippet(qText, kws)
 			sp.Note = "命中采分点关键词，已计入得分"
 		} else {
+			sp.EarnedPoints = 0
 			joined := strings.Join(kws, " / ")
 			if joined == "" {
 				joined = name
@@ -207,6 +282,17 @@ func dimensionScorePoints(q *model.AssignmentQuestion, diff map[string]any, qTex
 	for _, m := range missed {
 		appendDim(m, false)
 	}
+	if allEven && len(out) > 1 && q != nil && q.MaxScore > 0 {
+		prefix := 0.0
+		for i := 0; i < len(out)-1; i++ {
+			prefix += out[i].Points
+		}
+		lastPts := math.Max(0.0, math.Round((q.MaxScore-prefix)*10)/10)
+		out[len(out)-1].Points = lastPts
+		if out[len(out)-1].Status == ScorePointHit {
+			out[len(out)-1].EarnedPoints = lastPts
+		}
+	}
 	return out
 }
 
@@ -219,6 +305,7 @@ var verifierFieldLabels = map[string]string{
 	"address_decomposition": "主存地址分解",
 	"final_sign_bit":        "符号位异或结论",
 	"final_product":         "最终乘积结论",
+	"final_quotient":        "最终商结论",
 }
 
 var verifierFieldPoints = map[string]float64{
@@ -227,8 +314,9 @@ var verifierFieldPoints = map[string]float64{
 	"tag_entry_bits":        6,
 	"total_capacity":        6,
 	"address_decomposition": 4,
-	"final_sign_bit":        3,
-	"final_product":         3,
+	"final_sign_bit":        2,
+	"final_product":         4,
+	"final_quotient":        4,
 }
 
 // checkStatusToScorePointStatus 把验算器字段状态映射为得分点状态。
@@ -267,12 +355,26 @@ func mapScorePoints(checksAny any) []ScorePoint {
 		if label == "" {
 			label = fieldName
 		}
+		var pts float64
+		if rawWP, hasWP := m["weight_points"]; hasWP {
+			pts = safeFloat(rawWP, 0)
+		} else {
+			pts = verifierFieldPoints[fieldName]
+		}
+		spStatus := checkStatusToScorePointStatus(status)
+		earned := 0.0
+		if rawEarned, hasEarned := m["earned_points"]; hasEarned {
+			earned = safeFloat(rawEarned, 0)
+		} else if spStatus == ScorePointHit {
+			earned = pts
+		}
 		sp := ScorePoint{
-			Label:    label,
-			Points:   verifierFieldPoints[fieldName],
-			Status:   checkStatusToScorePointStatus(status),
-			Evidence: actual,
-			Note:     message,
+			Label:        label,
+			Points:       pts,
+			EarnedPoints: earned,
+			Status:       spStatus,
+			Evidence:     actual,
+			Note:         message,
 		}
 		if expected != "" && sp.Status != ScorePointHit {
 			sp.Note = fmt.Sprintf("标准：%s；%s", expected, message)
@@ -282,7 +384,7 @@ func mapScorePoints(checksAny any) []ScorePoint {
 	return out
 }
 
-// l2ScorePoints 由 L2 竖式验算报告的逐轮 step_diffs 与符号/乘积结论生成得分点明细。
+// l2ScorePoints 由 L2 竖式验算报告的逐轮 step_diffs 与符号/乘积/商结论生成得分点明细。
 func l2ScorePoints(diff map[string]any) []ScorePoint {
 	out := make([]ScorePoint, 0, 8)
 	if steps, ok := diff["step_diffs"].([]any); ok {
@@ -296,28 +398,70 @@ func l2ScorePoints(diff map[string]any) []ScorePoint {
 			status, _ := m["status"].(string)
 			deducted, _ := m["deducted_points"].(float64)
 			note, _ := m["note"].(string)
+
+			spStatus := checkStatusToScorePointStatus(status)
+			var pts, earned float64
+			if rawWP, hasWP := m["weight_points"]; hasWP {
+				pts = safeFloat(rawWP, 0)
+				if rawEP, hasEP := m["earned_points"]; hasEP {
+					earned = safeFloat(rawEP, 0)
+				} else if spStatus == ScorePointHit || spStatus == ScorePointPartial || spStatus == ScorePointManual {
+					earned = pts
+				}
+			} else {
+				// 兼容旧版/手造 step_diffs 测试（无 weight_points 字段时回退读取 deducted_points）。
+				pts = deducted
+				if spStatus == ScorePointHit || spStatus == ScorePointPartial || spStatus == ScorePointManual {
+					earned = pts
+				}
+			}
+
+			// 兼容 sign_mag_mul / booth_mul / restoring_div 三种字段形态
 			stuP, _ := m["student_shifted_p"].(string)
 			stuQ, _ := m["student_shifted_q"].(string)
 			expP, _ := m["expected_shifted_p"].(string)
 			expQ, _ := m["expected_shifted_q"].(string)
-			label := fmt.Sprintf("第%d轮", int(step))
-			if op != "" {
-				label += " · " + op
+			if stuP == "" && expP == "" {
+				stuP, _ = m["student_p"].(string)
+				stuQ, _ = m["student_q"].(string)
+				expP, _ = m["expected_p"].(string)
+				expQ, _ = m["expected_q"].(string)
 			}
-			sp := ScorePoint{
-				Label:    label,
-				Points:   deducted,
-				Status:   checkStatusToScorePointStatus(status),
-				Evidence: strings.TrimSpace(stuP + " | " + stuQ),
-				Note:     fmt.Sprintf("学生 %s | %s；标准 %s | %s", stuP, stuQ, expP, expQ),
+
+			var label, evidence, detailNote string
+			if expQBit, isDiv := m["expected_q_bit"].(string); isDiv {
+				stuQBit, _ := m["student_q_bit"].(string)
+				stuRem, _ := m["student_remainder"].(string)
+				expRem, _ := m["expected_remainder"].(string)
+				label = fmt.Sprintf("第%d步 · 商位 %s", int(step), expQBit)
+				if stuRem != "" {
+					evidence = strings.TrimSpace(stuQBit + " | " + stuRem)
+				} else {
+					evidence = strings.TrimSpace(stuQBit)
+				}
+				detailNote = fmt.Sprintf("学生 %s | %s；标准 %s | %s", stuQBit, stuRem, expQBit, expRem)
+			} else {
+				label = fmt.Sprintf("第%d轮", int(step))
+				if op != "" {
+					label += " · " + op
+				}
+				evidence = strings.TrimSpace(stuP + " | " + stuQ)
+				detailNote = fmt.Sprintf("学生 %s | %s；标准 %s | %s", stuP, stuQ, expP, expQ)
 			}
 			if note != "" {
-				sp.Note += "；" + note
+				detailNote += "；" + note
 			}
-			out = append(out, sp)
+			out = append(out, ScorePoint{
+				Label:        label,
+				Points:       pts,
+				EarnedPoints: earned,
+				Status:       spStatus,
+				Evidence:     evidence,
+				Note:         detailNote,
+			})
 		}
 	}
-	for _, key := range []string{"sign_check", "product_check"} {
+	for _, key := range []string{"sign_check", "product_check", "quotient_check"} {
 		m, ok := diff[key].(map[string]any)
 		if !ok {
 			continue
@@ -327,15 +471,32 @@ func l2ScorePoints(diff map[string]any) []ScorePoint {
 		actual, _ := m["actual"].(string)
 		expected, _ := m["expected_standard"].(string)
 		label := "符号位异或结论"
-		if key == "product_check" {
+		switch key {
+		case "product_check":
 			label = "X·Y 最终乘积结论"
+		case "quotient_check":
+			label = "最终商结论"
+		}
+		var pts float64
+		if rawWP, hasWP := m["weight_points"]; hasWP {
+			pts = safeFloat(rawWP, 0)
+		} else {
+			pts = verifierFieldPoints[keyToField(key)]
+		}
+		spStatus := checkStatusToScorePointStatus(status)
+		earned := 0.0
+		if rawEarned, hasEarned := m["earned_points"]; hasEarned {
+			earned = safeFloat(rawEarned, 0)
+		} else if spStatus == ScorePointHit || spStatus == ScorePointPartial || spStatus == ScorePointManual {
+			earned = pts
 		}
 		sp := ScorePoint{
-			Label:    label,
-			Points:   verifierFieldPoints[keyToField(key)],
-			Status:   checkStatusToScorePointStatus(status),
-			Evidence: actual,
-			Note:     message,
+			Label:        label,
+			Points:       pts,
+			EarnedPoints: earned,
+			Status:       spStatus,
+			Evidence:     actual,
+			Note:         message,
 		}
 		if expected != "" && sp.Status != ScorePointHit {
 			sp.Note = fmt.Sprintf("标准 %s；%s", expected, message)
@@ -346,10 +507,14 @@ func l2ScorePoints(diff map[string]any) []ScorePoint {
 }
 
 func keyToField(key string) string {
-	if key == "product_check" {
+	switch key {
+	case "product_check":
 		return "final_product"
+	case "quotient_check":
+		return "final_quotient"
+	default:
+		return "final_sign_bit"
 	}
-	return "final_sign_bit"
 }
 
 // checklistScorePoints 由 L3 画图题采分核查清单生成得分点明细：
@@ -357,9 +522,14 @@ func keyToField(key string) string {
 func checklistScorePoints(items []model.ChecklistItem) []ScorePoint {
 	out := make([]ScorePoint, 0, len(items))
 	for _, it := range items {
-		sp := ScorePoint{Label: it.Label, Points: it.Points, Status: ScorePointManual, Note: it.Reason}
+		pts := it.Points
+		if math.IsNaN(pts) || math.IsInf(pts, 0) || pts < 0 {
+			pts = 0
+		}
+		sp := ScorePoint{Label: it.Label, Points: pts, EarnedPoints: 0, Status: ScorePointManual, Note: it.Reason}
 		if it.Checked != nil && *it.Checked {
 			sp.Status = ScorePointHit
+			sp.EarnedPoints = pts
 		}
 		if sp.Note == "" && it.Desc != "" {
 			sp.Note = it.Desc
@@ -398,4 +568,187 @@ func annotateScorePoints(q *model.AssignmentQuestion, out *gradeOutcome, qText s
 	if len(points) > 0 {
 		out.Diff["score_points"] = points
 	}
+}
+
+func round1Service(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return math.Round(v*10) / 10
+}
+
+// reconcileOutcomeScorePoints 保证最终输出满足：
+//  1. 0 <= out.Score <= q.MaxScore（保留 1 位小数）；
+//  2. 若 !relevant 或 out.Score <= 0，清零所有 earned_points 并清理 matched_dimensions；
+//  3. 若 len(score_points) > 0，协调各条 score_points[i].EarnedPoints ∈ [0, Points]，
+//     且 round1(sum(EarnedPoints)) == out.Score。
+func reconcileOutcomeScorePoints(q *model.AssignmentQuestion, out *gradeOutcome) {
+	if out == nil {
+		return
+	}
+	maxScore := 0.0
+	if q != nil && q.MaxScore > 0 {
+		maxScore = round1Service(q.MaxScore)
+	}
+	if math.IsNaN(out.Score) || math.IsInf(out.Score, 0) || out.Score < 0 {
+		out.Score = 0
+	}
+	if maxScore > 0 && out.Score > maxScore {
+		out.Score = maxScore
+	}
+	out.Score = round1Service(out.Score)
+
+	if out.Diff == nil {
+		out.Diff = map[string]any{}
+	}
+
+	relevant := true
+	if v, ok := out.Diff["relevance_passed"].(bool); ok && !v {
+		relevant = false
+	}
+	if v, ok := out.Diff["llm_relevant"].(bool); ok && !v {
+		relevant = false
+	}
+	if !relevant {
+		out.Score = 0.0
+	}
+
+	points, hasPoints := out.Diff["score_points"].([]ScorePoint)
+	if !hasPoints || len(points) == 0 {
+		if !relevant {
+			out.Diff["matched_dimensions"] = []string{}
+		}
+		return
+	}
+
+	tier := ""
+	if q != nil {
+		tier = q.CapabilityTier
+	}
+
+	if !relevant || out.Score <= 0 {
+		out.Score = 0.0
+		if !relevant || tier != model.TierL3CircuitDrawing {
+			out.Diff["matched_dimensions"] = []string{}
+		}
+		for i := range points {
+			points[i].EarnedPoints = 0.0
+			if !relevant || tier != model.TierL3CircuitDrawing {
+				points[i].Status = ScorePointMiss
+			} else if points[i].Status == ScorePointHit {
+				points[i].Status = ScorePointManual
+			}
+		}
+		out.Diff["score_points"] = points
+		return
+	}
+
+	totalMax := 0.0
+	for i := range points {
+		if math.IsNaN(points[i].Points) || math.IsInf(points[i].Points, 0) || points[i].Points < 0 {
+			points[i].Points = 0
+		}
+		points[i].Points = round1Service(points[i].Points)
+		if math.IsNaN(points[i].EarnedPoints) || math.IsInf(points[i].EarnedPoints, 0) || points[i].EarnedPoints < 0 {
+			points[i].EarnedPoints = 0
+		}
+		if points[i].EarnedPoints > points[i].Points {
+			points[i].EarnedPoints = points[i].Points
+		}
+		points[i].EarnedPoints = round1Service(points[i].EarnedPoints)
+		totalMax += points[i].Points
+	}
+	totalMax = round1Service(totalMax)
+
+	if totalMax > 0 && out.Score > totalMax {
+		out.Score = totalMax
+	}
+
+	curSum := 0.0
+	for i := range points {
+		curSum += points[i].EarnedPoints
+	}
+	curSum = round1Service(curSum)
+
+	if math.Abs(curSum-out.Score) >= 0.05 {
+		if out.Score > curSum {
+			need := round1Service(out.Score - curSum)
+			for _, targetStatus := range []string{ScorePointPartial, ScorePointMiss, ScorePointManual} {
+				for i := range points {
+					if need <= 0 {
+						break
+					}
+					if points[i].Status != targetStatus {
+						continue
+					}
+					capLeft := round1Service(points[i].Points - points[i].EarnedPoints)
+					if capLeft <= 0 {
+						continue
+					}
+					add := math.Min(need, capLeft)
+					points[i].EarnedPoints = round1Service(points[i].EarnedPoints + add)
+					need = round1Service(need - add)
+					if points[i].EarnedPoints >= points[i].Points-1e-6 && points[i].Points > 0 {
+						points[i].Status = ScorePointHit
+					} else if points[i].EarnedPoints > 0 {
+						points[i].Status = ScorePointPartial
+					}
+				}
+			}
+		} else {
+			// out.Score < curSum: 按比例调减并由尾部吸收舍入误差
+			posIdx := make([]int, 0, len(points))
+			for i := range points {
+				if points[i].EarnedPoints > 0 {
+					posIdx = append(posIdx, i)
+				}
+			}
+			if len(posIdx) > 0 {
+				prefix := 0.0
+				for k := 0; k < len(posIdx)-1; k++ {
+					i := posIdx[k]
+					scaled := round1Service(points[i].EarnedPoints * out.Score / curSum)
+					if scaled > points[i].Points {
+						scaled = points[i].Points
+					}
+					if prefix+scaled > out.Score {
+						scaled = math.Max(0, round1Service(out.Score-prefix))
+					}
+					points[i].EarnedPoints = scaled
+					prefix = round1Service(prefix + scaled)
+				}
+				lastIdx := posIdx[len(posIdx)-1]
+				rem := math.Max(0, round1Service(out.Score-prefix))
+				if rem <= points[lastIdx].Points {
+					points[lastIdx].EarnedPoints = rem
+				} else {
+					points[lastIdx].EarnedPoints = points[lastIdx].Points
+					extra := round1Service(rem - points[lastIdx].Points)
+					for _, i := range posIdx[:len(posIdx)-1] {
+						if extra <= 0 {
+							break
+						}
+						room := round1Service(points[i].Points - points[i].EarnedPoints)
+						if room <= 0 {
+							continue
+						}
+						add := math.Min(extra, room)
+						points[i].EarnedPoints = round1Service(points[i].EarnedPoints + add)
+						extra = round1Service(extra - add)
+					}
+				}
+				for _, i := range posIdx {
+					if points[i].EarnedPoints >= points[i].Points-1e-6 && points[i].Points > 0 {
+						points[i].Status = ScorePointHit
+					} else if points[i].EarnedPoints > 0 {
+						points[i].Status = ScorePointPartial
+					} else {
+						points[i].Status = ScorePointMiss
+					}
+				}
+			}
+		}
+	}
+
+	out.Diff["score_points"] = points
 }

@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Button, Card, Checkbox, Empty, Form, Input, InputNumber, Modal, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { AssignmentSummary } from '../api/client';
+import { GlassButton, GlassCard } from '../components/liquid-glass';
 import { PageId } from '../types';
 import { parseRosterText } from '../utils/roster';
 
@@ -19,6 +20,7 @@ interface OverviewPageProps {
     course_name: string;
     total_score: number;
     roster?: Array<{ student_no: string; student_name: string }>;
+    roster_json?: Array<{ student_no: string; student_name: string; note?: string }>;
     with_examples?: boolean;
   }) => Promise<boolean>;
   onUpdateAssignment: (
@@ -34,11 +36,18 @@ interface OverviewPageProps {
   onOpenAssignment: (assignmentId: number, targetPage: PageId) => Promise<void>;
 }
 
-const kpiCard = (label: string, value: React.ReactNode, tone = 'text-slate-900') => (
-  <Card bordered style={{ borderRadius: 14 }} bodyStyle={{ padding: 20 }}>
-    <div className="text-sm font-medium text-slate-500">{label}</div>
-    <div className={`mt-2 text-2xl font-bold ${tone}`}>{value}</div>
-  </Card>
+const kpiCard = (
+  label: string,
+  value: React.ReactNode,
+  tone = 'text-slate-900',
+  stageClass = 'lg-kpi-stage-blue',
+) => (
+  <div className={`${stageClass} rounded-[30px] p-1.5`}>
+    <GlassCard blur={4} tint={0.8} className="p-5">
+      <div className="text-sm font-medium text-slate-600">{label}</div>
+      <div className={`mt-2 text-2xl font-bold tracking-tight ${tone}`}>{value}</div>
+    </GlassCard>
+  </div>
 );
 
 export function OverviewPage({
@@ -119,7 +128,7 @@ export function OverviewPage({
       setScoreCustom(a.total_score);
     }
     // 回填现有学生名单，避免编辑任务时把名单清空
-    setRosterText(a.roster_json.map((r) => `${r.student_no},${r.student_name}`).join('\n'));
+    setRosterText((a.roster_json ?? []).map((r) => `${r.student_no},${r.student_name}`).join('\n'));
     setFormError('');
     setModalOpen(true);
   };
@@ -169,7 +178,7 @@ export function OverviewPage({
       render: (_v, a) => (
         <div>
           <div className="font-semibold text-slate-900">{a.title}</div>
-          <div className="text-xs text-slate-500">
+          <div className="text-xs text-slate-600">
             {a.course_name} · 满分 {a.total_score} 分
           </div>
         </div>
@@ -223,37 +232,48 @@ export function OverviewPage({
     <div className="space-y-6">
       {/* 4 个真实 KPI 指标卡 */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        {kpiCard('任务总数', kpis.totalTasks)}
-        {kpiCard('已提交份数', kpis.submitted)}
-        {kpiCard('待复核份数', kpis.pending, 'text-amber-600')}
-        {kpiCard('已终审份数', kpis.confirmed, 'text-emerald-600')}
+        {kpiCard('任务总数', kpis.totalTasks, 'text-slate-900', 'lg-kpi-stage-blue')}
+        {kpiCard('已提交份数', kpis.submitted, 'text-slate-900', 'lg-kpi-stage-cyan')}
+        {kpiCard('待复核份数', kpis.pending, 'text-amber-800', 'lg-kpi-stage-amber')}
+        {kpiCard('已终审份数', kpis.confirmed, 'text-emerald-800', 'lg-kpi-stage-emerald')}
       </div>
 
       {/* 作业任务列表 */}
       <Card
-        bordered
-        style={{ borderRadius: 14 }}
-        bodyStyle={{ padding: 0 }}
+        styles={{ body: { padding: 0 } }}
         title={
           <div>
             <div className="text-base font-semibold text-slate-900">作业任务列表</div>
-            <div className="mt-0.5 text-sm font-normal text-slate-500">
+            <div className="mt-0.5 text-sm font-normal text-slate-600">
               按步骤配置题目、上传答卷并完成人工复核
             </div>
           </div>
         }
         extra={
-          <Button type="primary" disabled={busy} onClick={openCreate}>
+          <GlassButton
+            material="tinted"
+            size="md"
+            className="bg-[#3291ff] text-white"
+            disabled={busy}
+            onClick={openCreate}
+          >
             + 新建任务
-          </Button>
+          </GlassButton>
         }
       >
         {assignments.length === 0 ? (
           <div className="px-6 py-12 text-center">
             <Empty description="暂无作业任务，点击「+ 新建任务」开始使用" />
-            <Button type="primary" className="mt-4" onClick={openCreate}>
-              + 新建任务
-            </Button>
+            <div className="mt-4 flex justify-center">
+              <GlassButton
+                material="tinted"
+                size="md"
+                className="bg-[#3291ff] text-white"
+                onClick={openCreate}
+              >
+                + 新建任务
+              </GlassButton>
+            </div>
           </div>
         ) : (
           <Table
@@ -277,7 +297,7 @@ export function OverviewPage({
         okText={editingId !== null ? '保存修改' : '创建任务'}
         cancelText="取消"
         confirmLoading={busy}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form layout="vertical" className="mt-2">
           <Form.Item label="作业名称" required>

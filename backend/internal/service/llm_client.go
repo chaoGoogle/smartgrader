@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"smartgrader/backend/internal/applog"
+	"smartgrader/backend/internal/config"
 	"smartgrader/backend/internal/model"
 )
 
@@ -25,12 +27,13 @@ const (
 
 // LLMConfig holds connection and inference parameters for LLMClient.
 type LLMConfig struct {
-	Mode           LLMMode
-	BaseURL        string
-	APIKey         string
-	ModelName      string
-	TimeoutSeconds float64
-	Temperature    float64
+	Mode                LLMMode
+	BaseURL             string
+	APIKey              string
+	ModelName           string
+	AnalyzeRubricPrompt string
+	TimeoutSeconds      float64
+	Temperature         float64
 }
 
 func (c LLMConfig) withDefaults() LLMConfig {
@@ -38,20 +41,17 @@ func (c LLMConfig) withDefaults() LLMConfig {
 		c.Mode = LLMModeLocal
 	}
 	if strings.TrimSpace(c.BaseURL) == "" {
-		c.BaseURL = "http://localhost:1234/v1"
-	}
-	if strings.TrimSpace(c.ModelName) == "" {
-		c.ModelName = "mmpro"
+		c.BaseURL = config.DefaultLLMAPIBaseURL
 	}
 	if c.TimeoutSeconds <= 0 {
-		c.TimeoutSeconds = 60.0
+		c.TimeoutSeconds = config.DefaultLLMTimeoutSeconds
 	}
 	return c
 }
 
 // EndpointURL returns the normalized POST /chat/completions endpoint URL.
 func (c LLMConfig) EndpointURL() string {
-	base := strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
+	base := NormalizeOpenAIBaseURL(c.BaseURL)
 	if strings.HasSuffix(base, "/chat/completions") {
 		return base
 	}
@@ -60,8 +60,7 @@ func (c LLMConfig) EndpointURL() string {
 
 // ModelsURL returns the normalized GET /models URL for health checks.
 func (c LLMConfig) ModelsURL() string {
-	base := strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
-	base = strings.TrimSuffix(base, "/chat/completions")
+	base := NormalizeOpenAIBaseURL(c.BaseURL)
 	return base + "/models"
 }
 
@@ -86,14 +85,45 @@ func NewLLMClient(cfg LLMConfig, httpClient *http.Client) *LLMClient {
 	cfg = cfg.withDefaults()
 	hc := httpClient
 	if hc == nil {
-		hc = &http.Client{
-			Timeout: time.Duration(cfg.TimeoutSeconds * float64(time.Second)),
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+		hc = NewOutboundHTTPClient(time.Duration(cfg.TimeoutSeconds * float64(time.Second)))
 	}
 	return &LLMClient{Config: cfg, httpClient: hc}
+}
+
+// discoverFirstModel queries GET /models when ModelName is empty so a newly deployed
+// local LM Studio instance works automatically without a hardcoded model name.
+func (c *LLMClient) resolveModelName(ctx context.Context) string {
+	if m := strings.TrimSpace(c.Config.ModelName); m != "" {
+		return m
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, c.Config.ModelsURL(), nil)
+	if err != nil {
+		return ""
+	}
+	req.Header = c.Config.BuildHeaders()
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		applog.Warn("llm", "未配置模型名称且自动探测 /models 失败", DiagnoseConnectError(c.Config.ModelsURL(), err))
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ""
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	var mResp struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &mResp) == nil && len(mResp.Data) > 0 && strings.TrimSpace(mResp.Data[0].ID) != "" {
+		picked := strings.TrimSpace(mResp.Data[0].ID)
+		applog.Info("llm", fmt.Sprintf("未指定模型名，已自动选用本地已加载模型: %s", picked), c.Config.ModelsURL())
+		return picked
+	}
+	return ""
 }
 
 const l1RefineSystemPrompt = "你是高校《计算机组成原理》课程的 L1 语义初评助手。根据题目、满分值与" +
@@ -233,8 +263,10 @@ func (c *LLMClient) RefineL1Text(
 // chatJSON 发送 system+user 消息（userContent 可为字符串或多模态片段数组），
 // 解析回复中的首个 JSON 对象；任一步失败返回 ok=false 由调用方降级。
 func (c *LLMClient) chatJSON(ctx context.Context, systemPrompt string, userContent any) (map[string]any, bool) {
+	modelName := c.resolveModelName(ctx)
+	endpoint := c.Config.EndpointURL()
 	payload := map[string]any{
-		"model": c.Config.ModelName,
+		"model": modelName,
 		"messages": []map[string]any{
 			{"role": "system", "content": systemPrompt},
 			{"role": "user", "content": userContent},
@@ -244,22 +276,27 @@ func (c *LLMClient) chatJSON(ctx context.Context, systemPrompt string, userConte
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
+		applog.Error("llm", "序列化大模型请求失败", err.Error())
 		return nil, false
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Config.EndpointURL(), bytes.NewReader(bodyBytes))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
+		applog.Error("llm", "构造大模型请求失败", err.Error())
 		return nil, false
 	}
 	req.Header = c.Config.BuildHeaders()
 
+	start := time.Now()
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		applog.Error("llm", fmt.Sprintf("调用大模型失败 (model=%s, 耗时=%dms)", modelName, time.Since(start).Milliseconds()), DiagnoseConnectError(endpoint, err))
 		return nil, false
 	}
 	defer resp.Body.Close()
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		applog.Error("llm", fmt.Sprintf("大模型返回异常 HTTP %d (model=%s, 耗时=%dms)", resp.StatusCode, modelName, time.Since(start).Milliseconds()), truncateStr(string(respBytes), 300))
 		return nil, false
 	}
 	var chatResp struct {
@@ -270,13 +307,16 @@ func (c *LLMClient) chatJSON(ctx context.Context, systemPrompt string, userConte
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(respBytes, &chatResp); err != nil || len(chatResp.Choices) == 0 {
+		applog.Error("llm", "大模型响应 JSON 结构异常", truncateStr(string(respBytes), 240))
 		return nil, false
 	}
 	content := extractOpenAIMessageText(chatResp.Choices[0].Message.Content)
 	parsed, err := extractJSONObject(content)
 	if err != nil {
+		applog.Warn("llm", "大模型回复未包含有效 JSON", err.Error())
 		return nil, false
 	}
+	applog.Info("llm", fmt.Sprintf("大模型调用成功 (model=%s, 耗时=%dms)", modelName, time.Since(start).Milliseconds()), endpoint)
 	return parsed, true
 }
 
@@ -345,15 +385,24 @@ func (c *LLMClient) AnalyzeChecklist(ctx context.Context, in RubricAnalysisInput
 
 	var userContent any = userText
 	if len(in.ImageBytes) > 0 {
+		imgPayload := in.ImageBytes
+		if jpegBytes, _, _, err := PrepareVisionJPEG(in.ImageBytes, 1536, 88); err == nil && len(jpegBytes) > 0 {
+			imgPayload = jpegBytes
+		}
 		userContent = []map[string]any{
 			{"type": "text", "text": userText},
 			{"type": "image_url", "image_url": map[string]string{
-				"url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(in.ImageBytes),
+				"url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(imgPayload),
 			}},
 		}
 	}
 
-	parsed, ok := c.chatJSON(ctx, analyzeChecklistSystemPrompt, userContent)
+	sysPrompt := strings.TrimSpace(c.Config.AnalyzeRubricPrompt)
+	if sysPrompt == "" {
+		sysPrompt = analyzeChecklistSystemPrompt
+	}
+
+	parsed, ok := c.chatJSON(ctx, sysPrompt, userContent)
 	if !ok {
 		items, note := preset()
 		return items, note, true
@@ -365,7 +414,6 @@ func (c *LLMClient) AnalyzeChecklist(ctx context.Context, in RubricAnalysisInput
 	}
 
 	items := make([]model.ChecklistItem, 0, len(list))
-	sum := 0.0
 	for _, raw := range list {
 		m, ok := raw.(map[string]any)
 		if !ok {
@@ -378,13 +426,12 @@ func (c *LLMClient) AnalyzeChecklist(ctx context.Context, in RubricAnalysisInput
 		desc, _ := m["desc"].(string)
 		points := safeFloat(m["points"], 0)
 		mode, _ := m["mode"].(string)
-		sum += points
 		items = append(items, model.ChecklistItem{
 			ID:     fmt.Sprintf("a%d", len(items)+1),
 			Label:  label,
 			Desc:   strings.TrimSpace(desc),
 			Points: points,
-			Mode:   mode,
+			Mode:   strings.TrimSpace(mode),
 		})
 	}
 	if len(items) == 0 {
@@ -392,24 +439,81 @@ func (c *LLMClient) AnalyzeChecklist(ctx context.Context, in RubricAnalysisInput
 		return presetItems, note, true
 	}
 
-	// 分值归一：按比例缩放到满分（合计≈满分），缺省/非正值按均分兜底。
-	scale := 1.0
-	if sum > 0 && in.MaxScore > 0 {
-		scale = in.MaxScore / sum
-	}
+	// 分值归一：先对 <= 0 的原始分值以均分兜底，再求和按比例缩放到满分，
+	// 末项吸收舍入尾差，保证每项 Points > 0 且合计精确等于 round1(MaxScore)。
 	fallback := 0.5
 	if in.MaxScore > 0 {
 		fallback = math.Round(in.MaxScore/float64(len(items))*10) / 10
 		if fallback <= 0 {
-			fallback = 0.5
+			fallback = 0.1
 		}
 	}
+	sum := 0.0
 	for i := range items {
-		pts := math.Round(items[i].Points*scale*10) / 10
-		if pts <= 0 {
-			pts = fallback
+		if items[i].Points <= 0 {
+			items[i].Points = fallback
 		}
-		items[i].Points = pts
+		sum += items[i].Points
+	}
+
+	if in.MaxScore > 0 {
+		targetTotal := math.Round(in.MaxScore*10) / 10
+		if targetTotal <= 0 {
+			targetTotal = math.Round(in.MaxScore*100) / 100
+		}
+		scale := 1.0
+		if sum > 0 {
+			scale = targetTotal / sum
+		}
+		prefixSum := 0.0
+		for i := 0; i < len(items)-1; i++ {
+			pts := math.Round(items[i].Points*scale*10) / 10
+			if pts <= 0 {
+				pts = 0.1
+			}
+			items[i].Points = pts
+			prefixSum = math.Round((prefixSum+pts)*10) / 10
+		}
+		last := len(items) - 1
+		rem := math.Round((targetTotal-prefixSum)*10) / 10
+		if rem > 0 {
+			items[last].Points = rem
+		} else if targetTotal >= float64(len(items))*0.1 {
+			items[last].Points = 0.1
+			excess := math.Round((prefixSum+0.1-targetTotal)*10) / 10
+			for excess > 0 {
+				reduced := false
+				for i := last - 1; i >= 0 && excess > 0; i-- {
+					if items[i].Points > 0.1 {
+						step := math.Round(math.Min(excess, items[i].Points-0.1)*10) / 10
+						if step > 0 {
+							items[i].Points = math.Round((items[i].Points-step)*10) / 10
+							excess = math.Round((excess-step)*10) / 10
+							reduced = true
+						}
+					}
+				}
+				if !reduced {
+					break
+				}
+			}
+		} else {
+			even := targetTotal / float64(len(items))
+			for i := range items {
+				items[i].Points = even
+			}
+		}
+	} else {
+		for i := range items {
+			pts := math.Round(items[i].Points*10) / 10
+			if pts <= 0 {
+				pts = fallback
+			}
+			items[i].Points = pts
+		}
+	}
+
+	for i := range items {
 		if !validChecklistMode(items[i].Mode) {
 			items[i].Mode = defaultChecklistMode(in.CapabilityTier)
 		}
@@ -432,27 +536,37 @@ func validChecklistMode(mode string) bool {
 // HealthCheck probes GET {base}/models for OpenAI-compatible LLM readiness.
 func (c *LLMClient) HealthCheck(ctx context.Context) map[string]any {
 	url := c.Config.ModelsURL()
+	configuredModel := strings.TrimSpace(c.Config.ModelName)
 	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, url, nil)
 	if err != nil {
+		detail := fmt.Sprintf("构造探测请求失败：%v", err)
+		applog.Error("llm", "大模型连通性测试失败", detail)
 		return map[string]any{
-			"ok":       false,
-			"mode":     string(c.Config.Mode),
-			"endpoint": url,
-			"detail":   fmt.Sprintf("构造探测请求失败：%v", err),
+			"ok":               false,
+			"mode":             string(c.Config.Mode),
+			"endpoint":         url,
+			"configured_model": configuredModel,
+			"detail":           detail,
 		}
 	}
 	req.Header = c.Config.BuildHeaders()
 
+	start := time.Now()
 	resp, err := c.httpClient.Do(req)
+	latencyMs := time.Since(start).Milliseconds()
 	if err != nil {
+		detail := DiagnoseConnectError(url, err)
+		applog.Error("llm", fmt.Sprintf("大模型连通性测试失败 (耗时 %dms)", latencyMs), detail)
 		return map[string]any{
-			"ok":       false,
-			"mode":     string(c.Config.Mode),
-			"endpoint": url,
-			"detail":   fmt.Sprintf("无法连接语义大模型服务：%v", err),
+			"ok":               false,
+			"mode":             string(c.Config.Mode),
+			"endpoint":         url,
+			"configured_model": configuredModel,
+			"latency_ms":       latencyMs,
+			"detail":           detail,
 		}
 	}
 	defer resp.Body.Close()
@@ -475,16 +589,39 @@ func (c *LLMClient) HealthCheck(ctx context.Context) map[string]any {
 	}
 
 	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
-	detail := "语义大模型服务可达"
-	if !ok {
-		detail = fmt.Sprintf("服务返回异常状态码 (%d)", resp.StatusCode)
+	modelMatched := configuredModel == ""
+	if configuredModel != "" {
+		for _, m := range models {
+			if m == configuredModel {
+				modelMatched = true
+				break
+			}
+		}
 	}
+
+	detail := fmt.Sprintf("语义大模型服务可达（耗时 %dms，检测到 %d 个模型）", latencyMs, len(models))
+	if !ok {
+		detail = fmt.Sprintf("服务返回异常状态码 (%d)：%s", resp.StatusCode, truncateStr(string(respBody), 200))
+		applog.Error("llm", fmt.Sprintf("大模型连通性测试异常 HTTP %d", resp.StatusCode), fmt.Sprintf("endpoint=%s %s", url, detail))
+	} else if len(models) == 0 {
+		detail = fmt.Sprintf("服务已连通（耗时 %dms），但未检测到已加载模型，请先在 LM Studio 中加载模型。", latencyMs)
+		applog.Warn("llm", "大模型连通性测试：已连通但无已加载模型", url)
+	} else if configuredModel != "" && !modelMatched {
+		detail = fmt.Sprintf("服务已连通（耗时 %dms），但当前配置的模型 %q 不在服务已加载列表中，请在下方下拉框选择可用模型。", latencyMs, configuredModel)
+		applog.Warn("llm", detail, fmt.Sprintf("endpoint=%s models=%v", url, models))
+	} else {
+		applog.Info("llm", detail, fmt.Sprintf("endpoint=%s models=%v", url, models))
+	}
+
 	return map[string]any{
-		"ok":          ok,
-		"mode":        string(c.Config.Mode),
-		"endpoint":    url,
-		"status_code": resp.StatusCode,
-		"models":      models,
-		"detail":      detail,
+		"ok":               ok,
+		"mode":             string(c.Config.Mode),
+		"endpoint":         url,
+		"status_code":      resp.StatusCode,
+		"latency_ms":       latencyMs,
+		"models":           models,
+		"configured_model": configuredModel,
+		"model_matched":    modelMatched,
+		"detail":           detail,
 	}
 }

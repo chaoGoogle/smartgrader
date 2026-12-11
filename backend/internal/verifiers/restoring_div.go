@@ -44,25 +44,29 @@ type DivStepDiff struct {
 	ExpectedRemainder string      `json:"expected_remainder"`
 	StudentRemainder  string      `json:"student_remainder"`
 	Status            FieldStatus `json:"status"`
+	WeightPoints      float64     `json:"weight_points"`
+	EarnedPoints      float64     `json:"earned_points"`
+	DeductedPoints    float64     `json:"deducted_points"`
 	Note              string      `json:"note"`
 }
 
 // RestoringDivReport is the full verification report for restoring / non-restoring division.
 type RestoringDivReport struct {
-	PluginID                 string        `json:"plugin_id"`
-	PluginName               string        `json:"plugin_name"`
-	Passed                   bool          `json:"passed"`
-	NeedsAttention           bool          `json:"needs_attention"`
-	AttentionReason          string        `json:"attention_reason"`
-	TotalIndependentErrors   int           `json:"total_independent_errors"`
-	TotalCarryOverExemptions int           `json:"total_carry_over_exemptions"`
-	TotalScore               float64       `json:"total_score"`
-	SuggestedScore           float64       `json:"suggested_score"`
-	MaxScore                 float64       `json:"max_score"`
-	Summary                  string        `json:"summary"`
-	ExpectedSignBit          string        `json:"expected_sign_bit"`
-	ExpectedQuotient         string        `json:"expected_quotient"`
-	StepDiffs                []DivStepDiff `json:"step_diffs"`
+	PluginID                 string              `json:"plugin_id"`
+	PluginName               string              `json:"plugin_name"`
+	Passed                   bool                `json:"passed"`
+	NeedsAttention           bool                `json:"needs_attention"`
+	AttentionReason          string              `json:"attention_reason"`
+	TotalIndependentErrors   int                 `json:"total_independent_errors"`
+	TotalCarryOverExemptions int                 `json:"total_carry_over_exemptions"`
+	TotalScore               float64             `json:"total_score"`
+	SuggestedScore           float64             `json:"suggested_score"`
+	MaxScore                 float64             `json:"max_score"`
+	Summary                  string              `json:"summary"`
+	ExpectedSignBit          string              `json:"expected_sign_bit"`
+	ExpectedQuotient         string              `json:"expected_quotient"`
+	StepDiffs                []DivStepDiff       `json:"step_diffs"`
+	QuotientCheck            *WeightedFieldCheck `json:"quotient_check,omitempty"`
 }
 
 // VerifyRestoringDiv verifies fixed-point sign-magnitude division (restoring or non_restoring).
@@ -140,23 +144,37 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 		stepMap[s.Step] = s
 	}
 
+	hasFinalQuotient := req.FinalQuotient != nil && strings.TrimSpace(*req.FinalQuotient) != ""
+	totalItems := len(expectedQBits)
+	if hasFinalQuotient {
+		totalItems++
+	}
+	nominals := make([]float64, totalItems)
+	for i := range nominals {
+		nominals[i] = 1.0
+	}
+	itemWeights := scaleWeights(nominals, req.MaxScore)
+
 	stepDiffs := make([]DivStepDiff, 0, len(expectedQBits))
 	independentErrors := 0
+	totalEarned := 0.0
 
 	for idx, expQ := range expectedQBits {
+		w := itemWeights[idx]
 		expR := expectedRems[idx]
 		stu, exists := stepMap[idx]
 		if !exists {
-			if len(req.Steps) > 0 {
-				independentErrors++
-				stepDiffs = append(stepDiffs, DivStepDiff{
-					Step:              idx,
-					ExpectedQBit:      expQ,
-					ExpectedRemainder: expR,
-					Status:            StatusMissing,
-					Note:              fmt.Sprintf("第 %d 轮商位缺失（应为 %s）", idx, expQ),
-				})
-			}
+			independentErrors++
+			stepDiffs = append(stepDiffs, DivStepDiff{
+				Step:              idx,
+				ExpectedQBit:      expQ,
+				ExpectedRemainder: expR,
+				Status:            StatusMissing,
+				WeightPoints:      w,
+				EarnedPoints:      0.0,
+				DeductedPoints:    w,
+				Note:              fmt.Sprintf("第 %d 轮商位缺失（应为 %s）", idx, expQ),
+			})
 			continue
 		}
 
@@ -179,6 +197,7 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 			if hasRem {
 				note = "商位与余数均正确"
 			}
+			totalEarned += w
 			stepDiffs = append(stepDiffs, DivStepDiff{
 				Step:              idx,
 				ExpectedQBit:      expQ,
@@ -186,6 +205,9 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 				ExpectedRemainder: expR,
 				StudentRemainder:  stuR,
 				Status:            StatusExactMatch,
+				WeightPoints:      w,
+				EarnedPoints:      w,
+				DeductedPoints:    0.0,
 				Note:              note,
 			})
 		} else {
@@ -203,6 +225,9 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 				ExpectedRemainder: expR,
 				StudentRemainder:  stuR,
 				Status:            StatusIndependentError,
+				WeightPoints:      w,
+				EarnedPoints:      0.0,
+				DeductedPoints:    w,
 				Note:              note,
 			})
 		}
@@ -216,7 +241,9 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 	fracQ := strings.Join(expectedQBits[1:], "")
 	expQuot := fmt.Sprintf("%s0.%s", signChar, fracQ)
 
-	if req.FinalQuotient != nil && strings.TrimSpace(*req.FinalQuotient) != "" {
+	var quotientCheck *WeightedFieldCheck
+	if hasFinalQuotient {
+		qw := itemWeights[len(expectedQBits)]
 		sClean := strings.TrimSpace(*req.FinalQuotient)
 		var ok bool
 		if strings.HasPrefix(sClean, "+") || strings.HasPrefix(sClean, "-") {
@@ -236,12 +263,43 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 			}
 			ok = bd.IsExactMatch
 		}
-		if !ok {
+		if ok {
+			totalEarned += qw
+			quotientCheck = &WeightedFieldCheck{
+				FieldCheckResult: FieldCheckResult{
+					FieldName:        "final_quotient",
+					Status:           StatusExactMatch,
+					ExpectedStandard: strPtr(expQuot),
+					Actual:           strPtr(sClean),
+					Deducted:         false,
+					Message:          "最终商结论正确",
+				},
+				WeightPoints: qw,
+				EarnedPoints: qw,
+			}
+		} else {
 			independentErrors++
+			quotientCheck = &WeightedFieldCheck{
+				FieldCheckResult: FieldCheckResult{
+					FieldName:        "final_quotient",
+					Status:           StatusIndependentError,
+					ExpectedStandard: strPtr(expQuot),
+					Actual:           strPtr(sClean),
+					Deducted:         true,
+					Message:          fmt.Sprintf("最终商错误，标准答案应为 %s", expQuot),
+				},
+				WeightPoints: qw,
+				EarnedPoints: 0.0,
+			}
 		}
 	}
 
-	suggested := math.Max(0.0, round1(req.MaxScore-float64(independentErrors)*4.0))
+	suggested := math.Max(0.0, round1(totalEarned))
+	if req.MaxScore > 0 {
+		suggested = math.Min(round1(req.MaxScore), suggested)
+	} else {
+		suggested = 0.0
+	}
 	passed := independentErrors == 0
 	attentionReason := ""
 	if !passed {
@@ -263,5 +321,6 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 		ExpectedSignBit:          expSign,
 		ExpectedQuotient:         expQuot,
 		StepDiffs:                stepDiffs,
+		QuotientCheck:            quotientCheck,
 	}, nil
 }

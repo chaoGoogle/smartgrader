@@ -4,9 +4,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
+	"smartgrader/backend/internal/applog"
 	"smartgrader/backend/internal/model"
 	"smartgrader/backend/internal/security"
 	"smartgrader/backend/internal/service"
@@ -17,6 +19,7 @@ const settingsKeyEngineConfig = "engine_config"
 
 type storedEngineConfig struct {
 	OcrPrompt                 *string `json:"ocr_prompt,omitempty"`
+	AnalyzeRubricPrompt       *string `json:"analyze_rubric_prompt,omitempty"`
 	LLMAPIBaseURL             *string `json:"llm_api_base_url,omitempty"`
 	LLMAPIKey                 *string `json:"llm_api_key,omitempty"`
 	LLMModelName              *string `json:"llm_model_name,omitempty"`
@@ -39,6 +42,9 @@ func (s *Server) loadRuntimeSettings(includeSecrets bool) model.RuntimeSettings 
 		if json.Unmarshal([]byte(raw), &saved) == nil {
 			if saved.OcrPrompt != nil {
 				rt.OcrPrompt = *saved.OcrPrompt
+			}
+			if saved.AnalyzeRubricPrompt != nil {
+				rt.AnalyzeRubricPrompt = *saved.AnalyzeRubricPrompt
 			}
 			if saved.LLMAPIBaseURL != nil {
 				rt.LLMAPIBaseURL = *saved.LLMAPIBaseURL
@@ -104,10 +110,11 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	if req.OcrPrompt != nil {
 		cur.OcrPrompt = strings.TrimSpace(*req.OcrPrompt)
 	}
+	if req.AnalyzeRubricPrompt != nil {
+		cur.AnalyzeRubricPrompt = strings.TrimSpace(*req.AnalyzeRubricPrompt)
+	}
 	if req.LLMModelName != nil {
-		if trimmed := strings.TrimSpace(*req.LLMModelName); trimmed != "" {
-			cur.LLMModelName = trimmed
-		}
+		cur.LLMModelName = strings.TrimSpace(*req.LLMModelName)
 	}
 	if req.ImageLosslessSlimEnabled != nil {
 		cur.ImageLosslessSlimEnabled = *req.ImageLosslessSlimEnabled
@@ -115,6 +122,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 
 	toStore := map[string]any{
 		"ocr_prompt":                    cur.OcrPrompt,
+		"analyze_rubric_prompt":         cur.AnalyzeRubricPrompt,
 		"llm_api_base_url":              cur.LLMAPIBaseURL,
 		"llm_api_key":                   cur.LLMAPIKey,
 		"llm_model_name":                cur.LLMModelName,
@@ -138,12 +146,44 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	applog.Info("settings", "已保存引擎配置", "endpoint="+cur.LLMAPIBaseURL+" model="+cur.LLMModelName)
 	writeJSON(w, http.StatusOK, s.loadRuntimeSettings(false))
 }
 
+// applyProbeOverrides allows POST /api/settings/test-ocr and test-llm to test
+// unsaved form inputs immediately, while staying backward-compatible with empty bodies.
+func (s *Server) applyProbeOverrides(r *http.Request, base model.RuntimeSettings) (model.RuntimeSettings, error) {
+	if r == nil || r.Body == nil {
+		return base, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 64*1024))
+	if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
+		return base, nil
+	}
+	var req storedEngineConfig
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return base, err
+	}
+	if req.LLMAPIBaseURL != nil && strings.TrimSpace(*req.LLMAPIBaseURL) != "" {
+		base.LLMAPIBaseURL = strings.TrimSpace(*req.LLMAPIBaseURL)
+	}
+	if req.LLMAPIKey != nil && !security.IsMaskedPlaceholder(*req.LLMAPIKey) {
+		base.LLMAPIKey = strings.TrimSpace(*req.LLMAPIKey)
+	}
+	if req.LLMModelName != nil {
+		base.LLMModelName = strings.TrimSpace(*req.LLMModelName)
+	}
+	return base, nil
+}
+
 func (s *Server) handleTestOCR(w http.ResponseWriter, r *http.Request) {
-	rt := s.loadRuntimeSettings(true)
+	rt, err := s.applyProbeOverrides(r, s.loadRuntimeSettings(true))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "请求参数解析失败")
+		return
+	}
 	if _, err := security.ValidateOutboundURL(rt.LLMAPIBaseURL, "OCR 服务地址"); err != nil {
+		applog.Warn("ocr", "OCR 连通性测试地址校验失败", err.Error())
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -152,9 +192,31 @@ func (s *Server) handleTestOCR(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleTestLLM(w http.ResponseWriter, r *http.Request) {
+// handleAIStatus probes the saved AI (LLM/OCR) service for any authenticated user
+// so the frontend can check connectivity on startup and gate AI-only actions when unreachable.
+func (s *Server) handleAIStatus(w http.ResponseWriter, r *http.Request) {
 	rt := s.loadRuntimeSettings(true)
 	if _, err := security.ValidateOutboundURL(rt.LLMAPIBaseURL, "大模型服务地址"); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       false,
+			"endpoint": rt.LLMAPIBaseURL,
+			"detail":   err.Error(),
+		})
+		return
+	}
+	client := service.BuildLLMClientFromSettings(s.cfg, &rt)
+	res := client.HealthCheck(r.Context())
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleTestLLM(w http.ResponseWriter, r *http.Request) {
+	rt, err := s.applyProbeOverrides(r, s.loadRuntimeSettings(true))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "请求参数解析失败")
+		return
+	}
+	if _, err := security.ValidateOutboundURL(rt.LLMAPIBaseURL, "大模型服务地址"); err != nil {
+		applog.Warn("llm", "大模型连通性测试地址校验失败", err.Error())
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}

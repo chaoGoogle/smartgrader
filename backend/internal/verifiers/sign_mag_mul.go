@@ -62,6 +62,8 @@ type SignMagMulStepDiff struct {
 	StudentShiftedQ    string      `json:"student_shifted_q"`
 	Status             FieldStatus `json:"status"`
 	MismatchIndices    []int       `json:"mismatch_indices"`
+	WeightPoints       float64     `json:"weight_points"`
+	EarnedPoints       float64     `json:"earned_points"`
 	DeductedPoints     float64     `json:"deducted_points"`
 	Note               string      `json:"note"`
 }
@@ -83,8 +85,8 @@ type SignMagMulReport struct {
 	ExpectedSignBit          string               `json:"expected_sign_bit"`
 	ExpectedProduct          string               `json:"expected_product"`
 	StepDiffs                []SignMagMulStepDiff `json:"step_diffs"`
-	SignCheck                FieldCheckResult     `json:"sign_check"`
-	ProductCheck             FieldCheckResult     `json:"product_check"`
+	SignCheck                WeightedFieldCheck   `json:"sign_check"`
+	ProductCheck             WeightedFieldCheck   `json:"product_check"`
 }
 
 func normSignMagOp(raw *string) string {
@@ -166,7 +168,19 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 	independentErrors := 0
 	carryExemptions := 0
 	ocrUncertain := 0
-	const perStepDeduct = 4.0
+
+	nominals := make([]float64, 0, n+2)
+	for i := 0; i < n; i++ {
+		nominals = append(nominals, 4.0)
+	}
+	nominals = append(nominals, 2.0, 4.0)
+	scaledWeights := scaleWeights(nominals, req.MaxScore)
+	stepWeight := 0.0
+	if n > 0 {
+		stepWeight = scaledWeights[0]
+	}
+	signWeight := scaledWeights[n]
+	prodWeight := scaledWeights[n+1]
 
 	for stepIdx := 1; stepIdx <= n; stepIdx++ {
 		stdBit := stdQ[len(stdQ)-1:]
@@ -211,6 +225,8 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 					ExpectedDropped:  stdDrop,
 					Status:           StatusOCRUncertain,
 					MismatchIndices:  []int{},
+					WeightPoints:     stepWeight,
+					EarnedPoints:     stepWeight,
 					DeductedPoints:   0,
 					Note:             fmt.Sprintf("第 %d 轮 OCR 未识别到，不扣分，请人工确认", stepIdx),
 				})
@@ -229,7 +245,9 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 				ExpectedDropped:  stdDrop,
 				Status:           StatusMissing,
 				MismatchIndices:  []int{},
-				DeductedPoints:   perStepDeduct,
+				WeightPoints:     stepWeight,
+				EarnedPoints:     0.0,
+				DeductedPoints:   stepWeight,
 				Note:             fmt.Sprintf("第 %d 轮作答缺失", stepIdx),
 			})
 			stdP, stdQ = stdNextP, stdNextQ
@@ -283,6 +301,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 
 		var (
 			status     FieldStatus
+			earned     float64
 			deduct     float64
 			mismatches []int
 			note       string
@@ -290,19 +309,22 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 
 		if diffStdP.IsExactMatch && qMatchesStd && opOK && auxStdOK {
 			status = StatusExactMatch
+			earned = stepWeight
 			deduct = 0.0
 			mismatches = []int{}
 			note = "本轮加法与右移完全准确"
 		} else if req.AllowCarryOverTolerance && coNextP != stdNextP && diffCoP.IsExactMatch && qMatchesCo && opOK && auxCoOK {
 			status = StatusCarryOverExempt
 			carryExemptions++
+			earned = stepWeight
 			deduct = 0.0
 			mismatches = []int{}
 			note = fmt.Sprintf("按前轮错值连带推演一致（%s | %s），连带免扣", coNextP, coNextQ)
 		} else {
 			status = StatusIndependentError
 			independentErrors++
-			deduct = perStepDeduct
+			earned = 0.0
+			deduct = stepWeight
 			mismatches = diffStdP.MismatchIndices
 			if diffStdP.IsExactMatch && qMatchesStd && opOK {
 				note = fmt.Sprintf("第 %d 轮加后部分积/丢失位与标准不符（应为 %s / %s）", stepIdx, stdSum, stdDrop)
@@ -337,6 +359,8 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 			StudentShiftedQ:    stuQNorm,
 			Status:             status,
 			MismatchIndices:    mismatches,
+			WeightPoints:       stepWeight,
+			EarnedPoints:       earned,
 			DeductedPoints:     deduct,
 			Note:               note,
 		})
@@ -357,30 +381,38 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 	// Sign bit XOR check.
 	expSign := strconv.Itoa(sx ^ sy)
 	var (
-		signCheck  FieldCheckResult
+		signCheck  WeightedFieldCheck
 		signDeduct float64
 	)
 	if req.FinalSignBit == nil {
 		if assumeOCRUncertain {
 			ocrUncertain++
-			signCheck = FieldCheckResult{
-				FieldName:        "final_sign_bit",
-				Status:           StatusOCRUncertain,
-				ExpectedStandard: strPtr(expSign),
-				Deducted:         false,
-				Message:          fmt.Sprintf("符号位 OCR 未识别到（应为 %s），不扣分，请人工确认", expSign),
+			signCheck = WeightedFieldCheck{
+				FieldCheckResult: FieldCheckResult{
+					FieldName:        "final_sign_bit",
+					Status:           StatusOCRUncertain,
+					ExpectedStandard: strPtr(expSign),
+					Deducted:         false,
+					Message:          fmt.Sprintf("符号位 OCR 未识别到（应为 %s），不扣分，请人工确认", expSign),
+				},
+				WeightPoints: signWeight,
+				EarnedPoints: signWeight,
 			}
 			signDeduct = 0.0
 		} else {
-			signCheck = FieldCheckResult{
-				FieldName:        "final_sign_bit",
-				Status:           StatusMissing,
-				ExpectedStandard: strPtr(expSign),
-				Deducted:         true,
-				Message:          fmt.Sprintf("未写符号位异或结果（应为 %s）", expSign),
+			signCheck = WeightedFieldCheck{
+				FieldCheckResult: FieldCheckResult{
+					FieldName:        "final_sign_bit",
+					Status:           StatusMissing,
+					ExpectedStandard: strPtr(expSign),
+					Deducted:         true,
+					Message:          fmt.Sprintf("未写符号位异或结果（应为 %s）", expSign),
+				},
+				WeightPoints: signWeight,
+				EarnedPoints: 0.0,
 			}
 			independentErrors++
-			signDeduct = 2.0
+			signDeduct = signWeight
 		}
 	} else {
 		stuSign, err := NormalizeBits(*req.FinalSignBit)
@@ -388,26 +420,34 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 			return nil, err
 		}
 		if stuSign == expSign {
-			signCheck = FieldCheckResult{
-				FieldName:        "final_sign_bit",
-				Status:           StatusExactMatch,
-				ExpectedStandard: strPtr(expSign),
-				Actual:           strPtr(expSign),
-				Deducted:         false,
-				Message:          "符号位异或正确",
+			signCheck = WeightedFieldCheck{
+				FieldCheckResult: FieldCheckResult{
+					FieldName:        "final_sign_bit",
+					Status:           StatusExactMatch,
+					ExpectedStandard: strPtr(expSign),
+					Actual:           strPtr(expSign),
+					Deducted:         false,
+					Message:          "符号位异或正确",
+				},
+				WeightPoints: signWeight,
+				EarnedPoints: signWeight,
 			}
 			signDeduct = 0.0
 		} else {
-			signCheck = FieldCheckResult{
-				FieldName:        "final_sign_bit",
-				Status:           StatusIndependentError,
-				ExpectedStandard: strPtr(expSign),
-				Actual:           strPtr(*req.FinalSignBit),
-				Deducted:         true,
-				Message:          fmt.Sprintf("符号位错误，应为 %s", expSign),
+			signCheck = WeightedFieldCheck{
+				FieldCheckResult: FieldCheckResult{
+					FieldName:        "final_sign_bit",
+					Status:           StatusIndependentError,
+					ExpectedStandard: strPtr(expSign),
+					Actual:           strPtr(*req.FinalSignBit),
+					Deducted:         true,
+					Message:          fmt.Sprintf("符号位错误，应为 %s", expSign),
+				},
+				WeightPoints: signWeight,
+				EarnedPoints: 0.0,
 			}
 			independentErrors++
-			signDeduct = 2.0
+			signDeduct = signWeight
 		}
 	}
 
@@ -422,30 +462,38 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 	coProdStr := fmt.Sprintf("%s0.%s", signChar, coMag)
 
 	var (
-		productCheck FieldCheckResult
+		productCheck WeightedFieldCheck
 		prodDeduct   float64
 	)
 	if req.FinalProduct == nil || strings.TrimSpace(*req.FinalProduct) == "" {
 		if assumeOCRUncertain {
 			ocrUncertain++
-			productCheck = FieldCheckResult{
-				FieldName:        "final_product",
-				Status:           StatusOCRUncertain,
-				ExpectedStandard: strPtr(expProdStr),
-				Deducted:         false,
-				Message:          fmt.Sprintf("最终乘积 OCR 未识别到（标准答案 %s），不扣分，请人工确认", expProdStr),
+			productCheck = WeightedFieldCheck{
+				FieldCheckResult: FieldCheckResult{
+					FieldName:        "final_product",
+					Status:           StatusOCRUncertain,
+					ExpectedStandard: strPtr(expProdStr),
+					Deducted:         false,
+					Message:          fmt.Sprintf("最终乘积 OCR 未识别到（标准答案 %s），不扣分，请人工确认", expProdStr),
+				},
+				WeightPoints: prodWeight,
+				EarnedPoints: prodWeight,
 			}
 			prodDeduct = 0.0
 		} else {
-			productCheck = FieldCheckResult{
-				FieldName:        "final_product",
-				Status:           StatusMissing,
-				ExpectedStandard: strPtr(expProdStr),
-				Deducted:         true,
-				Message:          fmt.Sprintf("未给出最终乘积（标准答案 %s）", expProdStr),
+			productCheck = WeightedFieldCheck{
+				FieldCheckResult: FieldCheckResult{
+					FieldName:        "final_product",
+					Status:           StatusMissing,
+					ExpectedStandard: strPtr(expProdStr),
+					Deducted:         true,
+					Message:          fmt.Sprintf("未给出最终乘积（标准答案 %s）", expProdStr),
+				},
+				WeightPoints: prodWeight,
+				EarnedPoints: 0.0,
 			}
 			independentErrors++
-			prodDeduct = 4.0
+			prodDeduct = prodWeight
 		}
 	} else {
 		stuSB, stuMag, err := normProductBits(*req.FinalProduct)
@@ -453,13 +501,17 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 			return nil, err
 		}
 		if stuSB == expSign && stuMag == stdMag {
-			productCheck = FieldCheckResult{
-				FieldName:        "final_product",
-				Status:           StatusExactMatch,
-				ExpectedStandard: strPtr(expProdStr),
-				Actual:           strPtr(*req.FinalProduct),
-				Deducted:         false,
-				Message:          "最终乘积完全准确",
+			productCheck = WeightedFieldCheck{
+				FieldCheckResult: FieldCheckResult{
+					FieldName:        "final_product",
+					Status:           StatusExactMatch,
+					ExpectedStandard: strPtr(expProdStr),
+					Actual:           strPtr(*req.FinalProduct),
+					Deducted:         false,
+					Message:          "最终乘积完全准确",
+				},
+				WeightPoints: prodWeight,
+				EarnedPoints: prodWeight,
 			}
 			prodDeduct = 0.0
 		} else if req.AllowCarryOverTolerance && stuSB == expSign && stuMag == coMag && coMag != stdMag {
@@ -467,41 +519,55 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 			if err != nil {
 				return nil, err
 			}
-			productCheck = FieldCheckResult{
-				FieldName:         "final_product",
-				Status:            StatusCarryOverExempt,
-				ExpectedStandard:  strPtr(expProdStr),
-				ExpectedCarryOver: strPtr(coProdStr),
-				Actual:            strPtr(*req.FinalProduct),
-				BitDiff:           &bd,
-				Deducted:          false,
-				Message:           fmt.Sprintf("最终结果受前轮偏差连带影响（%s vs 标准 %s），扣减结果偏差分", *req.FinalProduct, expProdStr),
+			productCheck = WeightedFieldCheck{
+				FieldCheckResult: FieldCheckResult{
+					FieldName:         "final_product",
+					Status:            StatusIndependentError,
+					ExpectedStandard:  strPtr(expProdStr),
+					ExpectedCarryOver: strPtr(coProdStr),
+					Actual:            strPtr(*req.FinalProduct),
+					BitDiff:           &bd,
+					Deducted:          true,
+					Message:           fmt.Sprintf("最终乘积受前轮偏差影响（%s vs 标准 %s），结果分未计入", *req.FinalProduct, expProdStr),
+				},
+				WeightPoints: prodWeight,
+				EarnedPoints: 0.0,
 			}
-			prodDeduct = 4.0
+			prodDeduct = prodWeight
 		} else {
 			bd, err := DiffBits(stdMag, stuMag)
 			if err != nil {
 				return nil, err
 			}
-			productCheck = FieldCheckResult{
-				FieldName:        "final_product",
-				Status:           StatusIndependentError,
-				ExpectedStandard: strPtr(expProdStr),
-				Actual:           strPtr(*req.FinalProduct),
-				BitDiff:          &bd,
-				Deducted:         true,
-				Message:          fmt.Sprintf("最终乘积错误，标准答案应为 %s", expProdStr),
+			productCheck = WeightedFieldCheck{
+				FieldCheckResult: FieldCheckResult{
+					FieldName:        "final_product",
+					Status:           StatusIndependentError,
+					ExpectedStandard: strPtr(expProdStr),
+					Actual:           strPtr(*req.FinalProduct),
+					BitDiff:          &bd,
+					Deducted:         true,
+					Message:          fmt.Sprintf("最终乘积错误，标准答案应为 %s", expProdStr),
+				},
+				WeightPoints: prodWeight,
+				EarnedPoints: 0.0,
 			}
 			independentErrors++
-			prodDeduct = 4.0
+			prodDeduct = prodWeight
 		}
 	}
 
-	totalDeduct := signDeduct + prodDeduct
+	_ = signDeduct
+	totalEarned := signCheck.EarnedPoints + productCheck.EarnedPoints
 	for _, d := range stepDiffs {
-		totalDeduct += d.DeductedPoints
+		totalEarned += d.EarnedPoints
 	}
-	suggested := math.Max(0.0, round1(req.MaxScore-totalDeduct))
+	suggested := math.Max(0.0, round1(totalEarned))
+	if req.MaxScore > 0 {
+		suggested = math.Min(round1(req.MaxScore), suggested)
+	} else {
+		suggested = 0.0
+	}
 	passed := independentErrors == 0 && prodDeduct == 0
 	attentionReason := ""
 	if !passed {

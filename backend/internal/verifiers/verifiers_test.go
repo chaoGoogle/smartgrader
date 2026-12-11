@@ -74,9 +74,16 @@ func TestSignMagMulExactAndCarryOverAndError(t *testing.T) {
 	if res2["total_carry_over_exemptions"].(float64) != 2 {
 		t.Fatalf("expected 2 carry-over exemptions, got %v", res2["total_carry_over_exemptions"])
 	}
-	// 30 - 4 (step 2) - 4 (final product carry-over deduction) = 22
-	if res2["total_score"].(float64) != 22.0 {
-		t.Fatalf("expected total_score=22.0, got %v", res2["total_score"])
+	// 30 - 5.5 (step 2) - 5.3 (final product affected by carry-over) = 19.2
+	if res2["total_score"].(float64) != 19.2 {
+		t.Fatalf("expected total_score=19.2, got %v", res2["total_score"])
+	}
+	prodCheck := res2["product_check"].(map[string]any)
+	if prodCheck["status"] != string(StatusIndependentError) || prodCheck["deducted"] != true {
+		t.Fatalf("expected product_check independent_error & deducted=true, got %+v", prodCheck)
+	}
+	if prodCheck["weight_points"].(float64) != 5.3 || prodCheck["earned_points"].(float64) != 0 {
+		t.Fatalf("expected product_check weight=5.3 earned=0, got %+v", prodCheck)
 	}
 	if res2["needs_attention"] != true {
 		t.Fatal("expected needs_attention=true")
@@ -225,8 +232,8 @@ func TestSignMagMulOCRLostStepDoesNotZero(t *testing.T) {
 	if err != nil {
 		t.Fatalf("strict verify error: %v", err)
 	}
-	if strict["suggested_score"].(float64) != 26.0 {
-		t.Fatalf("strict missing step should deduct 4, got %v", strict["suggested_score"])
+	if strict["suggested_score"].(float64) != 24.5 {
+		t.Fatalf("strict missing step should deduct 5.5, got %v", strict["suggested_score"])
 	}
 
 	params := cloneParams(base)
@@ -252,4 +259,87 @@ func cloneParams(src map[string]any) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+func TestVerifiersScaledWeightsAndZeroFloor(t *testing.T) {
+	// 1. Cache Direct Map: DiagramAsScoringPoint=false, all wrong => 0.0 (not 5.0!), scaled weights sum to MaxScore
+	cacheAllWrong, err := Verify("cache_direct_map", map[string]any{
+		"diagram_as_scoring_point": false,
+		"max_score":                25.0,
+		"student_tag_bits":         1,
+		"student_index_bits":       1,
+		"student_offset_bits":      1,
+		"student_tag_entry_bits":   1,
+		"student_total_capacity":   "1位",
+	})
+	if err != nil {
+		t.Fatalf("cache all wrong error: %v", err)
+	}
+	if cacheAllWrong["total_score"].(float64) != 0.0 {
+		t.Fatalf("cache all wrong with DiagramAsScoringPoint=false must be 0.0, got %v", cacheAllWrong["total_score"])
+	}
+	// Custom MaxScore = 20.0, all right => 20.0
+	cacheScaledRight, err := Verify("cache_direct_map", map[string]any{
+		"diagram_as_scoring_point": false,
+		"max_score":                20.0,
+		"student_tag_bits":         18,
+		"student_index_bits":       10,
+		"student_offset_bits":      4,
+		"student_tag_entry_bits":   20,
+		"student_total_capacity":   "18.5KB",
+	})
+	if err != nil {
+		t.Fatalf("cache scaled right error: %v", err)
+	}
+	if cacheScaledRight["total_score"].(float64) != 20.0 {
+		t.Fatalf("cache scaled right must be 20.0, got %v", cacheScaledRight["total_score"])
+	}
+
+	// 2. SignMagMul: all missing => 0.0 even when MaxScore=40.0
+	smAllWrong, err := Verify("sign_mag_mul", map[string]any{
+		"x":         "+0.1101",
+		"y":         "+0.1011",
+		"max_score": 40.0,
+	})
+	if err != nil {
+		t.Fatalf("sign_mag_mul all wrong error: %v", err)
+	}
+	if smAllWrong["total_score"].(float64) != 0.0 {
+		t.Fatalf("sign_mag_mul all wrong must be 0.0, got %v", smAllWrong["total_score"])
+	}
+
+	// 3. BoothMul: all missing => 0.0, scaled weight_points sum to MaxScore=20.0
+	boothAllWrong, err := Verify("booth_mul", map[string]any{
+		"x":         "-0.1101",
+		"y":         "+0.1011",
+		"max_score": 20.0,
+	})
+	if err != nil {
+		t.Fatalf("booth_mul all wrong error: %v", err)
+	}
+	if boothAllWrong["total_score"].(float64) != 0.0 {
+		t.Fatalf("booth_mul all wrong must be 0.0, got %v", boothAllWrong["total_score"])
+	}
+	bDiffs := boothAllWrong["step_diffs"].([]any)
+	bSum := 0.0
+	for _, sd := range bDiffs {
+		bSum += sd.(map[string]any)["weight_points"].(float64)
+	}
+	if bSum != 20.0 {
+		t.Fatalf("booth_mul weight_points sum = %v, want 20.0", bSum)
+	}
+
+	// 4. RestoringDiv: all missing => 0.0 (not 25.0!)
+	divAllWrong, err := Verify("restoring_div", map[string]any{
+		"x":         "+0.1011",
+		"y":         "+0.1101",
+		"mode":      "non_restoring",
+		"max_score": 25.0,
+	})
+	if err != nil {
+		t.Fatalf("restoring_div all wrong error: %v", err)
+	}
+	if divAllWrong["total_score"].(float64) != 0.0 {
+		t.Fatalf("restoring_div all missing must be 0.0, got %v", divAllWrong["total_score"])
+	}
 }

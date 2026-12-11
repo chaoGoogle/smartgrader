@@ -97,12 +97,18 @@ func DecodeAccessToken(tokenStr, secret string) (int64, string, error) {
 
 // SetSessionCookie writes the HttpOnly SameSite=Lax session cookie onto w.
 func SetSessionCookie(w http.ResponseWriter, token string, maxAgeSec int) {
+	SetSessionCookieWithOptions(w, token, maxAgeSec, false)
+}
+
+// SetSessionCookieWithOptions writes the HttpOnly SameSite=Lax session cookie with configurable Secure flag.
+func SetSessionCookieWithOptions(w http.ResponseWriter, token string, maxAgeSec int, secure bool) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     CookieName,
 		Value:    token,
 		Path:     "/",
 		MaxAge:   maxAgeSec,
 		HttpOnly: true,
+		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,
 	})
 }

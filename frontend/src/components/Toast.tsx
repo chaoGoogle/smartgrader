@@ -5,6 +5,7 @@
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { GlassCard } from './liquid-glass';
 
 export type ToastKind = 'success' | 'error' | 'info';
 
@@ -17,9 +18,9 @@ export interface ToastItem {
 }
 
 const ICON_COLORS: Record<ToastKind, string> = {
-  success: 'text-[#67c23a]',
-  error: 'text-[#f56c6c]',
-  info: 'text-[#909399]',
+  success: 'text-emerald-700',
+  error: 'text-rose-700',
+  info: 'text-slate-600',
 };
 
 const MAX_VISIBLE = 4;
@@ -76,16 +77,18 @@ export function ToastViewport({ toasts }: ToastViewportProps): React.ReactPortal
       className="pointer-events-none fixed inset-x-0 top-5 z-50 flex flex-col items-center gap-3 px-4"
     >
       {toasts.map((t) => (
-        <div
+        <GlassCard
           key={t.id}
+          blur={4}
+          tint={0.86}
           role={t.kind === 'error' ? 'alert' : 'status'}
-          className={`pointer-events-none flex min-w-[112px] max-w-[480px] items-center justify-center gap-2 rounded border border-slate-200 bg-white px-4 py-2.5 text-sm text-slate-700 shadow-lg ${
+          className={`pointer-events-none flex min-w-[128px] max-w-[480px] items-center justify-center gap-2 !rounded-full px-5 py-2.5 text-sm font-medium text-slate-900 ${
             t.leaving ? 'toast-leave' : 'toast-enter'
           }`}
         >
           <ToastIcon kind={t.kind} />
           <span className="min-w-0 break-words">{t.message}</span>
-        </div>
+        </GlassCard>
       ))}
     </div>,
     document.body,

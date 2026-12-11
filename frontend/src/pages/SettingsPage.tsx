@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
-import { Alert, Button, Card, Input, Select, Switch, Tag } from 'antd';
-import type { RuntimeSettings, TeacherProfile } from '../api/client';
+import { Alert, Card, Input, Select, Tag } from 'antd';
+import type { ConnectionProbe, ProbeOverridePayload, RuntimeSettings, TeacherProfile } from '../api/client';
+import { GlassButton } from '../components/liquid-glass';
+import { Switch } from '../components/liquid-glass/controls/Switch';
 
 interface SettingsPageProps {
   runtimeSettings: RuntimeSettings | null;
@@ -8,8 +10,12 @@ interface SettingsPageProps {
   busy: boolean;
   onChangeSettings: (next: RuntimeSettings) => void;
   onSaveSettings: (newLlmKey: string) => Promise<boolean>;
-  onTestOcr: () => Promise<void>;
-  onTestLlm: () => Promise<string[]>;
+  onTestOcr: (override?: ProbeOverridePayload) => Promise<ConnectionProbe | null>;
+  onTestLlm: (override?: ProbeOverridePayload) => Promise<ConnectionProbe | null>;
+  onOpenLogs?: () => void;
+  startupAnimEnabled?: boolean;
+  onToggleStartupAnim?: (enabled: boolean) => void;
+  onPreviewStartupAnim?: () => void;
 }
 
 export function SettingsPage({
@@ -20,17 +26,22 @@ export function SettingsPage({
   onSaveSettings,
   onTestOcr,
   onTestLlm,
+  onOpenLogs,
+  startupAnimEnabled = true,
+  onToggleStartupAnim,
+  onPreviewStartupAnim,
 }: SettingsPageProps): React.ReactElement {
   const [newLlmKey, setNewLlmKey] = useState('');
   // 连通性探测只锁当前按钮，不动全局 busy，避免整页表单禁用/恢复造成的闪烁。
   const [testing, setTesting] = useState<'ocr' | 'llm' | null>(null);
   // 探测成功后后端会返回已加载模型列表，供「模型名称」下拉选择。
   const [modelOptions, setModelOptions] = useState<string[]>([]);
+  const [lastProbe, setLastProbe] = useState<{ target: 'ocr' | 'llm'; result: ConnectionProbe } | null>(null);
 
   if (!runtimeSettings) {
     return (
-      <Card bordered style={{ borderRadius: 14 }}>
-        <div className="p-6 text-center text-sm text-slate-500">正在加载引擎配置…</div>
+      <Card>
+        <div className="p-6 text-center text-sm text-slate-600">正在加载引擎配置…</div>
       </Card>
     );
   }
@@ -38,11 +49,23 @@ export function SettingsPage({
   const isAdmin = currentUser.role === 'admin';
   const disabled = !isAdmin || busy;
 
+  const buildProbeOverride = (): ProbeOverridePayload => ({
+    llm_api_base_url: runtimeSettings.llm_api_base_url,
+    llm_model_name: runtimeSettings.llm_model_name,
+    ...(newLlmKey.trim() ? { llm_api_key: newLlmKey.trim() } : {}),
+  });
+
   const handleTestOcrClick = async () => {
     if (!isAdmin || testing) return;
     setTesting('ocr');
     try {
-      await onTestOcr();
+      const probe = await onTestOcr(buildProbeOverride());
+      if (probe) {
+        setLastProbe({ target: 'ocr', result: probe });
+        if (probe.models && probe.models.length > 0) {
+          setModelOptions(probe.models);
+        }
+      }
     } finally {
       setTesting(null);
     }
@@ -52,7 +75,15 @@ export function SettingsPage({
     if (!isAdmin || testing) return;
     setTesting('llm');
     try {
-      setModelOptions(await onTestLlm());
+      const probe = await onTestLlm(buildProbeOverride());
+      if (probe) {
+        setLastProbe({ target: 'llm', result: probe });
+        const models = probe.models ?? [];
+        setModelOptions(models);
+        if (!runtimeSettings.llm_model_name.trim() && models.length > 0) {
+          onChangeSettings({ ...runtimeSettings, llm_model_name: models[0] });
+        }
+      }
     } finally {
       setTesting(null);
     }
@@ -72,20 +103,77 @@ export function SettingsPage({
         <Alert
           type="warning"
           showIcon
+          className="!rounded-2xl"
           message="当前为普通教师只读视图：仅系统管理员可修改全局 OCR 与大模型服务配置。"
+        />
+      )}
+
+      {lastProbe && (
+        <Alert
+          type={
+            !lastProbe.result.ok
+              ? 'error'
+              : lastProbe.result.model_matched === false || (lastProbe.result.models && lastProbe.result.models.length === 0)
+                ? 'warning'
+                : 'success'
+          }
+          showIcon
+          closable
+          onClose={() => setLastProbe(null)}
+          className="!rounded-2xl"
+          message={
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium">
+                {lastProbe.target === 'ocr' ? 'OCR 连通性诊断' : '大模型连通性诊断'}：
+                {lastProbe.result.ok ? '已连通' : '连接失败'}
+                {typeof lastProbe.result.latency_ms === 'number' ? `（${lastProbe.result.latency_ms}ms）` : ''}
+              </span>
+              {onOpenLogs && (
+                <GlassButton size="sm" onClick={onOpenLogs}>
+                  查看运行日志
+                </GlassButton>
+              )}
+            </div>
+          }
+          description={
+            <div className="space-y-1 text-xs">
+              <div>{lastProbe.result.detail}</div>
+              {lastProbe.result.endpoint && (
+                <div className="font-mono text-slate-600">探测地址：{lastProbe.result.endpoint}</div>
+              )}
+              {lastProbe.result.models && lastProbe.result.models.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1 pt-1">
+                  <span className="text-slate-600">检测到模型：</span>
+                  {lastProbe.result.models.slice(0, 8).map((m) => (
+                    <Tag
+                      key={m}
+                      color={m === runtimeSettings.llm_model_name ? 'indigo' : 'default'}
+                      className="cursor-pointer !rounded-lg"
+                      onClick={() => isAdmin && onChangeSettings({ ...runtimeSettings, llm_model_name: m })}
+                    >
+                      {m}
+                    </Tag>
+                  ))}
+                </div>
+              )}
+            </div>
+          }
         />
       )}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {/* Card 1: OCR 转写服务 */}
         <Card
-          bordered
-          style={{ borderRadius: 14 }}
+          variant="outlined"
           title="OCR 转写服务"
           extra={
-            <Button loading={testing === 'ocr'} disabled={!isAdmin || testing !== null} onClick={() => void handleTestOcrClick()}>
-              测试 OCR 连通性
-            </Button>
+            <GlassButton
+              size="sm"
+              disabled={!isAdmin || testing !== null}
+              onClick={() => void handleTestOcrClick()}
+            >
+              {testing === 'ocr' ? '测试中…' : '测试 OCR 连通性'}
+            </GlassButton>
           }
         >
           <div className="space-y-4">
@@ -101,7 +189,7 @@ export function SettingsPage({
                 onChange={(e) => onChangeSettings({ ...runtimeSettings, ocr_prompt: e.target.value })}
                 placeholder="例如：你是一个高精度的中文手写与印刷体 OCR 转写引擎……"
               />
-              <p className="mt-1 text-xs text-slate-500">
+              <p className="mt-1 text-xs text-slate-600">
                 OCR 直连下方大模型的多模态端点与 Key；此处提示词覆盖内置转写系统提示词。
               </p>
             </div>
@@ -110,13 +198,16 @@ export function SettingsPage({
 
         {/* Card 2: 语义大模型（LLM） */}
         <Card
-          bordered
-          style={{ borderRadius: 14 }}
+          variant="outlined"
           title="语义大模型（LLM）"
           extra={
-            <Button loading={testing === 'llm'} disabled={!isAdmin || testing !== null} onClick={() => void handleTestLlmClick()}>
-              测试大模型连通性
-            </Button>
+            <GlassButton
+              size="sm"
+              disabled={!isAdmin || testing !== null}
+              onClick={() => void handleTestLlmClick()}
+            >
+              {testing === 'llm' ? '测试中…' : '测试大模型连通性'}
+            </GlassButton>
           }
         >
           <div className="space-y-4">
@@ -131,9 +222,12 @@ export function SettingsPage({
                 onChange={(e) =>
                   onChangeSettings({ ...runtimeSettings, llm_api_base_url: e.target.value })
                 }
-                placeholder="https://api.openai.com/v1"
+                placeholder="http://127.0.0.1:1234/v1"
                 className="font-mono"
               />
+              <p className="mt-1 text-xs text-slate-600">
+                本地 LM Studio 推荐使用 <code className="rounded bg-slate-100 px-1">http://127.0.0.1:1234/v1</code>（系统会自动绕过代理并兼容省略 /v1 的地址）。
+              </p>
             </div>
 
             <div>
@@ -167,7 +261,7 @@ export function SettingsPage({
                   className="font-mono"
                 />
               )}
-              <p className="mt-1 text-xs text-slate-500">
+              <p className="mt-1 text-xs text-slate-600">
                 {modelOptions.length > 0
                   ? `已从服务读取到 ${modelOptions.length} 个模型，可直接下拉选择`
                   : '点击上方「测试大模型连通性」后可下拉选择服务已加载的模型'}
@@ -192,24 +286,75 @@ export function SettingsPage({
               />
             </div>
 
+            <div>
+              <label htmlFor="analyze-rubric-prompt" className="mb-1 block text-sm font-medium text-slate-700">
+                AI 分析采分点提示词（留空用内置默认）
+              </label>
+              <Input.TextArea
+                id="analyze-rubric-prompt"
+                disabled={disabled}
+                rows={4}
+                value={runtimeSettings.analyze_rubric_prompt ?? ''}
+                onChange={(e) =>
+                  onChangeSettings({ ...runtimeSettings, analyze_rubric_prompt: e.target.value })
+                }
+                placeholder="例如：你是计算机组成原理阅卷专家，请根据题干、标准答案与参考图拆解采分核查清单……"
+              />
+              <p className="mt-1 text-xs text-slate-600">
+                填写非空自定义内容时，将完整替换内置的「AI 分析采分点」系统提示词；留空则回退系统内置提示词。
+              </p>
+            </div>
+
           </div>
         </Card>
       </div>
 
       <div className="flex justify-end">
-        <Button type="primary" size="large" loading={busy} disabled={!isAdmin} onClick={() => void handleSave()}>
-          保存配置
-        </Button>
+        <GlassButton
+          material="tinted"
+          size="lg"
+          className="bg-[#3291ff] text-white"
+          disabled={!isAdmin || busy}
+          onClick={() => void handleSave()}
+        >
+          {busy ? '保存中…' : '保存配置'}
+        </GlassButton>
       </div>
+
+      {/* 界面体验与启动动画设置（所有教师均可自定义开关） */}
+      <Card variant="outlined" title="界面体验与启动动画">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="min-w-0">
+            <div className="text-sm font-semibold text-slate-900">
+              开启「Welcome」启动动画
+            </div>
+            <p className="mt-1 text-xs text-slate-600">
+              每次打开系统时播放默认 Welcome 手写与四芒星穿梭开场动画，按 Esc 或双击可立即跳过；关闭后下次启动直接进入工作台。
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            {onPreviewStartupAnim && (
+              <GlassButton size="sm" onClick={onPreviewStartupAnim}>
+                立即预览动画
+              </GlassButton>
+            )}
+            <Switch
+              size="sm"
+              label=""
+              checked={startupAnimEnabled}
+              onChange={(checked) => onToggleStartupAnim?.(checked)}
+            />
+          </div>
+        </div>
+      </Card>
 
       {/* 紧凑型内置确定性验算插件只读列表 */}
       <Card
-        bordered
-        style={{ borderRadius: 14 }}
+        variant="outlined"
         title={`内置 L2 确定性验算器 (${runtimeSettings.verifier_plugins.length})`}
       >
         {runtimeSettings.verifier_plugins.length === 0 ? (
-          <p className="text-sm text-slate-500">暂无已注册验算器</p>
+          <p className="text-sm text-slate-600">暂无已注册验算器</p>
         ) : (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {runtimeSettings.verifier_plugins.map((p) => (
@@ -219,7 +364,7 @@ export function SettingsPage({
               >
                 <div className="min-w-0 pr-2">
                   <div className="truncate text-sm font-medium text-slate-900">{p.name}</div>
-                  <div className="truncate font-mono text-xs text-slate-500">{p.plugin_id}</div>
+                  <div className="truncate font-mono text-xs text-slate-600">{p.plugin_id}</div>
                 </div>
                 <Tag color="success" className="shrink-0">
                   已启用

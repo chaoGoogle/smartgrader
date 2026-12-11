@@ -1,11 +1,18 @@
 import React, { useMemo, useState } from 'react';
-import { Button, Card, Checkbox, Empty, Input, Modal, Progress, Segmented, Select, Table, Tag, Upload } from 'antd';
+import { Button, Card, Empty, Input, Modal, Progress, Select, Table, Tag, Upload } from 'antd';
 import { InboxOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
-import { AssignmentDetail, GradeProgress, SubmissionDetail } from '../api/client';
+import {
+  AssignmentDetail,
+  GradeProgress,
+  SubmissionDetail,
+  UploadProgressState,
+} from '../api/client';
 import { EmptyState } from '../components/EmptyState';
+import { GlassButton, GlassTabs } from '../components/liquid-glass';
+import { Checkbox } from '../components/liquid-glass/controls/Checkbox';
 import { UploadLogItem } from '../types';
-import { parseRosterText } from '../utils/roster';
+import { matchStudentNoFromFilename, parseRosterText } from '../utils/roster';
 
 const IMAGE_EXT_RE = /\.(jpe?g|png|webp|bmp|gif|heic)$/i;
 
@@ -13,9 +20,11 @@ interface UploadPageProps {
   detail: AssignmentDetail | null;
   submissions: SubmissionDetail[];
   uploadLogs: UploadLogItem[];
-  uploadProgress: { current: number; total: number; percent: number } | null;
+  uploadProgress: UploadProgressState | null;
   gradingProgress: GradeProgress | null;
   busy: boolean;
+  aiAvailable?: boolean;
+  aiUnavailableReason?: string;
   onUploadHomework: (
     studentNo: string,
     studentName: string,
@@ -54,6 +63,8 @@ export function UploadPage({
   uploadProgress,
   gradingProgress,
   busy,
+  aiAvailable = true,
+  aiUnavailableReason = 'AI 服务未连通，请先在引擎设置检查连通性',
   onUploadHomework,
   onBatchUploadHomework,
   onSaveRoster,
@@ -152,8 +163,7 @@ export function UploadPage({
     setPending((prev) => {
       const next = [...prev];
       for (const f of files) {
-        const m = f.name.match(/(\d{3,})/);
-        const autoNo = m && studentIndex.has(m[1]) ? m[1] : '';
+        const autoNo = matchStudentNoFromFilename(f.name, studentIndex);
         next.push({
           key: `${f.name}-${f.size}-${f.lastModified}-${next.length}`,
           file: f,
@@ -255,24 +265,26 @@ export function UploadPage({
         <InboxOutlined className="text-indigo-500" />
       </p>
       <p className="text-base font-semibold text-slate-900">{tip}</p>
-      <p className="mt-1 text-sm text-slate-500">支持 JPG / PNG / WebP，上传前自动压缩</p>
+      <p className="mt-1 text-sm text-slate-600">支持 JPG / PNG / WebP，上传前自动压缩</p>
     </Upload.Dragger>
   );
 
   return (
     <div className="space-y-6">
       {/* 上传卡片：按学生上传 / 批量上传 */}
-      <Card bordered style={{ borderRadius: 14 }} bodyStyle={{ padding: 24 }}>
+      <Card styles={{ body: { padding: 24 } }}>
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <Segmented
+          <GlassTabs<UploadMode>
+            aria-label="上传模式"
+            size="md"
             value={uploadMode}
-            onChange={(v) => setUploadMode(v as UploadMode)}
+            onValueChange={setUploadMode}
             options={[
               { label: '按学生上传', value: 'single' },
               { label: '批量上传', value: 'batch' },
             ]}
           />
-          <span className="text-xs text-slate-500">
+          <span className="text-xs text-slate-600">
             {uploadMode === 'single'
               ? '选定学生后拖入其答卷（可多页），上传即排队初评'
               : '整班照片一次拖入，按名单绑定学生后排队上传 + 一键判分'}
@@ -322,6 +334,7 @@ export function UploadPage({
                 className="w-36"
               />
               <Upload
+                multiple
                 accept="image/*"
                 showUploadList={false}
                 disabled={busy}
@@ -332,16 +345,21 @@ export function UploadPage({
                   return false;
                 }}
               >
-                <Button type="primary" loading={busy}>
+                <GlassButton
+                  material="tinted"
+                  size="md"
+                  className="bg-[#3291ff] text-white"
+                  disabled={busy}
+                >
                   {busy ? '处理中…' : '选择答卷图片上传'}
-                </Button>
+                </GlassButton>
               </Upload>
             </div>
           </>
         ) : (
           <>
             {draggerBody(addPendingFiles, '拖入整班答卷照片（可一次多张）')}
-            <p className="mt-2 text-center text-xs text-slate-500">
+            <p className="mt-2 text-center text-xs text-slate-600">
               照片先进入下方待上传队列；文件名含学号（如 202601.jpg）时自动匹配名单学生，其余手动搜索绑定。
             </p>
 
@@ -457,10 +475,17 @@ export function UploadPage({
           </>
         )}
 
-        <div className="mt-3 flex items-center justify-center">
-          <Checkbox checked={autoGrade} onChange={(e) => setAutoGrade(e.target.checked)} disabled={busy}>
-            上传后立即执行初评（批量上传为全部上传完成后一键判分）
-          </Checkbox>
+        <div className="mt-4 flex flex-col items-center justify-center gap-1">
+          <Checkbox
+            size="md"
+            checked={aiAvailable && autoGrade}
+            onChange={setAutoGrade}
+            disabled={busy || !aiAvailable}
+            label="上传后立即执行初评（批量上传为全部上传完成后一键判分）"
+          />
+          {!aiAvailable && (
+            <span className="text-xs text-rose-600">{aiUnavailableReason}（当前仅上传答卷）</span>
+          )}
         </div>
 
         {uploadProgress && (
@@ -469,8 +494,8 @@ export function UploadPage({
               percent={uploadProgress.percent}
               status={uploadProgress.percent >= 100 ? 'success' : 'active'}
             />
-            <p className="mt-1 text-center text-xs text-slate-500">
-              正在上传第 {uploadProgress.current} / {uploadProgress.total} 张
+            <p className="mt-1 text-center text-xs text-slate-600">
+              正在上传第 {uploadProgress.currentFile} / {uploadProgress.total} 张（{uploadProgress.percent}%）
             </p>
           </div>
         )}
@@ -480,8 +505,7 @@ export function UploadPage({
 
       {/* 学生名单与未提交快捷填入 */}
       <Card
-        bordered
-        style={{ borderRadius: 14 }}
+        variant="outlined"
         title={
           <span className="text-base font-semibold text-slate-900">
             学生名单（{detail.roster_count}）
@@ -498,7 +522,7 @@ export function UploadPage({
           </Button>
         }
       >
-        <div className="mb-3 text-xs text-slate-500">
+        <div className="mb-3 text-xs text-slate-600">
           名单用于批量上传绑定与学生搜索；点击缺交学生自动填入上方学号与姓名。
         </div>
         {detail.missing_students.length > 0 ? (
@@ -518,7 +542,7 @@ export function UploadPage({
             ))}
           </div>
         ) : (
-          <div className="text-sm text-slate-400">
+          <div className="text-sm text-slate-600">
             {detail.roster_count > 0 ? '名单学生均已提交。' : '尚未导入名单：点击右上角「导入 / 更新名单」粘贴「学号,姓名」。'}
           </div>
         )}
@@ -571,7 +595,7 @@ export function UploadPage({
           onChange={(e) => setRosterDraft(e.target.value)}
           placeholder={'每行：学号,姓名\n202601,张小明\n202602,王雨桐'}
         />
-        <p className="mt-2 text-xs text-slate-500">
+        <p className="mt-2 text-xs text-slate-600">
           Excel 自动识别「学号 / 姓名」表头列（无表头时第 1 列学号、第 2 列姓名），学号去重、
           数值尾 .0 清理；与现有名单合并时同学号以导入内容覆盖。保存后批量上传与复测队列即时生效。
         </p>
@@ -580,7 +604,7 @@ export function UploadPage({
 
       {/* 上传记录 */}
       {uploadLogs.length > 0 && (
-        <Card bordered style={{ borderRadius: 14 }} title="本次上传记录">
+        <Card title="本次上传记录">
           <div className="space-y-2 text-sm">
             {uploadLogs.map((log) => (
               <div
@@ -597,24 +621,24 @@ export function UploadPage({
 
       {/* 已提交答卷列表 + 一键判分 */}
       <Card
-        bordered
-        style={{ borderRadius: 14 }}
-        bodyStyle={{ padding: 0 }}
+        styles={{ body: { padding: 0 } }}
         title={
           <div>
             <div className="text-base font-semibold text-slate-900">已提交答卷 ({submissions.length})</div>
-            <div className="mt-0.5 text-sm font-normal text-slate-500">可随时触发一键判分（批量初评）或删除错误提交</div>
+            <div className="mt-0.5 text-sm font-normal text-slate-600">可随时触发一键判分（批量初评）或删除错误提交</div>
           </div>
         }
         extra={
-          <Button
-            type="primary"
-            disabled={busy || submissions.length === 0}
-            loading={busy}
+          <GlassButton
+            material="tinted"
+            size="md"
+            className="bg-[#3291ff] text-white"
+            disabled={busy || submissions.length === 0 || !aiAvailable}
+            title={!aiAvailable ? aiUnavailableReason : undefined}
             onClick={() => void onTriggerGrading()}
           >
-            一键判分（批量初评）
-          </Button>
+            {busy ? '判分中…' : '一键判分（批量初评）'}
+          </GlassButton>
         }
       >
         {gradingProgress?.running && (

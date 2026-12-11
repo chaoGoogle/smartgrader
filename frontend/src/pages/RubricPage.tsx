@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Button,
   Card,
@@ -6,41 +6,77 @@ import {
   Input,
   InputNumber,
   Popconfirm,
+  Progress,
   Select,
-  Switch,
+  Tag,
   Upload,
 } from 'antd';
 import { UploadOutlined, PlusOutlined, DeleteOutlined, ThunderboltOutlined } from '@ant-design/icons';
-import type {
-  AssignmentDetail,
-  ChecklistItemDraft,
-  QuestionItem,
-  QuestionPayload,
-  RubricAnalyzePayload,
-  RubricAnalyzeResult,
+import {
+  uploadHomeworkImage,
+  type AssignmentDetail,
+  type ChecklistItemDraft,
+  type QuestionItem,
+  type QuestionPayload,
+  type RubricAnalyzePayload,
+  type RubricAnalyzeResult,
 } from '../api/client';
 import { EmptyState } from '../components/EmptyState';
+import { GlassButton } from '../components/liquid-glass';
+import { Switch } from '../components/liquid-glass/controls/Switch';
 import { TIER_OPTIONS, getTierLabel } from '../types';
+import { slimImageBeforeUpload } from '../utils/imageSlimmer';
 
 /** 常见满分预设与「自定义」哨兵值：优先下拉选择，特殊情况再手动输入。 */
 const MAX_SCORE_PRESETS = [5, 10, 15, 20, 25, 30];
 const CUSTOM = '__custom__';
+
+const VALID_CHECKLIST_MODES = new Set(['ai_precheck', 'human_visual', 'code_verify', 'l1_semantic']);
+
+function defaultChecklistMode(tier: string): string {
+  switch (tier) {
+    case 'L1_TEXT':
+      return 'l1_semantic';
+    case 'L1_DIAGRAM_CALC':
+    case 'L2_BINARY_VERTICAL':
+      return 'code_verify';
+    case 'L3_CIRCUIT_DRAWING':
+    default:
+      return 'human_visual';
+  }
+}
+
+function isVerifierCompatible(tier: string, plugin: string | null): boolean {
+  if (!plugin) return true;
+  if (tier === 'L1_DIAGRAM_CALC') return plugin === 'cache_direct_map';
+  if (tier === 'L2_BINARY_VERTICAL') {
+    return plugin === 'sign_mag_mul' || plugin === 'booth_mul' || plugin === 'restoring_div';
+  }
+  return false;
+}
 
 interface RubricPageProps {
   detail: AssignmentDetail | null;
   selectedQuestionIdx: number;
   onSelectQuestionIdx: (idx: number) => void;
   busy: boolean;
+  aiAvailable?: boolean;
+  aiUnavailableReason?: string;
   onCreateQuestion: (payload: QuestionPayload) => Promise<boolean>;
   onUpdateQuestion: (questionId: number, payload: QuestionPayload) => Promise<void>;
   onDeleteQuestion: (questionId: number, title: string) => Promise<void>;
-  onReverseRubric: (
+  onUploadReferenceImage?: (
+    file: File,
+    onProgress: (percent: number) => void,
+    persistQuestion?: QuestionItem | null,
+  ) => Promise<{ asset_id: number; preview_url: string } | null>;
+  onReverseRubric?: (
     question: QuestionItem,
     file: File,
     overrides?: Partial<QuestionPayload>,
   ) => Promise<void>;
   onAnalyzeRubric: (payload: RubricAnalyzePayload) => Promise<RubricAnalyzeResult | null>;
-  onClearReferenceImage: (question: QuestionItem) => Promise<void>;
+  onClearReferenceImage: (question: QuestionItem) => Promise<boolean | void>;
   onGoOverview: () => void;
 }
 
@@ -51,6 +87,7 @@ interface QuestionFormState {
   capability_tier: string;
   max_score: string;
   reference_image_id: number | null;
+  reference_image_url: string | null;
   diagram_as_scoring_point: boolean;
   verifier_plugin: string | null;
   verifier_params_json: Record<string, unknown>;
@@ -67,6 +104,7 @@ function questionToForm(q: QuestionItem): QuestionFormState {
     capability_tier: q.capability_tier,
     max_score: String(q.max_score),
     reference_image_id: q.reference_image_id,
+    reference_image_url: q.reference_image_url ?? null,
     diagram_as_scoring_point: q.diagram_as_scoring_point,
     verifier_plugin: q.verifier_plugin,
     verifier_params_json: q.verifier_params_json || {},
@@ -84,6 +122,7 @@ function makeBlankForm(nextIndex: number): QuestionFormState {
     capability_tier: 'L1_TEXT',
     max_score: '20',
     reference_image_id: null,
+    reference_image_url: null,
     diagram_as_scoring_point: false,
     verifier_plugin: null,
     verifier_params_json: {},
@@ -98,10 +137,12 @@ export function RubricPage({
   selectedQuestionIdx,
   onSelectQuestionIdx,
   busy,
+  aiAvailable = true,
+  aiUnavailableReason = 'AI 服务未连通，请先在引擎设置检查连通性',
   onCreateQuestion,
   onUpdateQuestion,
   onDeleteQuestion,
-  onReverseRubric,
+  onUploadReferenceImage,
   onAnalyzeRubric,
   onClearReferenceImage,
   onGoOverview,
@@ -111,6 +152,8 @@ export function RubricPage({
   const [formError, setFormError] = useState('');
   const [analyzing, setAnalyzing] = useState(false);
   const [analyzeNote, setAnalyzeNote] = useState('');
+  const [refUploading, setRefUploading] = useState(false);
+  const [refUploadPercent, setRefUploadPercent] = useState<number | null>(null);
   // 「自定义」下拉模式：显式选过之后保持手写输入，
   // 不因为输入的数值恰好等于某个预置项（如 10 分）就自动跳回下拉。
   const [customScoreMode, setCustomScoreMode] = useState(false);
@@ -120,20 +163,32 @@ export function RubricPage({
     ? Math.min(selectedQuestionIdx, Math.max(0, detail.questions.length - 1))
     : 0;
   const activeQuestion = detail ? (detail.questions[safeQuestionIdx] ?? null) : null;
+  const formContextKey = detail
+    ? `${detail.id}:${creatingNew ? 'new' : (activeQuestion?.id ?? 'none')}`
+    : 'empty';
+  const formContextRef = useRef(formContextKey);
+  formContextRef.current = formContextKey;
+  const switchingLocked = busy || refUploading || analyzing;
 
   useEffect(() => {
     setCreatingNew(false);
     setFormError('');
+    setRefUploading(false);
+    setRefUploadPercent(null);
   }, [detail?.id]);
 
   useEffect(() => {
     if (!detail) {
       setForm(null);
       setCreatingNew(false);
+      setRefUploading(false);
+      setRefUploadPercent(null);
       return;
     }
     if (creatingNew) return;
     setAnalyzeNote('');
+    setRefUploading(false);
+    setRefUploadPercent(null);
     if (activeQuestion) {
       const next = questionToForm(activeQuestion);
       setForm(next);
@@ -146,7 +201,9 @@ export function RubricPage({
       setCustomScoreMode(false);
       setCustomQuestionNoMode(false);
     }
-  }, [detail, activeQuestion, creatingNew]);
+    // 仅在切换任务 / 题目 / 新建态时初始化表单，避免参考图刷新覆盖未保存编辑
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detail?.id, activeQuestion?.id, creatingNew]);
 
   // 题号下拉候选：至少覆盖到「下一题」，保证新增题目时可直接选。
   const questionNoOptions = useMemo(() => {
@@ -169,6 +226,7 @@ export function RubricPage({
   }
 
   const handleStartNew = () => {
+    if (switchingLocked) return;
     setCreatingNew(true);
     setFormError('');
     const blank = makeBlankForm(detail.questions.length + 1);
@@ -178,6 +236,7 @@ export function RubricPage({
   };
 
   const handleSelectExisting = (idx: number) => {
+    if (switchingLocked) return;
     setCreatingNew(false);
     setFormError('');
     onSelectQuestionIdx(idx);
@@ -195,7 +254,7 @@ export function RubricPage({
           label: `采分点 ${nextIdx}`,
           desc: '',
           points: 5,
-          mode: 'human_visual',
+          mode: defaultChecklistMode(form.capability_tier),
         },
       ],
     });
@@ -233,6 +292,7 @@ export function RubricPage({
       setFormError('请先填写题目标题或标准答案（或上传参考图），再点「AI 分析采分点」');
       return;
     }
+    const startContext = formContextKey;
     setFormError('');
     setAnalyzing(true);
     try {
@@ -246,7 +306,7 @@ export function RubricPage({
         reference_image_id: form.reference_image_id,
         checklist_items_json: form.checklist_items_json,
       });
-      if (res) {
+      if (res && formContextRef.current === startContext) {
         setForm((prev) =>
           prev ? { ...prev, checklist_items_json: res.checklist_items } : prev,
         );
@@ -255,6 +315,114 @@ export function RubricPage({
     } finally {
       setAnalyzing(false);
     }
+  };
+
+  const handleReferenceImageUpload = async (file: File) => {
+    if (!form || busy || refUploading) return;
+    const startContext = formContextKey;
+    const targetQuestion = creatingNew ? null : activeQuestion;
+    setFormError('');
+    setRefUploading(true);
+    setRefUploadPercent(0);
+    const reportProgress = (p: number) => {
+      if (formContextRef.current === startContext) {
+        setRefUploadPercent(p);
+      }
+    };
+    try {
+      let res: { asset_id: number; preview_url: string } | null = null;
+      if (onUploadReferenceImage) {
+        res = await onUploadReferenceImage(file, reportProgress, targetQuestion);
+      } else {
+        let uploadFile = file;
+        try {
+          const slim = await slimImageBeforeUpload(file, 2560);
+          uploadFile = slim.file;
+        } catch {
+          uploadFile = file;
+        }
+        const uploaded = await uploadHomeworkImage(uploadFile, reportProgress);
+        res = { asset_id: uploaded.asset_id, preview_url: uploaded.preview_url };
+      }
+      if (res && formContextRef.current === startContext) {
+        setRefUploadPercent(100);
+        setForm((prev) =>
+          prev
+            ? {
+                ...prev,
+                reference_image_id: res.asset_id,
+                reference_image_url: res.preview_url,
+              }
+            : prev,
+        );
+      }
+    } finally {
+      setRefUploading(false);
+      window.setTimeout(() => {
+        if (formContextRef.current === startContext) {
+          setRefUploadPercent(null);
+        }
+      }, 800);
+    }
+  };
+
+  const handleReferenceImageClear = async () => {
+    if (!form || busy || refUploading) return;
+    const startContext = formContextKey;
+    if (creatingNew) {
+      setForm((prev) =>
+        prev ? { ...prev, reference_image_id: null, reference_image_url: null } : prev,
+      );
+      return;
+    }
+    if (!activeQuestion) return;
+    const ok = await onClearReferenceImage(activeQuestion);
+    if (ok !== false && formContextRef.current === startContext) {
+      setForm((prev) =>
+        prev ? { ...prev, reference_image_id: null, reference_image_url: null } : prev,
+      );
+    }
+  };
+
+  const parsedMaxScore = form ? Number(form.max_score) : 0;
+  const hasValidMaxScore =
+    Number.isFinite(parsedMaxScore) && parsedMaxScore > 0 && parsedMaxScore <= 1000;
+  const checklistSum = form
+    ? Number(
+        form.checklist_items_json
+          .reduce((acc, it) => acc + (Number(it.points) || 0), 0)
+          .toFixed(1),
+      )
+    : 0;
+  const sumExceedsMax = hasValidMaxScore && checklistSum > parsedMaxScore + 0.01;
+  const sumDiffersFromMax =
+    form !== null &&
+    form.checklist_items_json.length > 0 &&
+    hasValidMaxScore &&
+    Math.abs(checklistSum - parsedMaxScore) > 0.01;
+
+  const handleAlignPointsToMax = () => {
+    if (!form || form.checklist_items_json.length === 0 || !hasValidMaxScore) return;
+    const items = form.checklist_items_json;
+    const target = Number(parsedMaxScore.toFixed(1));
+    const rawWeights = items.map((it) => Math.max(0, Number(it.points) || 0));
+    const currentSum = rawWeights.reduce((a, b) => a + b, 0);
+    let prefix = 0;
+    const aligned = items.map((item, idx) => {
+      if (idx === items.length - 1) {
+        return { ...item, points: Math.max(0, Number((target - prefix).toFixed(1))) };
+      }
+      const raw =
+        currentSum > 0 ? (rawWeights[idx] / currentSum) * target : target / items.length;
+      let pts = Math.max(0, Number(raw.toFixed(1)));
+      if (prefix + pts > target) {
+        pts = Math.max(0, Number((target - prefix).toFixed(1)));
+      }
+      prefix = Number((prefix + pts).toFixed(1));
+      return { ...item, points: pts };
+    });
+    setForm({ ...form, checklist_items_json: aligned });
+    setFormError('');
   };
 
   const handleSave = async () => {
@@ -267,7 +435,34 @@ export function RubricPage({
       return;
     }
     if (!Number.isFinite(maxScore) || maxScore <= 0 || maxScore > 1000) {
-      setFormError('满分需在 1 ~ 1000 之间');
+      setFormError('满分需大于 0 且不超过 1000');
+      return;
+    }
+    let itemsTotal = 0;
+    const normalizedItems: ChecklistItemDraft[] = [];
+    for (const item of form.checklist_items_json) {
+      const label = item.label.trim();
+      if (!label) {
+        setFormError('采分点名称不能为空');
+        return;
+      }
+      const pts = Number(item.points);
+      if (!Number.isFinite(pts) || pts < 0) {
+        setFormError('采分点分值不能为负数');
+        return;
+      }
+      itemsTotal += pts;
+      normalizedItems.push({
+        ...item,
+        label,
+        points: pts,
+        mode: VALID_CHECKLIST_MODES.has(item.mode)
+          ? item.mode
+          : defaultChecklistMode(form.capability_tier),
+      });
+    }
+    if (itemsTotal > maxScore + 0.01) {
+      setFormError(`采分点分值合计（${itemsTotal.toFixed(1)}）不能超过题目满分（${maxScore}）`);
       return;
     }
     setFormError('');
@@ -281,7 +476,7 @@ export function RubricPage({
       diagram_as_scoring_point: form.diagram_as_scoring_point,
       verifier_plugin: form.verifier_plugin,
       verifier_params_json: form.verifier_params_json,
-      checklist_items_json: form.checklist_items_json,
+      checklist_items_json: normalizedItems,
       custom_prompt: form.custom_prompt,
       standard_answer: form.standard_answer,
     };
@@ -295,19 +490,29 @@ export function RubricPage({
     }
   };
 
+  const questionsMaxScoreSum = Number(
+    detail.questions.reduce((acc, q) => acc + q.max_score, 0).toFixed(1),
+  );
+
   return (
     <div className="flex flex-col gap-5 lg:flex-row lg:items-start">
       {/* 左侧题目列表：题目多时列表内部滚动，卡片 sticky 跟随视口，不撑破布局 */}
       <Card
-        bordered
-        style={{ borderRadius: 14 }}
         className="w-full shrink-0 lg:sticky lg:top-20 lg:w-72"
-        bodyStyle={{ padding: 16 }}
+        styles={{ body: { padding: 16 } }}
         title={<span>题目列表 ({detail.questions.length})</span>}
         extra={
-          <Button size="small" type="primary" icon={<PlusOutlined />} disabled={busy} onClick={handleStartNew}>
+          <GlassButton
+            size="sm"
+            material="tinted"
+            className="bg-[#3291ff] text-white"
+            icon={<PlusOutlined />}
+            iconPosition="start"
+            disabled={switchingLocked}
+            onClick={handleStartNew}
+          >
             新增题目
-          </Button>
+          </GlassButton>
         }
       >
         {detail.questions.length === 0 ? (
@@ -319,19 +524,18 @@ export function RubricPage({
               return (
                 <div
                   key={q.id}
-                  className={`rounded-xl border transition ${
+                  className={`overflow-hidden rounded-2xl border transition ${
                     selected
-                      ? 'border-indigo-600 bg-indigo-50/70'
-                      : 'border-slate-200 bg-white hover:bg-slate-50'
+                      ? 'border-[#3291ff] bg-blue-50/60 shadow-sm'
+                      : 'border-slate-200/80 bg-white/80 hover:border-slate-300 hover:bg-white'
                   }`}
                 >
                   <Button
                     block
                     type="text"
+                    disabled={switchingLocked}
                     onClick={() => handleSelectExisting(idx)}
-                    className={`!h-auto !justify-start !px-3 !py-3 !text-left ${
-                      selected ? 'border-indigo-600' : ''
-                    }`}
+                    className="!h-auto !justify-start !rounded-none !border-0 !bg-transparent !px-3.5 !py-3 !text-left"
                   >
                     <div className="w-full">
                       <div className="flex items-center justify-between text-sm font-semibold text-slate-900">
@@ -351,7 +555,7 @@ export function RubricPage({
                       type="text"
                       size="small"
                       danger
-                      disabled={busy}
+                      disabled={switchingLocked}
                       onClick={() => void onDeleteQuestion(q.id, q.title)}
                     >
                       删除题目
@@ -362,10 +566,22 @@ export function RubricPage({
             })}
           </div>
         )}
+        <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-2.5 text-xs">
+          <span className="text-slate-600">各题满分合计</span>
+          <span
+            className={
+              Math.abs(questionsMaxScoreSum - detail.total_score) > 0.01
+                ? 'font-semibold text-amber-700'
+                : 'font-semibold text-emerald-700'
+            }
+          >
+            {questionsMaxScoreSum} / {detail.total_score} 分
+          </span>
+        </div>
       </Card>
 
       {/* 右侧完整题目编辑器 */}
-      <Card bordered style={{ borderRadius: 14 }} className="min-w-0 flex-1" bodyStyle={{ padding: 24 }}>
+      <Card className="min-w-0 flex-1" styles={{ body: { padding: 24 } }}>
         {!form ? (
           <EmptyState
             title="请选择或新增一道题目"
@@ -380,24 +596,32 @@ export function RubricPage({
                 <h2 className="text-base font-semibold text-slate-900">
                   {creatingNew ? '新增题目' : `${activeQuestion?.question_no} · ${activeQuestion?.title}`}
                 </h2>
-                <p className="mt-0.5 text-sm text-slate-500">
+                <p className="mt-0.5 text-sm text-slate-600">
                   配置题型分级、评分说明、标准参考图及采分核查清单
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2.5">
                 {creatingNew && (
-                  <Button
+                  <GlassButton
+                    size="md"
+                    disabled={switchingLocked}
                     onClick={() => {
                       setCreatingNew(false);
                       setFormError('');
                     }}
                   >
                     取消
-                  </Button>
+                  </GlassButton>
                 )}
-                <Button type="primary" loading={busy} onClick={() => void handleSave()}>
-                  {creatingNew ? '创建题目' : '保存修改'}
-                </Button>
+                <GlassButton
+                  material="tinted"
+                  size="md"
+                  className="bg-[#3291ff] text-white"
+                  disabled={busy || refUploading || analyzing}
+                  onClick={() => void handleSave()}
+                >
+                  {busy ? '保存中…' : creatingNew ? '创建题目' : '保存修改'}
+                </GlassButton>
               </div>
             </div>
 
@@ -479,13 +703,23 @@ export function RubricPage({
                 <Select
                   className="w-full"
                   value={form.capability_tier}
-                  onChange={(v: string) => setForm({ ...form, capability_tier: v })}
+                  onChange={(v: string) => {
+                    const keepVerifier = isVerifierCompatible(v, form.verifier_plugin);
+                    setForm({
+                      ...form,
+                      capability_tier: v,
+                      verifier_plugin: keepVerifier ? form.verifier_plugin : null,
+                      verifier_params_json: keepVerifier ? form.verifier_params_json : {},
+                    });
+                  }}
                   options={TIER_OPTIONS.map((opt) => ({ value: opt.value, label: opt.label }))}
                 />
               </div>
-              <div className="flex items-center justify-between rounded-xl border border-slate-200 px-3 py-2 text-sm font-medium text-slate-700">
+              <div className="flex items-center justify-between rounded-2xl border border-slate-200/80 bg-white/60 px-3.5 py-2 text-sm font-medium text-slate-700">
                 <span>将图示 / 过程步骤作为采分点</span>
                 <Switch
+                  size="sm"
+                  label=""
                   checked={form.diagram_as_scoring_point}
                   onChange={(checked) => setForm({ ...form, diagram_as_scoring_point: checked })}
                 />
@@ -514,98 +748,127 @@ export function RubricPage({
               />
             </div>
 
-            {/* 标准参考图上传、替换与删除 */}
-            {!creatingNew && activeQuestion && (
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h3 className="text-sm font-semibold text-slate-900">标准参考图</h3>
-                    <p className="text-xs text-slate-500">
-                      {activeQuestion.reference_image_url
-                        ? '可重新上传替换当前参考图，也可删除；采分核查清单与验算配置保持不变'
-                        : '上传/替换参考图不会改动采分核查清单；点「AI 分析采分点」由参考图+题目+标准答案推导'}
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Upload
-                      accept="image/*"
-                      showUploadList={false}
-                      disabled={busy}
-                      beforeUpload={(file) => {
-                        // 带上当前表单里尚未保存的编辑内容，避免上传参考图时被旧题目数据覆盖
-                        void onReverseRubric(activeQuestion, file as File, {
-                          order_index: form.order_index,
-                          question_no: form.question_no.trim(),
-                          title: form.title.trim(),
-                          capability_tier: form.capability_tier,
-                          max_score: Number(form.max_score),
-                          diagram_as_scoring_point: form.diagram_as_scoring_point,
-                          custom_prompt: form.custom_prompt,
-                          standard_answer: form.standard_answer,
-                          checklist_items_json: form.checklist_items_json,
-                        });
-                        return false;
-                      }}
-                    >
-                      <Button icon={<UploadOutlined />} disabled={busy} type="primary" ghost>
-                        {activeQuestion.reference_image_url ? '替换参考图' : '上传标准参考图'}
-                      </Button>
-                    </Upload>
-                    {activeQuestion.reference_image_url && (
-                      <Popconfirm
-                        title="删除标准参考图"
-                        description="删除后不会自动恢复，采分核查清单会保留。"
-                        okText="删除"
-                        cancelText="取消"
-                        okButtonProps={{ danger: true }}
-                        onConfirm={() => void onClearReferenceImage(activeQuestion)}
-                      >
-                        <Button danger icon={<DeleteOutlined />} disabled={busy}>
-                          删除标准图
-                        </Button>
-                      </Popconfirm>
-                    )}
-                  </div>
+            {/* 标准参考图上传、替换与删除（新建态与编辑态均可用） */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">标准参考图</h3>
+                  <p className="text-xs text-slate-600">
+                    {form.reference_image_url
+                      ? '可重新上传替换当前参考图，也可删除；采分核查清单与验算配置保持不变'
+                      : '上传/替换参考图不会改动采分核查清单；点「AI 分析采分点」由参考图+题目+标准答案推导'}
+                  </p>
                 </div>
-                {activeQuestion.reference_image_url && (
-                  <div className="mt-4 flex justify-center rounded-xl border border-slate-200 bg-white p-3">
-                    <img
-                      src={activeQuestion.reference_image_url}
-                      alt="本题标准参考图"
-                      className="max-h-[420px] w-auto rounded-lg object-contain"
-                    />
-                  </div>
-                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <Upload
+                    accept="image/*"
+                    showUploadList={false}
+                    disabled={busy || refUploading}
+                    beforeUpload={(file) => {
+                      void handleReferenceImageUpload(file as File);
+                      return false;
+                    }}
+                  >
+                    <GlassButton
+                      size="sm"
+                      material="tinted"
+                      className="bg-[#3291ff] !text-white"
+                      icon={<UploadOutlined />}
+                      iconPosition="start"
+                      disabled={busy || refUploading}
+                    >
+                      {form.reference_image_url ? '替换参考图' : '上传标准参考图'}
+                    </GlassButton>
+                  </Upload>
+                  {form.reference_image_url && (
+                    <Popconfirm
+                      title="删除标准参考图"
+                      description="删除后不会自动恢复，采分核查清单会保留。"
+                      okText="删除"
+                      cancelText="取消"
+                      okButtonProps={{ danger: true }}
+                      onConfirm={() => void handleReferenceImageClear()}
+                    >
+                      <Button
+                        danger
+                        icon={<DeleteOutlined />}
+                        disabled={busy || refUploading}
+                      >
+                        删除标准图
+                      </Button>
+                    </Popconfirm>
+                  )}
+                </div>
               </div>
-            )}
+              {refUploadPercent !== null && (
+                <div className="mt-3">
+                  <Progress
+                    percent={refUploadPercent}
+                    status={refUploadPercent >= 100 ? 'success' : 'active'}
+                  />
+                  <p className="mt-1 text-center text-xs text-slate-600">
+                    正在上传标准参考图（{refUploadPercent}%）
+                  </p>
+                </div>
+              )}
+              {form.reference_image_url && (
+                <div className="mt-4 flex justify-center rounded-xl border border-slate-200 bg-white p-3">
+                  <img
+                    src={form.reference_image_url}
+                    alt="本题标准参考图"
+                    className="max-h-[420px] w-auto rounded-lg object-contain"
+                  />
+                </div>
+              )}
+            </div>
 
             {/* 采分核查清单 */}
             <div>
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0">
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    采分核查清单 ({form.checklist_items_json.length})
-                  </h3>
-                  <p className="text-xs text-slate-500">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      采分核查清单 ({form.checklist_items_json.length})
+                    </h3>
+                    <Tag color={sumExceedsMax ? 'error' : sumDiffersFromMax ? 'warning' : 'success'}>
+                      合计 {checklistSum} / {hasValidMaxScore ? parsedMaxScore : '--'} 分
+                    </Tag>
+                    {sumDiffersFromMax && (
+                      <Button size="small" onClick={handleAlignPointsToMax}>
+                        按满分对齐
+                      </Button>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-600">
                     支持增删改各项采分要点及分值；或点「AI 分析采分点」由题目/标准答案/参考图一键推导
                   </p>
                   {analyzeNote && (
                     <p className="mt-1 text-xs font-medium text-indigo-700">{analyzeNote}</p>
                   )}
                 </div>
-                <div className="flex shrink-0 items-center gap-2">
-                  <Button
+                <div className="flex shrink-0 items-center gap-2.5">
+                  <GlassButton
+                    size="sm"
                     icon={<ThunderboltOutlined />}
-                    loading={analyzing}
-                    disabled={busy}
+                    iconPosition="start"
+                    disabled={busy || analyzing || !aiAvailable}
                     onClick={() => void handleAnalyzeChecklist()}
-                    title="由题目、标准答案与（已上传）标准参考图一键推导采分核查清单"
+                    title={
+                      !aiAvailable
+                        ? aiUnavailableReason
+                        : '由题目、标准答案与（已上传）标准参考图一键推导采分核查清单'
+                    }
                   >
-                    AI 分析采分点
-                  </Button>
-                  <Button icon={<PlusOutlined />} onClick={handleAddChecklistItem}>
+                    {analyzing ? '分析中…' : 'AI 分析采分点'}
+                  </GlassButton>
+                  <GlassButton
+                    size="sm"
+                    icon={<PlusOutlined />}
+                    iconPosition="start"
+                    onClick={handleAddChecklistItem}
+                  >
                     添加采分点
-                  </Button>
+                  </GlassButton>
                   {form.checklist_items_json.length > 0 && (
                     <Popconfirm
                       title="一键删除全部采分点"

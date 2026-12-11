@@ -17,10 +17,14 @@ import {
   fetchAssignments,
   fetchCurrentUser,
   guestTeacher,
+  reverseRubricImage,
+  saveSettings,
   setUnauthorizedHandler,
   testLlmConnection,
   updateAssignment,
+  uploadHomeworkImage,
 } from './client';
+import { matchStudentNoFromFilename, parseRosterText } from '../utils/roster';
 
 /** 构造 fetch 桩响应：requestJson 读取 ok/status/text()/json()。 */
 function mockFetchResponse(init: {
@@ -229,5 +233,155 @@ describe('api/client 401 全局回调 setUnauthorizedHandler', () => {
     mockFetchResponse({ ok: false, status: 401, text: '' });
 
     await expect(fetchAssignments()).rejects.toThrow('HTTP 401');
+  });
+});
+
+describe('api/client XHR 上传进度与提示词设置', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  function installMockXhr(responseInit: { status?: number; responseText?: string }) {
+    const instances: Array<{
+      method: string;
+      url: string;
+      withCredentials: boolean;
+      status: number;
+      responseText: string;
+      upload: { onprogress: ((ev: ProgressEvent) => void) | null };
+      onload: (() => void) | null;
+      onerror: (() => void) | null;
+      ontimeout: (() => void) | null;
+      send: (body: unknown) => void;
+    }> = [];
+
+    class MockXHR {
+      method = '';
+      url = '';
+      withCredentials = false;
+      status = responseInit.status ?? 200;
+      responseText = responseInit.responseText ?? '{}';
+      upload: { onprogress: ((ev: ProgressEvent) => void) | null } = { onprogress: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      ontimeout: (() => void) | null = null;
+      open(method: string, url: string) {
+        this.method = method;
+        this.url = url;
+      }
+      send = vi.fn(() => {
+        // 测试中手动触发 progress 与 onload
+      });
+      constructor() {
+        instances.push(this);
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', MockXHR);
+    return instances;
+  }
+
+  it('uploadHomeworkImage：支持可计算进度、不可计算平滑中间进度及完成 100%', async () => {
+    const xhrs = installMockXhr({
+      status: 200,
+      responseText: JSON.stringify({
+        asset_id: 99,
+        deduplicated: false,
+        saved_ratio: 0.3,
+        width: 800,
+        height: 600,
+        preview_url: '/api/images/99',
+      }),
+    });
+    const events: number[] = [];
+    const file = new File(['abc'], 'ref.png', { type: 'image/png' });
+    const promise = uploadHomeworkImage(file, (p) => events.push(p));
+
+    expect(xhrs).toHaveLength(1);
+    expect(xhrs[0].method).toBe('POST');
+    expect(xhrs[0].url).toBe('/api/images/upload');
+    expect(xhrs[0].withCredentials).toBe(true);
+
+    // 不可计算总大小时，仍上报平滑中间进度
+    xhrs[0].upload.onprogress?.({ lengthComputable: false, loaded: 100, total: 0 } as ProgressEvent);
+    // 可计算总大小时，精确按比例计算
+    xhrs[0].upload.onprogress?.({ lengthComputable: true, loaded: 45, total: 100 } as ProgressEvent);
+    xhrs[0].onload?.();
+
+    const res = await promise;
+    expect(res.asset_id).toBe(99);
+    expect(events).toEqual([20, 45, 100]);
+  });
+
+  it('reverseRubricImage：改用 XHR 并上报上传进度，401 触发未授权回调', async () => {
+    const onUnauth = vi.fn();
+    setUnauthorizedHandler(onUnauth);
+    const xhrs = installMockXhr({
+      status: 200,
+      responseText: JSON.stringify({
+        reference_image_id: 55,
+        reference_image_url: '/api/images/55',
+        verifier_plugin: null,
+        verifier_params: {},
+        suggested_title: '',
+        note: '',
+        checklist_items: [],
+      }),
+    });
+    const events: number[] = [];
+    const p1 = reverseRubricImage('L1_TEXT', new File(['x'], 'r.png'), (p) => events.push(p));
+    xhrs[0].upload.onprogress?.({ lengthComputable: true, loaded: 50, total: 100 } as ProgressEvent);
+    xhrs[0].onload?.();
+    const res = await p1;
+    expect(res.reference_image_id).toBe(55);
+    expect(events).toEqual([50, 100]);
+
+    const xhrs401 = installMockXhr({ status: 401, responseText: '{"detail":"未登录"}' });
+    const p2 = reverseRubricImage('L1_TEXT', new File(['x'], 'r.png'));
+    xhrs401[0].onload?.();
+    await expect(p2).rejects.toThrow('未登录');
+    expect(onUnauth).toHaveBeenCalledTimes(1);
+  });
+
+  it('saveSettings：透传 analyze_rubric_prompt', async () => {
+    const fetchMock = mockFetchResponse({
+      json: {
+        ocr_prompt: 'ocr',
+        analyze_rubric_prompt: '自定义采分点提示词',
+        llm_api_base_url: 'http://localhost:8000/v1',
+        llm_api_key: '',
+        llm_model_name: 'gpt-4o',
+        image_lossless_slim_enabled: true,
+        mandatory_human_review_locked: true,
+        verifier_plugins: [],
+      },
+    });
+    const saved = await saveSettings({ analyze_rubric_prompt: '自定义采分点提示词' });
+    expect(saved.analyze_rubric_prompt).toBe('自定义采分点提示词');
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/settings',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({ analyze_rubric_prompt: '自定义采分点提示词' }),
+      }),
+    );
+  });
+});
+
+describe('utils/roster 解析去重与文件名学号匹配', () => {
+  it('parseRosterText：按学号去重并保留最新姓名', () => {
+    const rows = parseRosterText('202601,张三\n202602,李四\n202601,张三(改)\n202603');
+    expect(rows).toEqual([
+      { student_no: '202601', student_name: '张三(改)' },
+      { student_no: '202602', student_name: '李四' },
+      { student_no: '202603', student_name: '202603' },
+    ]);
+  });
+
+  it('matchStudentNoFromFilename：跳过日期时间戳前缀命中后续学号', () => {
+    const known = new Set(['202601', '202614']);
+    expect(matchStudentNoFromFilename('IMG_20261208_202601.jpg', known)).toBe('202601');
+    expect(matchStudentNoFromFilename('202614_第2页.png', known)).toBe('202614');
+    expect(matchStudentNoFromFilename('IMG_20261208_999999.jpg', known)).toBe('');
   });
 });

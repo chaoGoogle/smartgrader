@@ -290,28 +290,41 @@ func (s *Server) handleAnalyzeRubric(w http.ResponseWriter, r *http.Request) {
 	var imageBytes []byte
 	if req.ReferenceImageID != nil {
 		owned, err := s.userOwnsImageAsset(*req.ReferenceImageID, user.ID)
-		if err == nil && owned {
-			var ocrPath, archivePath string
-			if err := s.db.QueryRow(
-				`SELECT ocr_path, archive_path FROM image_assets WHERE id = ?`, *req.ReferenceImageID,
-			).Scan(&ocrPath, &archivePath); err == nil {
-				path := strings.TrimSpace(ocrPath)
-				if path == "" {
-					path = strings.TrimSpace(archivePath)
-				}
-				if path != "" {
-					if safePath, err := security.AssertSafeStoragePath(path, s.storageDir); err == nil {
-						if data, err := os.ReadFile(safePath); err == nil {
-							imageBytes = data
-						}
-					}
-				}
-			}
+		if err != nil || !owned {
+			writeError(w, http.StatusBadRequest, "无效的标准参考图资产 ID")
+			return
 		}
+		var ocrPath, archivePath string
+		if err := s.db.QueryRow(
+			`SELECT ocr_path, archive_path FROM image_assets WHERE id = ?`, *req.ReferenceImageID,
+		).Scan(&ocrPath, &archivePath); err != nil {
+			writeError(w, http.StatusBadRequest, "无效的标准参考图资产 ID")
+			return
+		}
+		path := strings.TrimSpace(ocrPath)
+		if path == "" {
+			path = strings.TrimSpace(archivePath)
+		}
+		if path == "" {
+			writeError(w, http.StatusBadRequest, "标准参考图文件路径为空")
+			return
+		}
+		safePath, err := security.AssertSafeStoragePath(path, s.storageDir)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "无效的标准参考图资产路径")
+			return
+		}
+		data, err := os.ReadFile(safePath)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "读取标准参考图文件失败")
+			return
+		}
+		imageBytes = data
 	}
 
 	rt := s.loadRuntimeSettings(true)
 	llmClient := service.BuildLLMClientFromSettings(s.cfg, &rt)
+	llmClient.Config.AnalyzeRubricPrompt = strings.TrimSpace(rt.AnalyzeRubricPrompt)
 	items, note, degraded := llmClient.AnalyzeChecklist(r.Context(), service.RubricAnalysisInput{
 		QuestionNo:     req.QuestionNo,
 		Title:          req.Title,
@@ -431,8 +444,8 @@ func (s *Server) validateQuestionPayload(req *questionPayloadRequest, ownerID in
 	if !model.ValidCapabilityTier(req.CapabilityTier) {
 		return http.StatusBadRequest, "不支持的能力分级：" + req.CapabilityTier
 	}
-	if math.IsNaN(req.MaxScore) || math.IsInf(req.MaxScore, 0) || req.MaxScore <= 0 {
-		return http.StatusBadRequest, "题目满分必须大于 0"
+	if math.IsNaN(req.MaxScore) || math.IsInf(req.MaxScore, 0) || req.MaxScore <= 0 || req.MaxScore > 1000 {
+		return http.StatusBadRequest, "题目满分必须在 0 ~ 1000 之间"
 	}
 	if req.OrderIndex <= 0 {
 		req.OrderIndex = 1
@@ -456,6 +469,44 @@ func (s *Server) validateQuestionPayload(req *questionPayloadRequest, ownerID in
 	}
 	if req.ChecklistItemsJSON == nil {
 		req.ChecklistItemsJSON = []model.ChecklistItem{}
+	}
+	if len(req.ChecklistItemsJSON) > 0 {
+		sumPoints := 0.0
+		for i := range req.ChecklistItemsJSON {
+			label := strings.TrimSpace(req.ChecklistItemsJSON[i].Label)
+			if label == "" {
+				return http.StatusBadRequest, fmt.Sprintf("第 %d 个采分点名称不能为空", i+1)
+			}
+			req.ChecklistItemsJSON[i].Label = label
+			req.ChecklistItemsJSON[i].Desc = strings.TrimSpace(req.ChecklistItemsJSON[i].Desc)
+			if strings.TrimSpace(req.ChecklistItemsJSON[i].ID) == "" {
+				req.ChecklistItemsJSON[i].ID = fmt.Sprintf("c%d", i+1)
+			}
+
+			pts := req.ChecklistItemsJSON[i].Points
+			if math.IsNaN(pts) || math.IsInf(pts, 0) || pts < 0 {
+				return http.StatusBadRequest, fmt.Sprintf("采分点「%s」分值无效，必须为非负有限数值", label)
+			}
+			sumPoints += pts
+
+			mode := strings.TrimSpace(req.ChecklistItemsJSON[i].Mode)
+			if mode == "" {
+				switch req.CapabilityTier {
+				case model.TierL2BinaryVertical, model.TierL1DiagramCalc:
+					mode = "code_verify"
+				case model.TierL3CircuitDrawing:
+					mode = "human_visual"
+				default:
+					mode = "l1_semantic"
+				}
+			} else if mode != "ai_precheck" && mode != "human_visual" && mode != "code_verify" && mode != "l1_semantic" {
+				return http.StatusBadRequest, fmt.Sprintf("采分点「%s」核查方式不支持：%s", label, mode)
+			}
+			req.ChecklistItemsJSON[i].Mode = mode
+		}
+		if sumPoints > req.MaxScore+0.01 {
+			return http.StatusBadRequest, fmt.Sprintf("采分点分值合计（%.1f）不能超过题目满分（%.1f）", sumPoints, req.MaxScore)
+		}
 	}
 	return 0, ""
 }
@@ -701,18 +752,7 @@ func (s *Server) handleReverseRubric(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Best-effort OCR on the reference image using current runtime settings.
-	rt := s.loadRuntimeSettings(true)
-	ocrClient := service.BuildOCRClientFromSettings(s.cfg, &rt)
-	ocrText := ""
-	if ocrResp, ocrErr := ocrClient.ParseImageFile(r.Context(), asset.OCRPath, ""); ocrErr == nil && ocrResp != nil && len(ocrResp.Pages) > 0 {
-		ocrText = ocrResp.Pages[0].MarkdownText
-	}
-
 	draft := service.ReverseEngineerRubricFromTier(tier)
-	if ocrText != "" {
-		draft["ocr_text"] = ocrText
-	}
 	refURL := fmt.Sprintf("/api/images/%d/preview", asset.ID)
 
 	resp := map[string]any{
@@ -725,9 +765,6 @@ func (s *Server) handleReverseRubric(w http.ResponseWriter, r *http.Request) {
 		"checklist_items":          draft["checklist_items"],
 		"note":                     draft["note"],
 		"draft":                    draft,
-	}
-	if ocrText != "" {
-		resp["ocr_text"] = ocrText
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

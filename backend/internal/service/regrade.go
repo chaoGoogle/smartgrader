@@ -16,13 +16,15 @@ func RegradeGradePage(
 	ctx context.Context,
 	conn *sql.DB,
 	cfg *config.Config,
+	storageDir string,
 	sub model.Submission,
 	gradeID int64,
 	pageIndex int,
+	rt *model.RuntimeSettings,
 ) error {
 	var questionID int64
 	if err := conn.QueryRow(
-		`SELECT question_id FROM submission_question_grades WHERE id = ?`, gradeID,
+		`SELECT question_id FROM submission_question_grades WHERE id = ? AND submission_id = ?`, gradeID, sub.ID,
 	).Scan(&questionID); err != nil {
 		return fmt.Errorf("load grade: %w", err)
 	}
@@ -32,9 +34,11 @@ func RegradeGradePage(
 		return err
 	}
 	var target *model.AssignmentQuestion
+	targetIdx := -1
 	for i := range questions {
 		if questions[i].ID == questionID {
 			target = &questions[i]
+			targetIdx = i
 			break
 		}
 	}
@@ -58,65 +62,108 @@ func RegradeGradePage(
 		return err
 	}
 
-	ocrClient := BuildOCRClientFromSettings(cfg, nil)
-	llmClient := BuildLLMClientFromSettings(cfg, nil)
+	if strings.TrimSpace(storageDir) == "" {
+		if cfg != nil && strings.TrimSpace(cfg.StorageDir) != "" {
+			storageDir = cfg.StorageDir
+		} else {
+			storageDir = "./data/storage"
+		}
+	}
+
+	ocrClient := BuildOCRClientFromSettings(cfg, rt)
+	llmClient := BuildLLMClientFromSettings(cfg, rt)
 	ocrResp, err := parseSubmissionPageImage(ctx, ocrClient, asset, sub.StudentNo)
 	if err != nil {
 		return err
 	}
 
-	var blocks []ParsingBlock
-	fullText := ""
-	if ocrResp != nil && len(ocrResp.Pages) > 0 {
-		p0 := ocrResp.Pages[0]
-		blocks = p0.ParsingResList
-		if len(blocks) > 0 {
-			parts := make([]string, 0, len(blocks))
-			for _, b := range blocks {
-				parts = append(parts, b.BlockContent)
-			}
-			fullText = strings.Join(parts, "\n")
-		} else {
-			fullText = p0.MarkdownText
+	blocks, pageW, pageH, fullText, logID := extractPageTextAndBlocks(ocrResp)
+	slices := splitQuestionTexts(questions, blocks, fullText)
+	sec := slices[targetIdx]
+	anyMatched := false
+	for _, sl := range slices {
+		if sl.Matched {
+			anyMatched = true
+			break
 		}
 	}
-	sec := splitQuestionTexts([]model.AssignmentQuestion{*target}, blocks, fullText)[0]
+	if !sec.Matched {
+		if !anyMatched && strings.TrimSpace(fullText) != "" {
+			// 该页未检出任何其他题号锚点：视为教师手动指定的续页整页作答。
+			var bbox []float64
+			if len(blocks) > 0 {
+				bbox = blocks[0].BlockBBox
+			}
+			sec = questionTextSlice{Text: strings.TrimSpace(fullText), BBox: bbox, Matched: false}
+		} else if anyMatched {
+			// 该页存在其他题号锚点但未命中本题：不得串用其他题内容。
+			sec = questionTextSlice{Text: "", BBox: nil, Matched: false}
+		}
+	}
 
 	var out gradeOutcome
-	switch target.CapabilityTier {
-	case model.TierL1Text:
-		out = gradeL1Text(ctx, target, sec.Text, llmClient)
-	case model.TierL1DiagramCalc:
-		out = gradeL1DiagramCalc(target, sec.Text)
-	case model.TierL2BinaryVertical:
-		out = gradeL2BinaryVertical(ctx, target, sec.Text, llmClient)
-	default:
-		out = gradeL3CircuitDrawing(target, sec.Text, asset, sec.BBox, 0, 0, "", sub.ID)
-	}
-	// L3 画图题答案在图上，不以转写关键词零交集单独判 0 分。
-	if target.CapabilityTier != model.TierL3CircuitDrawing && !titleRelevant(target, sec.Text) {
-		out = gradeOutcome{
-			Score:           0.0,
-			NeedsAttention:  true,
-			AttentionReason: "疑似答非所问（作答/图片与本题不匹配）",
-			Feedback: fmt.Sprintf(
-				"OCR 转写与「%s」题目关键词无交集，暂评 0 分；请教师人工核对作答页。",
-				target.QuestionNo,
-			),
-			Diff: map[string]any{"relevance_passed": false},
+	if strings.TrimSpace(sec.Text) == "" {
+		if target.CapabilityTier == model.TierL3CircuitDrawing {
+			out = gradeL3CircuitDrawing(target, "", asset, sec.BBox, pageW, pageH, storageDir, sub.ID)
+			out.NeedsAttention = true
+			out.AttentionReason = "未定位到本题作答区域，画图清单待人工勾选"
+			out.Diff["ocr_region_matched"] = sec.Matched
+		} else {
+			out = gradeOutcome{
+				Score:           0.0,
+				NeedsAttention:  true,
+				AttentionReason: "未定位到本题作答区域，待人工核对",
+				Feedback: fmt.Sprintf(
+					"第 %d 页中未定位到「%s」的作答区域（转写为空），暂评 0 分，请人工确认。",
+					pageIndex+1, target.QuestionNo,
+				),
+				Diff: map[string]any{"ocr_region_matched": false},
+			}
 		}
+	} else {
+		switch target.CapabilityTier {
+		case model.TierL1Text:
+			out = gradeL1Text(ctx, target, sec.Text, llmClient)
+		case model.TierL1DiagramCalc:
+			if shouldUseCacheVerifier(target) {
+				out = gradeL1DiagramCalc(target, sec.Text)
+			} else {
+				out = gradeL1Text(ctx, target, sec.Text, llmClient)
+			}
+		case model.TierL2BinaryVertical:
+			out = gradeL2BinaryVertical(ctx, target, sec.Text, llmClient)
+		default:
+			out = gradeL3CircuitDrawing(target, sec.Text, asset, sec.BBox, pageW, pageH, storageDir, sub.ID)
+		}
+		if out.Diff == nil {
+			out.Diff = map[string]any{}
+		}
+		if shouldApplyTitleRelevanceGate(target, out) && !titleRelevant(target, sec.Text) {
+			out = gradeOutcome{
+				Score:           0.0,
+				NeedsAttention:  true,
+				AttentionReason: "疑似答非所问（作答/图片与本题不匹配）",
+				Feedback: fmt.Sprintf(
+					"OCR 转写与「%s」题目关键词无交集，暂评 0 分；请教师人工核对作答页。",
+					target.QuestionNo,
+				),
+				Diff: map[string]any{"relevance_passed": false, "matched_dimensions": []string{}},
+			}
+		}
+		out.Diff["ocr_region_matched"] = sec.Matched
 	}
+
 	if out.Diff == nil {
 		out.Diff = map[string]any{}
 	}
 	out.Diff["regraded_page"] = pageIndex
-	// 得分点明细与一键复测/批量初评同构：带 OCR 证据摘录，供复核台颜色加重。
 	annotateScorePoints(target, &out, sec.Text)
+	reconcileOutcomeScorePoints(target, &out)
 
 	extracted, _ := json.Marshal(map[string]any{
 		"ocr_text":   sec.Text,
 		"bbox":       sec.BBox,
-		"ocr_log_id": ocrResp.LogID,
+		"ocr_log_id": logID,
 	})
 	diffBytes, _ := json.Marshal(out.Diff)
 	checklist := out.ChecklistState
@@ -129,24 +176,39 @@ func RegradeGradePage(
 	if out.NeedsAttention {
 		needsAttn = 1
 	}
+	var croppedVal any
+	if out.CroppedDiagramPath != nil {
+		croppedVal = *out.CroppedDiagramPath
+	}
+
 	if _, err := conn.Exec(
 		`UPDATE submission_question_grades
 		    SET extracted_content_json = ?, verifier_diff_json = ?, checklist_state_json = ?,
-		        ai_draft_score = ?, needs_attention = ?, attention_reason = ?, feedback = ?,
-		        question_page_index = ?
+		        cropped_diagram_path = ?, ai_draft_score = ?, final_score = NULL,
+		        needs_attention = ?, attention_reason = ?, feedback = ?,
+		        teacher_adjusted = 0, question_page_index = ?
 		  WHERE id = ?`,
 		string(extracted), string(diffBytes), string(checklistBytes),
-		out.Score, needsAttn, out.AttentionReason, out.Feedback, pageIndex, gradeID,
+		croppedVal, out.Score, needsAttn, out.AttentionReason, out.Feedback, pageIndex, gradeID,
 	); err != nil {
 		return fmt.Errorf("update grade: %w", err)
 	}
 
+	var totalDraft float64
+	if err := conn.QueryRow(
+		`SELECT COALESCE(SUM(ai_draft_score), 0) FROM submission_question_grades WHERE submission_id = ?`,
+		sub.ID,
+	).Scan(&totalDraft); err != nil {
+		return fmt.Errorf("recompute total: %w", err)
+	}
+	totalDraft = round1Service(totalDraft)
 	if _, err := conn.Exec(
 		`UPDATE submissions
-		    SET ai_draft_total = COALESCE((SELECT SUM(ai_draft_score) FROM submission_question_grades WHERE submission_id = ?), 0)
-		  WHERE id = ?`, sub.ID, sub.ID,
+		    SET ai_draft_total = ?, final_total = NULL, review_status = ?, confirmed_at = NULL
+		  WHERE id = ?`,
+		totalDraft, model.StatusAIDraft, sub.ID,
 	); err != nil {
-		return fmt.Errorf("recompute total: %w", err)
+		return fmt.Errorf("update submission total: %w", err)
 	}
 	return nil
 }

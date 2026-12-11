@@ -18,7 +18,7 @@ test('上传瘦身:重复选同一文件 → 瘦身日志 + SHA-256 秒传 + 绑
   await createDemoAssignment(page);
 
   await page.locator('aside').getByRole('button', { name: /收图与初评/ }).click();
-  const fileInput = page.locator('input[type="file"][multiple]');
+  const fileInput = page.locator('input[type="file"][multiple]').first();
   await expect(fileInput).toBeAttached();
 
   // 填写学号与姓名后第一次上传:瘦身日志区出现,含体积对比与 WebP 编码信息

@@ -1,10 +1,13 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Alert } from 'antd';
 import type {
   AnalyticsResponse,
   AssignmentDetail,
   AssignmentSummary,
+  ConnectionProbe,
   GradeProgress,
   L3CheckItem,
+  ProbeOverridePayload,
   QuestionItem,
   QuestionPayload,
   RubricAnalyzePayload,
@@ -12,6 +15,7 @@ import type {
   RuntimeSettings,
   SubmissionDetail,
   TeacherProfile,
+  UploadProgressState,
 } from './api/client';
 import {
   confirmSubmission,
@@ -22,6 +26,7 @@ import {
   deleteQuestion,
   deleteSubmission,
   fetchAnalytics,
+  fetchAiStatus,
   fetchAssignmentDetail,
   fetchAssignments,
   fetchCurrentUser,
@@ -34,7 +39,6 @@ import {
   regradeSubmission,
   fetchSettings,
   guestTeacher,
-  reverseRubricImage,
   saveSettings,
   setUnauthorizedHandler,
   testLlmConnection,
@@ -45,14 +49,18 @@ import {
   uploadHomeworkImage,
 } from './api/client';
 import { Header } from './components/Header';
+import { LogDrawer } from './components/LogDrawer';
 import { Sidebar } from './components/Sidebar';
+import { StartupIntroOverlay } from './components/StartupIntroOverlay';
 import { ToastViewport, useToasts } from './components/Toast';
+import { GlassButton } from './components/liquid-glass';
 import { clearPrefetchCache, usePrefetchNext } from './hooks/usePrefetchNext';
 import { OverviewPage } from './pages/OverviewPage';
 import type { PageId, ReviewMode, UploadLogItem } from './types';
 import { slimImageBeforeUpload } from './utils/imageSlimmer';
 import type { SlimmedImageResult } from './utils/imageSlimmer';
 import { COMPS_EXAMPLE_QUESTIONS } from './utils/compsExample';
+import { isStartupAnimationEnabled, setStartupAnimationEnabled } from './utils/startupAnimation';
 
 // 子页面按需加载：首屏只打包 OverviewPage，其余页面切到时才下载对应 chunk。
 const AnalyticsPage = React.lazy(() =>
@@ -94,17 +102,66 @@ export default function App(): React.ReactElement {
   const [selectedQuestionIdx, setSelectedQuestionIdx] = useState(0);
   const [analytics, setAnalytics] = useState<AnalyticsResponse | null>(null);
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null);
+  const [logDrawerOpen, setLogDrawerOpen] = useState(false);
   const [uploadLogs, setUploadLogs] = useState<UploadLogItem[]>([]);
-  // 上传进度：current/total 为第几份，percent 为整体百分比
-  const [uploadProgress, setUploadProgress] = useState<{
-    current: number;
-    total: number;
-    percent: number;
-  } | null>(null);
+  // 上传进度：currentFile/total 为 1-based 整数文件序号，percent 为整体百分比
+  const [uploadProgress, setUploadProgress] = useState<UploadProgressState | null>(null);
   // 批量初评进度（后端 /grade-progress 轮询）
   const [gradingProgress, setGradingProgress] = useState<GradeProgress | null>(null);
   const [busy, setBusy] = useState(false);
+  // 浪漫启动主题动画开关（持久化在 localStorage，可在设置页随时开关与预览）
+  const [startupAnimEnabled, setStartupAnimEnabledState] = useState<boolean>(() =>
+    isStartupAnimationEnabled(),
+  );
+  const [startupIntroOpen, setStartupIntroOpen] = useState<boolean>(() =>
+    isStartupAnimationEnabled(),
+  );
+  const handleToggleStartupAnim = useCallback((enabled: boolean) => {
+    setStartupAnimEnabledState(enabled);
+    setStartupAnimationEnabled(enabled);
+  }, []);
+  // 启动及配置变更时自动检测 AI 服务连通性；连通失败时禁用所有 AI 操作，防止误触失败
+  const [aiStatus, setAiStatus] = useState<{
+    checked: boolean;
+    checking: boolean;
+    ok: boolean;
+    detail: string;
+    endpoint: string;
+  }>({
+    checked: false,
+    checking: true,
+    ok: false,
+    detail: '',
+    endpoint: '',
+  });
   const { toasts, notify } = useToasts();
+
+  const aiAvailable = aiStatus.checked && aiStatus.ok;
+  const aiUnavailableReason = aiStatus.checking
+    ? '正在检测 AI 服务连通性…'
+    : `AI 服务未连通（${aiStatus.detail || '请先在引擎设置检查服务地址'}），已暂停 AI 操作`;
+
+  const probeAiConnectivity = useCallback(async () => {
+    setAiStatus((prev) => ({ ...prev, checking: true }));
+    try {
+      const probe = await fetchAiStatus();
+      setAiStatus({
+        checked: true,
+        checking: false,
+        ok: Boolean(probe?.ok),
+        detail: probe?.detail || (probe?.ok ? 'AI 服务已连通' : '无法连接到 AI 服务'),
+        endpoint: probe?.endpoint || '',
+      });
+    } catch (err) {
+      setAiStatus({
+        checked: true,
+        checking: false,
+        ok: false,
+        detail: err instanceof Error ? err.message : 'AI 连通性检测失败',
+        endpoint: '',
+      });
+    }
+  }, []);
 
   const refreshSeqRef = useRef(0);
   const inflightAbortRef = useRef<AbortController | null>(null);
@@ -148,6 +205,8 @@ export default function App(): React.ReactElement {
       const [list, cfg] = await Promise.all([fetchAssignments(), fetchSettings()]);
       setAssignments(list);
       setRuntimeSettings(cfg);
+      // 启动程序时自动检测 AI 服务连通性（非阻塞，失败时锁定 AI 操作并提示）
+      void probeAiConnectivity();
       if (list.length > 0) {
         const targetId =
           preferredId && list.some((a) => a.id === preferredId) ? preferredId : list[0].id;
@@ -157,7 +216,7 @@ export default function App(): React.ReactElement {
         clearActiveWorkspace();
       }
     },
-    [clearActiveWorkspace, refreshActiveAssignment],
+    [clearActiveWorkspace, probeAiConnectivity, refreshActiveAssignment],
   );
 
   useEffect(() => {
@@ -342,9 +401,9 @@ export default function App(): React.ReactElement {
     }
   };
 
-  // 删除本题标准参考图（保留采分清单与其他配置）
-  const handleClearReferenceImage = async (question: QuestionItem) => {
-    if (!activeId) return;
+  // 删除本题标准参考图（保留采分清单与其他配置，不覆盖未保存编辑）
+  const handleClearReferenceImage = async (question: QuestionItem): Promise<boolean> => {
+    if (!activeId) return false;
     setBusy(true);
     try {
       await updateQuestion(question.id, {
@@ -363,8 +422,10 @@ export default function App(): React.ReactElement {
       });
       await refreshActiveAssignment(activeId);
       notify('成功', 'success');
-    } catch {
-      notify('失败', 'error');
+      return true;
+    } catch (err) {
+      notify(`失败：${(err as Error).message || '删除失败'}`, 'error');
+      return false;
     } finally {
       setBusy(false);
     }
@@ -387,6 +448,10 @@ export default function App(): React.ReactElement {
 
   const handleRegradeAll = async (): Promise<void> => {
     if (!activeId) return;
+    if (!aiAvailable) {
+      notify(aiUnavailableReason, 'error');
+      return;
+    }
     setBusy(true);
     try {
       const res = await regradeAllAssignment(activeId);
@@ -413,22 +478,30 @@ export default function App(): React.ReactElement {
 
   const handleRegradeGrade = async (subId: number, gradeId: number, pageIndex: number): Promise<boolean> => {
     if (!activeId) return false;
+    if (!aiAvailable) {
+      notify(aiUnavailableReason, 'error');
+      return false;
+    }
     setBusy(true);
     try {
       await regradeGrade(subId, gradeId, pageIndex);
       const controller = new AbortController();
       inflightAbortRef.current?.abort();
       inflightAbortRef.current = controller;
-      const [d, q] = await Promise.all([
+      const [d, q, a, list] = await Promise.all([
         fetchAssignmentDetail(activeId, controller.signal),
         fetchReviewQueue(activeId, controller.signal),
+        fetchAnalytics(activeId, controller.signal),
+        fetchAssignments(controller.signal),
       ]);
       setDetail(d);
       setReviewQueue(q.items);
+      setAnalytics(a);
+      setAssignments(list);
       notify('成功', 'success');
       return true;
-    } catch {
-      notify('失败', 'error');
+    } catch (err) {
+      notify(`失败：${(err as Error).message || '重判失败'}`, 'error');
       return false;
     } finally {
       setBusy(false);
@@ -438,21 +511,29 @@ export default function App(): React.ReactElement {
   // 一键 AI 复测（单份）：按最新题目要求重判当前学生的全部题目
   const handleRegradeCurrent = async (): Promise<void> => {
     if (!activeId || !currentSub) return;
+    if (!aiAvailable) {
+      notify(aiUnavailableReason, 'error');
+      return;
+    }
     setBusy(true);
     try {
       await regradeSubmission(currentSub.id);
       const controller = new AbortController();
       inflightAbortRef.current?.abort();
       inflightAbortRef.current = controller;
-      const [d, q] = await Promise.all([
+      const [d, q, a, list] = await Promise.all([
         fetchAssignmentDetail(activeId, controller.signal),
         fetchReviewQueue(activeId, controller.signal),
+        fetchAnalytics(activeId, controller.signal),
+        fetchAssignments(controller.signal),
       ]);
       setDetail(d);
       setReviewQueue(q.items);
+      setAnalytics(a);
+      setAssignments(list);
       notify('本份 AI 复测完成', 'success');
-    } catch {
-      notify('失败', 'error');
+    } catch (err) {
+      notify(`失败：${(err as Error).message || '复测失败'}`, 'error');
     } finally {
       setBusy(false);
     }
@@ -463,6 +544,10 @@ export default function App(): React.ReactElement {
   const handleAnalyzeRubric = async (
     payload: RubricAnalyzePayload,
   ): Promise<RubricAnalyzeResult | null> => {
+    if (!aiAvailable) {
+      notify(aiUnavailableReason, 'error');
+      return null;
+    }
     try {
       const res = await analyzeRubric(payload);
       notify(`采分点分析完成（${res.checklist_items.length} 项）`, 'success');
@@ -473,47 +558,44 @@ export default function App(): React.ReactElement {
     }
   };
 
-  const handleReverseRubric = async (
-    question: QuestionItem,
+  // 上传标准参考图（走 /api/images/upload + XHR 进度，绝不触发 OCR 或修改采分清单）
+  const handleUploadReferenceImage = async (
     file: File,
-    overrides?: Partial<QuestionPayload>,
-  ) => {
-    if (!activeId) return;
+    onProgress: (percent: number) => void,
+    persistQuestion?: QuestionItem | null,
+  ): Promise<{ asset_id: number; preview_url: string } | null> => {
     setBusy(true);
     try {
-      const slim = await slimImageBeforeUpload(file, 2560);
-      const capabilityTier = overrides?.capability_tier ?? question.capability_tier;
-      const res = await reverseRubricImage(capabilityTier, slim.file);
-      // 参考图只传图不推导：采分核查清单不随上传/替换/删除参考图变化，
-      // 仅由「AI 分析采分点」读取图片+题目+标准答案推导回填；
-      // 表单里未保存的清单编辑经 overrides 一并带上，避免被旧题目数据覆盖。
-      const keepPlugin = question.verifier_plugin ?? res.verifier_plugin;
-      const keepParams =
-        Object.keys(question.verifier_params_json || {}).length > 0
-          ? question.verifier_params_json
-          : Object.keys(res.verifier_params || {}).length > 0
-            ? res.verifier_params
-            : question.verifier_params_json;
-      await updateQuestion(question.id, {
-        order_index: overrides?.order_index ?? question.order_index,
-        question_no: overrides?.question_no ?? question.question_no,
-        title: overrides?.title ?? question.title,
-        capability_tier: capabilityTier,
-        max_score: overrides?.max_score ?? question.max_score,
-        reference_image_id: res.reference_image_id,
-        diagram_as_scoring_point:
-          overrides?.diagram_as_scoring_point ?? question.diagram_as_scoring_point,
-        standard_answer: overrides?.standard_answer ?? question.standard_answer,
-        verifier_plugin: keepPlugin,
-        verifier_params_json: keepParams,
-        checklist_items_json:
-          overrides?.checklist_items_json ?? question.checklist_items_json,
-        custom_prompt: overrides?.custom_prompt ?? question.custom_prompt,
-      });
-      await refreshActiveAssignment(activeId);
+      let uploadFile = file;
+      try {
+        const slim = await slimImageBeforeUpload(file, 2560);
+        uploadFile = slim.file;
+      } catch {
+        uploadFile = file;
+      }
+      const uploaded = await uploadHomeworkImage(uploadFile, onProgress);
+      if (persistQuestion && activeId) {
+        await updateQuestion(persistQuestion.id, {
+          order_index: persistQuestion.order_index,
+          question_no: persistQuestion.question_no,
+          title: persistQuestion.title,
+          capability_tier: persistQuestion.capability_tier,
+          max_score: persistQuestion.max_score,
+          reference_image_id: uploaded.asset_id,
+          diagram_as_scoring_point: persistQuestion.diagram_as_scoring_point,
+          verifier_plugin: persistQuestion.verifier_plugin,
+          verifier_params_json: persistQuestion.verifier_params_json,
+          checklist_items_json: persistQuestion.checklist_items_json,
+          custom_prompt: persistQuestion.custom_prompt,
+          standard_answer: persistQuestion.standard_answer,
+        });
+        await refreshActiveAssignment(activeId);
+      }
       notify('成功', 'success');
-    } catch {
-      notify('失败', 'error');
+      return { asset_id: uploaded.asset_id, preview_url: uploaded.preview_url };
+    } catch (err) {
+      notify(`失败：${(err as Error).message || '上传失败'}`, 'error');
+      return null;
     } finally {
       setBusy(false);
     }
@@ -545,7 +627,7 @@ export default function App(): React.ReactElement {
     }
   }, []);
 
-  // 单张瘦身上传（单学生 / 批量上传共用）：按全局序号推改进度并产出瘦身日志条目。
+  // 单张瘦身上传（单学生 / 批量上传共用）：按全局整数序号推进度并产出瘦身日志条目。
   const uploadFilesWithProgress = async (
     files: File[],
     startOffset: number,
@@ -554,12 +636,22 @@ export default function App(): React.ReactElement {
   ): Promise<number[]> => {
     const assetIds: number[] = [];
     for (const [i, f] of files.entries()) {
+      const currentFile = startOffset + i + 1;
+      setUploadProgress({
+        currentFile,
+        total: totalCount,
+        percent: Math.round(((startOffset + i) / totalCount) * 100),
+      });
       const slim: SlimmedImageResult = await slimImageBeforeUpload(f, 2560);
       const uploaded = await uploadHomeworkImage(slim.file, (p) => {
+        const clampedP = Math.min(100, Math.max(0, p));
         setUploadProgress({
-          current: startOffset + i + p / 100,
+          currentFile,
           total: totalCount,
-          percent: Math.round(((startOffset + i + p / 100) / totalCount) * 100),
+          percent: Math.min(
+            100,
+            Math.round(((startOffset + i + clampedP / 100) / totalCount) * 100),
+          ),
         });
       });
       assetIds.push(uploaded.asset_id);
@@ -582,17 +674,17 @@ export default function App(): React.ReactElement {
   ): Promise<boolean> => {
     if (files.length === 0 || !activeId) return false;
     setBusy(true);
-    setUploadProgress({ current: 0, total: files.length, percent: 0 });
+    setUploadProgress({ currentFile: 1, total: files.length, percent: 0 });
     try {
       const newLogs: UploadLogItem[] = [];
       const assetIds = await uploadFilesWithProgress(files, 0, files.length, newLogs);
-      setUploadProgress({ current: files.length, total: files.length, percent: 100 });
+      setUploadProgress({ currentFile: files.length, total: files.length, percent: 100 });
       await createSubmission(activeId, studentNo, studentName, assetIds);
       setUploadLogs((prev) => [...newLogs, ...prev]);
       // 先刷新提交列表（判分进行中也能看到新提交），再执行初评
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
-      if (autoGrade) {
+      if (autoGrade && aiAvailable) {
         await runGradingWithProgress(activeId);
       }
       await refreshActiveAssignment(activeId);
@@ -617,7 +709,7 @@ export default function App(): React.ReactElement {
     if (groups.length === 0 || !activeId) return false;
     const totalCount = groups.reduce((acc, g) => acc + g.files.length, 0);
     setBusy(true);
-    setUploadProgress({ current: 0, total: totalCount, percent: 0 });
+    setUploadProgress({ currentFile: 1, total: totalCount, percent: 0 });
     try {
       const newLogs: UploadLogItem[] = [];
       let done = 0;
@@ -626,12 +718,12 @@ export default function App(): React.ReactElement {
         done += g.files.length;
         await createSubmission(activeId, g.student_no, g.student_name, assetIds);
       }
-      setUploadProgress({ current: totalCount, total: totalCount, percent: 100 });
+      setUploadProgress({ currentFile: totalCount, total: totalCount, percent: 100 });
       setUploadLogs((prev) => [...newLogs, ...prev]);
       // 先刷新提交列表（判分进行中也能看到新提交），再一键判分
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
-      if (autoGrade) {
+      if (autoGrade && aiAvailable) {
         await runGradingWithProgress(activeId);
       }
       await refreshActiveAssignment(activeId);
@@ -672,6 +764,10 @@ export default function App(): React.ReactElement {
 
   const handleTriggerGrading = async () => {
     if (!activeId) return;
+    if (!aiAvailable) {
+      notify(aiUnavailableReason, 'error');
+      return;
+    }
     setBusy(true);
     try {
       await runGradingWithProgress(activeId);
@@ -777,6 +873,7 @@ export default function App(): React.ReactElement {
     try {
       const payload: Partial<RuntimeSettings> = {
         ocr_prompt: runtimeSettings.ocr_prompt,
+        analyze_rubric_prompt: runtimeSettings.analyze_rubric_prompt ?? '',
         llm_api_base_url: runtimeSettings.llm_api_base_url,
         llm_api_key: newLlmKey.trim() ? newLlmKey : '',
         llm_model_name: runtimeSettings.llm_model_name,
@@ -785,6 +882,7 @@ export default function App(): React.ReactElement {
       const saved = await saveSettings(payload);
       setRuntimeSettings(saved);
       notify('成功', 'success');
+      void probeAiConnectivity();
       return true;
     } catch {
       notify('失败', 'error');
@@ -795,29 +893,67 @@ export default function App(): React.ReactElement {
   };
 
   // 连通性探测不动全局 busy，避免整页表单被禁用造成闪烁；按钮自身的加载态由 SettingsPage 维护。
-  const handleTestOcr = async () => {
+  const handleTestOcr = async (override?: ProbeOverridePayload): Promise<ConnectionProbe | null> => {
     try {
-      const probe = await testOcrConnection();
-      notify(probe.ok ? '成功' : '失败', probe.ok ? 'success' : 'error');
-    } catch {
-      notify('失败', 'error');
+      const probe = await testOcrConnection(override);
+      if (!override || override.llm_api_base_url === runtimeSettings?.llm_api_base_url) {
+        setAiStatus({
+          checked: true,
+          checking: false,
+          ok: Boolean(probe.ok),
+          detail: probe.detail || '',
+          endpoint: probe.endpoint || '',
+        });
+      }
+      notify(probe.ok ? '成功' : probe.detail || '失败', probe.ok ? 'success' : 'error');
+      return probe;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : '失败';
+      notify(detail, 'error');
+      return { ok: false, endpoint: override?.llm_api_base_url ?? '', detail };
     }
   };
 
-  const handleTestLlm = async (): Promise<string[]> => {
+  const handleTestLlm = async (override?: ProbeOverridePayload): Promise<ConnectionProbe | null> => {
     try {
-      const probe = await testLlmConnection();
-      notify(probe.ok ? '成功' : '失败', probe.ok ? 'success' : 'error');
-      return probe.models ?? [];
-    } catch {
-      notify('失败', 'error');
-      return [];
+      const probe = await testLlmConnection(override);
+      if (!override || override.llm_api_base_url === runtimeSettings?.llm_api_base_url) {
+        setAiStatus({
+          checked: true,
+          checking: false,
+          ok: Boolean(probe.ok),
+          detail: probe.detail || '',
+          endpoint: probe.endpoint || '',
+        });
+      }
+      notify(probe.ok ? '成功' : probe.detail || '失败', probe.ok ? 'success' : 'error');
+      return probe;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : '失败';
+      notify(detail, 'error');
+      return { ok: false, endpoint: override?.llm_api_base_url ?? '', detail };
     }
   };
+
+  const handleToggleSidebar = useCallback(() => {
+    setSidebarCollapsed((c) => !c);
+  }, []);
+  const handleGoReview = useCallback(() => {
+    setPage('review');
+  }, []);
+  const handleOpenLogs = useCallback(() => {
+    setLogDrawerOpen(true);
+  }, []);
+  const handleSelectAssignmentCb = useCallback(
+    (id: number) => {
+      void handleSelectAssignment(id);
+    },
+    [handleSelectAssignment],
+  );
 
   if (!authChecked) {
     return (
-      <div className="grid min-h-screen place-items-center bg-slate-50 text-sm text-slate-500">
+      <div className="lg-ambient-stage grid min-h-screen place-items-center text-sm text-slate-600">
         正在校验教师登录状态…
       </div>
     );
@@ -825,7 +961,7 @@ export default function App(): React.ReactElement {
 
   if (!currentUser) {
     return (
-      <div className="grid min-h-screen place-items-center bg-slate-50 p-4 text-sm text-slate-500">
+      <div className="lg-ambient-stage grid min-h-screen place-items-center p-4 text-sm text-slate-600">
         正在准备工作台…
         <ToastViewport toasts={toasts} />
       </div>
@@ -835,12 +971,12 @@ export default function App(): React.ReactElement {
   const pendingCount = detail?.pending_review_count ?? 0;
 
   return (
-    <div className="flex min-h-screen bg-slate-50 text-slate-900">
+    <div className="lg-ambient-stage flex min-h-screen text-slate-900">
       <Sidebar
         page={page}
         onNavigate={setPage}
         collapsed={sidebarCollapsed}
-        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        onToggleCollapse={handleToggleSidebar}
         detail={detail}
         currentUser={currentUser}
       />
@@ -850,16 +986,62 @@ export default function App(): React.ReactElement {
           page={page}
           assignments={assignments}
           activeId={activeId}
-          onSelectAssignment={(id) => void handleSelectAssignment(id)}
-          onGoReview={() => setPage('review')}
+          onSelectAssignment={handleSelectAssignmentCb}
+          onGoReview={handleGoReview}
+          onOpenLogs={handleOpenLogs}
           pendingCount={pendingCount}
         />
 
+        <LogDrawer
+          open={logDrawerOpen}
+          onClose={() => setLogDrawerOpen(false)}
+          isAdmin={currentUser.role === 'admin'}
+        />
+
         <ToastViewport toasts={toasts} />
+        <StartupIntroOverlay open={startupIntroOpen} onFinish={() => setStartupIntroOpen(false)} />
+
+        {aiStatus.checked && !aiStatus.ok && (
+          <div data-testid="ai-connectivity-banner" className="px-6 pt-3">
+            <Alert
+              type="error"
+              showIcon
+              message="AI 服务连通性检测失败，已禁用 AI 初评、AI 复测与 AI 分析采分点操作"
+              description={
+                <span className="text-xs text-slate-700">
+                  {aiStatus.detail || '无法连接到已配置的大模型/OCR 服务'}
+                  {aiStatus.endpoint ? `（当前地址：${aiStatus.endpoint}）` : ''}
+                  。上传答卷、人工复核与成绩导出等非 AI 功能仍可正常使用。
+                </span>
+              }
+              action={
+                <div className="flex items-center gap-2">
+                  <GlassButton
+                    size="sm"
+                    disabled={aiStatus.checking}
+                    onClick={() => void probeAiConnectivity()}
+                  >
+                    {aiStatus.checking ? '检测中…' : '重新检测'}
+                  </GlassButton>
+                  {page !== 'settings' && (
+                    <GlassButton
+                      size="sm"
+                      material="tinted"
+                      className="bg-[#3291ff] text-white"
+                      onClick={() => setPage('settings')}
+                    >
+                      前往引擎设置
+                    </GlassButton>
+                  )}
+                </div>
+              }
+            />
+          </div>
+        )}
 
         <main className={page === 'review' ? 'min-w-0 flex-1' : 'min-w-0 flex-1 px-6 py-5'}>
           <Suspense
-            fallback={<div className="p-6 text-sm text-slate-500">正在加载页面…</div>}
+            fallback={<div className="p-6 text-sm text-slate-600">正在加载页面…</div>}
           >
           {page === 'overview' && (
             <OverviewPage
@@ -879,10 +1061,12 @@ export default function App(): React.ReactElement {
               selectedQuestionIdx={selectedQuestionIdx}
               onSelectQuestionIdx={setSelectedQuestionIdx}
               busy={busy}
+              aiAvailable={aiAvailable}
+              aiUnavailableReason={aiUnavailableReason}
               onCreateQuestion={handleCreateQuestion}
               onUpdateQuestion={handleUpdateQuestion}
               onDeleteQuestion={handleDeleteQuestion}
-              onReverseRubric={handleReverseRubric}
+              onUploadReferenceImage={handleUploadReferenceImage}
               onAnalyzeRubric={handleAnalyzeRubric}
               onClearReferenceImage={handleClearReferenceImage}
               onGoOverview={() => setPage('overview')}
@@ -897,6 +1081,8 @@ export default function App(): React.ReactElement {
               uploadProgress={uploadProgress}
               gradingProgress={gradingProgress}
               busy={busy}
+              aiAvailable={aiAvailable}
+              aiUnavailableReason={aiUnavailableReason}
               onUploadHomework={handleUploadHomework}
               onBatchUploadHomework={handleBatchUploadHomework}
               onSaveRoster={handleSaveRoster}
@@ -933,6 +1119,8 @@ export default function App(): React.ReactElement {
               onRegradeAll={handleRegradeAll}
               onRegradeCurrent={handleRegradeCurrent}
               busy={busy}
+              aiAvailable={aiAvailable}
+              aiUnavailableReason={aiUnavailableReason}
               onGoOverview={() => setPage('overview')}
               onGoUpload={() => setPage('upload')}
             />
@@ -956,6 +1144,10 @@ export default function App(): React.ReactElement {
               onSaveSettings={handleSaveSettings}
               onTestOcr={handleTestOcr}
               onTestLlm={handleTestLlm}
+              onOpenLogs={() => setLogDrawerOpen(true)}
+              startupAnimEnabled={startupAnimEnabled}
+              onToggleStartupAnim={handleToggleStartupAnim}
+              onPreviewStartupAnim={() => setStartupIntroOpen(true)}
             />
           )}
           </Suspense>

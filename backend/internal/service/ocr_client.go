@@ -13,6 +13,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"smartgrader/backend/internal/applog"
+	"smartgrader/backend/internal/config"
 )
 
 const (
@@ -56,10 +59,7 @@ func (c OCRConfig) withDefaults() OCRConfig {
 		c.Mode = ModeOpenAIVision
 	}
 	if strings.TrimSpace(c.BaseURL) == "" {
-		c.BaseURL = "http://localhost:8080"
-	}
-	if strings.TrimSpace(c.ModelName) == "" {
-		c.ModelName = "mmpro"
+		c.BaseURL = config.DefaultLLMAPIBaseURL
 	}
 	if c.MaxImageSide <= 0 {
 		c.MaxImageSide = 1536
@@ -81,7 +81,7 @@ func (c OCRConfig) withDefaults() OCRConfig {
 
 // EndpointURL returns the normalized OCR request endpoint URL.
 func (c OCRConfig) EndpointURL() string {
-	base := strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
+	base := NormalizeOpenAIBaseURL(c.BaseURL)
 	if strings.HasSuffix(base, "/chat/completions") {
 		return base
 	}
@@ -90,8 +90,7 @@ func (c OCRConfig) EndpointURL() string {
 
 // ModelsURL returns the OpenAI-compatible /models URL for health checks.
 func (c OCRConfig) ModelsURL() string {
-	base := strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
-	base = strings.TrimSuffix(base, "/chat/completions")
+	base := NormalizeOpenAIBaseURL(c.BaseURL)
 	return base + "/models"
 }
 
@@ -163,14 +162,44 @@ func NewOCRClient(cfg OCRConfig, httpClient *http.Client) *OCRClient {
 	cfg = cfg.withDefaults()
 	hc := httpClient
 	if hc == nil {
-		hc = &http.Client{
-			Timeout: time.Duration(cfg.TimeoutSeconds * float64(time.Second)),
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+		hc = NewOutboundHTTPClient(time.Duration(cfg.TimeoutSeconds * float64(time.Second)))
 	}
 	return &OCRClient{Config: cfg, httpClient: hc}
+}
+
+func (c *OCRClient) resolveModelName(ctx context.Context) string {
+	if m := strings.TrimSpace(c.Config.ModelName); m != "" {
+		return m
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, c.Config.ModelsURL(), nil)
+	if err != nil {
+		return ""
+	}
+	if headers, err := c.Config.BuildHeaders(); err == nil {
+		req.Header = headers
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ""
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	var mResp struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &mResp) == nil && len(mResp.Data) > 0 && strings.TrimSpace(mResp.Data[0].ID) != "" {
+		picked := strings.TrimSpace(mResp.Data[0].ID)
+		applog.Info("ocr", fmt.Sprintf("未指定 OCR 模型名，已自动选用本地已加载模型: %s", picked), c.Config.ModelsURL())
+		return picked
+	}
+	return ""
 }
 
 // ParseImageBytes runs OCR on in-memory image bytes.
@@ -190,15 +219,18 @@ func (c *OCRClient) ParseImageFile(ctx context.Context, path string, hintStudent
 // HealthCheck probes OCR service reachability.
 func (c *OCRClient) HealthCheck(ctx context.Context) map[string]any {
 	url := c.Config.ModelsURL()
+	configuredModel := strings.TrimSpace(c.Config.ModelName)
 	method := http.MethodGet
 
 	headers, err := c.Config.BuildHeaders()
 	if err != nil {
+		applog.Error("ocr", "OCR 连通性测试失败", err.Error())
 		return map[string]any{
-			"ok":       false,
-			"mode":     string(c.Config.Mode),
-			"endpoint": url,
-			"detail":   err.Error(),
+			"ok":               false,
+			"mode":             string(c.Config.Mode),
+			"endpoint":         url,
+			"configured_model": configuredModel,
+			"detail":           err.Error(),
 		}
 	}
 
@@ -207,38 +239,85 @@ func (c *OCRClient) HealthCheck(ctx context.Context) map[string]any {
 
 	req, err := http.NewRequestWithContext(probeCtx, method, url, nil)
 	if err != nil {
+		detail := fmt.Sprintf("构造探测请求失败：%v", err)
+		applog.Error("ocr", "OCR 连通性测试失败", detail)
 		return map[string]any{
-			"ok":       false,
-			"mode":     string(c.Config.Mode),
-			"endpoint": url,
-			"detail":   fmt.Sprintf("构造探测请求失败：%v", err),
+			"ok":               false,
+			"mode":             string(c.Config.Mode),
+			"endpoint":         url,
+			"configured_model": configuredModel,
+			"detail":           detail,
 		}
 	}
 	req.Header = headers
 
+	start := time.Now()
 	resp, err := c.httpClient.Do(req)
+	latencyMs := time.Since(start).Milliseconds()
 	if err != nil {
+		detail := DiagnoseConnectError(url, err)
+		applog.Error("ocr", fmt.Sprintf("OCR 连通性测试失败 (耗时 %dms)", latencyMs), detail)
 		return map[string]any{
-			"ok":       false,
-			"mode":     string(c.Config.Mode),
-			"endpoint": url,
-			"detail":   fmt.Sprintf("无法连接OCR服务：%v", err),
+			"ok":               false,
+			"mode":             string(c.Config.Mode),
+			"endpoint":         url,
+			"configured_model": configuredModel,
+			"latency_ms":       latencyMs,
+			"detail":           detail,
 		}
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+	models := make([]string, 0)
+	if resp.StatusCode == http.StatusOK {
+		var mResp struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(respBody, &mResp) == nil {
+			for _, item := range mResp.Data {
+				if item.ID != "" {
+					models = append(models, item.ID)
+				}
+			}
+		}
+	}
 
 	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
-	detail := "OCR 转写服务网络可达"
+	modelMatched := configuredModel == ""
+	if configuredModel != "" {
+		for _, m := range models {
+			if m == configuredModel {
+				modelMatched = true
+				break
+			}
+		}
+	}
+
+	detail := fmt.Sprintf("OCR 转写服务网络可达（耗时 %dms，检测到 %d 个模型）", latencyMs, len(models))
 	if !ok {
-		detail = fmt.Sprintf("OCR 服务探测返回异常状态码 (%d)", resp.StatusCode)
+		detail = fmt.Sprintf("OCR 服务探测返回异常状态码 (%d)：%s", resp.StatusCode, truncateStr(string(respBody), 200))
+		applog.Error("ocr", fmt.Sprintf("OCR 连通性测试异常 HTTP %d", resp.StatusCode), fmt.Sprintf("endpoint=%s %s", url, detail))
+	} else if len(models) == 0 {
+		detail = fmt.Sprintf("OCR 服务已连通（耗时 %dms），但未检测到已加载模型，请先在 LM Studio 中加载支持视觉的模型。", latencyMs)
+		applog.Warn("ocr", "OCR 连通性测试：已连通但无已加载模型", url)
+	} else if configuredModel != "" && !modelMatched {
+		detail = fmt.Sprintf("OCR 服务已连通（耗时 %dms），但当前配置的模型 %q 不在已加载列表中。", latencyMs, configuredModel)
+		applog.Warn("ocr", detail, fmt.Sprintf("endpoint=%s models=%v", url, models))
+	} else {
+		applog.Info("ocr", detail, fmt.Sprintf("endpoint=%s models=%v", url, models))
 	}
 	return map[string]any{
-		"ok":          ok,
-		"mode":        string(c.Config.Mode),
-		"endpoint":    url,
-		"status_code": resp.StatusCode,
-		"detail":      detail,
+		"ok":               ok,
+		"mode":             string(c.Config.Mode),
+		"endpoint":         url,
+		"status_code":      resp.StatusCode,
+		"latency_ms":       latencyMs,
+		"models":           models,
+		"configured_model": configuredModel,
+		"model_matched":    modelMatched,
+		"detail":           detail,
 	}
 }
 
@@ -256,8 +335,9 @@ func (c *OCRClient) postOpenAIVisionOCR(ctx context.Context, rawBytes []byte) (*
 	if sysPrompt == "" {
 		sysPrompt = OpenAIVisionSystemPrompt
 	}
+	modelName := c.resolveModelName(ctx)
 	payload := map[string]any{
-		"model":       c.Config.ModelName,
+		"model":       modelName,
 		"temperature": 0.0,
 		"max_tokens":  c.Config.MaxTokens,
 		"messages": []map[string]any{
@@ -290,9 +370,12 @@ func (c *OCRClient) postOpenAIVisionOCR(ctx context.Context, rawBytes []byte) (*
 		}
 		req.Header = headers.Clone()
 
+		start := time.Now()
 		resp, doErr := c.httpClient.Do(req)
 		if doErr != nil {
-			lastErr = &OCRError{Message: fmt.Sprintf("调用本地多模态 OCR 网络/超时异常: %v", doErr)}
+			diag := DiagnoseConnectError(endpoint, doErr)
+			applog.Error("ocr", fmt.Sprintf("视觉 OCR 调用失败 (attempt=%d, model=%s, 耗时=%dms)", attempt+1, modelName, time.Since(start).Milliseconds()), diag)
+			lastErr = &OCRError{Message: diag}
 			if attempt < c.Config.MaxRetries && ctx.Err() == nil {
 				if sleepErr := sleepBackoff(ctx, c.Config.RetryBackoffBase, attempt); sleepErr != nil {
 					return nil, lastErr
@@ -329,6 +412,7 @@ func (c *OCRClient) postOpenAIVisionOCR(ctx context.Context, rawBytes []byte) (*
 		}
 
 		if resp.StatusCode != http.StatusOK {
+			applog.Error("ocr", fmt.Sprintf("视觉 OCR 返回 HTTP %d (model=%s)", resp.StatusCode, modelName), truncateStr(string(respBody), 300))
 			return nil, classifyHTTPStatusError(resp.StatusCode, truncateStr(string(respBody), 300), "")
 		}
 

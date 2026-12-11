@@ -85,17 +85,21 @@ func RegradeSubmission(
 		return fmt.Errorf("submission %d not found", subID)
 	}
 
-	var firstAsset *model.ImageAsset
-	if len(target.PageImageIDs) > 0 {
-		firstAsset, _ = findImageAssetByID(conn, target.PageImageIDs[0])
+	assets := make([]*model.ImageAsset, 0, len(target.PageImageIDs))
+	for _, pid := range target.PageImageIDs {
+		if a, err := findImageAssetByID(conn, pid); err == nil {
+			assets = append(assets, a)
+		} else {
+			assets = append(assets, nil)
+		}
 	}
 	ocrClient := BuildOCRClientFromSettings(cfg, rt)
 	llmClient := BuildLLMClientFromSettings(cfg, rt)
-	ocrResp, err := parseSubmissionPageImage(ctx, ocrClient, firstAsset, target.StudentNo)
+	pages, err := ocrSubmissionPages(ctx, ocrClient, assets, target.StudentNo)
 	if err != nil {
 		return err
 	}
-	return persistSubmissionGrades(ctx, conn, *target, questions, firstAsset, ocrResp, llmClient, storageDir)
+	return persistSubmissionGradesMultiPage(ctx, conn, *target, questions, pages, llmClient, storageDir)
 }
 
 // RegradeAllAssignments 一键 AI 复测：按最新题目要求（标准答案/自定义提示词/清单/相关性门禁）
@@ -122,15 +126,19 @@ func RegradeAllAssignments(
 
 	regraded := 0
 	for _, sub := range subs {
-		var firstAsset *model.ImageAsset
-		if len(sub.PageImageIDs) > 0 {
-			firstAsset, _ = findImageAssetByID(conn, sub.PageImageIDs[0])
+		assets := make([]*model.ImageAsset, 0, len(sub.PageImageIDs))
+		for _, pid := range sub.PageImageIDs {
+			if a, err := findImageAssetByID(conn, pid); err == nil {
+				assets = append(assets, a)
+			} else {
+				assets = append(assets, nil)
+			}
 		}
-		ocrResp, err := parseSubmissionPageImage(ctx, ocrClient, firstAsset, sub.StudentNo)
+		pages, err := ocrSubmissionPages(ctx, ocrClient, assets, sub.StudentNo)
 		if err != nil {
 			return regraded, err
 		}
-		if err := persistSubmissionGrades(ctx, conn, sub, questions, firstAsset, ocrResp, llmClient, storageDir); err != nil {
+		if err := persistSubmissionGradesMultiPage(ctx, conn, sub, questions, pages, llmClient, storageDir); err != nil {
 			return regraded, err
 		}
 		regraded++

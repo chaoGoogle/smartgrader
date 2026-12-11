@@ -762,19 +762,23 @@ func (s *Server) handleRegradeGrade(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	var ownerID int64
-	err = s.db.QueryRow(
-		`SELECT a.owner_id FROM submissions sub JOIN assignments a ON a.id = sub.assignment_id WHERE sub.id = ?`,
-		subID,
-	).Scan(&ownerID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "未找到提交记录")
+	assignmentID, status, msg := s.findSubmissionParentAssignment(subID, user.ID)
+	if status != 0 {
+		writeError(w, status, msg)
 		return
 	}
-	if ownerID != user.ID && user.Role != "admin" {
-		writeError(w, http.StatusForbidden, "无权改判该学生的提交")
+	if service.IsGrading(assignmentID) {
+		writeError(w, http.StatusConflict, "该任务正在批量初评中，请稍候查看进度")
 		return
 	}
+	var gradeSubID int64
+	if err := s.db.QueryRow(
+		`SELECT submission_id FROM submission_question_grades WHERE id = ?`, gid,
+	).Scan(&gradeSubID); err != nil || gradeSubID != subID {
+		writeError(w, http.StatusNotFound, "未找到该答卷对应的题目评分记录")
+		return
+	}
+
 	var req regradeGradeRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -788,7 +792,8 @@ func (s *Server) handleRegradeGrade(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "未找到提交记录")
 		return
 	}
-	if err := service.RegradeGradePage(r.Context(), s.db, s.cfg, sub, gid, req.PageIndex); err != nil {
+	rt := s.loadRuntimeSettings(true)
+	if err := service.RegradeGradePage(r.Context(), s.db, s.cfg, s.storageDir, sub, gid, req.PageIndex, &rt); err != nil {
 		writeError(w, http.StatusInternalServerError, "改判失败："+err.Error())
 		return
 	}
@@ -808,8 +813,13 @@ func (s *Server) handleRegradeSubmission(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if _, status, msg := s.findSubmissionParentAssignment(subID, user.ID); status != 0 {
+	assignmentID, status, msg := s.findSubmissionParentAssignment(subID, user.ID)
+	if status != 0 {
 		writeError(w, status, msg)
+		return
+	}
+	if service.IsGrading(assignmentID) {
+		writeError(w, http.StatusConflict, "该任务正在批量初评中，请稍候查看进度")
 		return
 	}
 	rt := s.loadRuntimeSettings(true)

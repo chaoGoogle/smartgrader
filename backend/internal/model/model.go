@@ -166,6 +166,7 @@ type VerifierPluginMeta struct {
 // RuntimeSettings matches the frontend RuntimeSettings payload on /api/settings.
 type RuntimeSettings struct {
 	OcrPrompt                  string               `json:"ocr_prompt"`
+	AnalyzeRubricPrompt        string               `json:"analyze_rubric_prompt"`
 	LLMAPIBaseURL              string               `json:"llm_api_base_url"`
 	LLMAPIKey                  string               `json:"llm_api_key"`
 	LLMModelName               string               `json:"llm_model_name"`

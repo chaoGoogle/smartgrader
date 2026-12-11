@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -12,10 +13,44 @@ import (
 	"syscall"
 	"time"
 
+	"smartgrader/backend/internal/applog"
 	"smartgrader/backend/internal/config"
 	"smartgrader/backend/internal/db"
 	"smartgrader/backend/internal/server"
 )
+
+func listLANIPv4s() []string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var ips []string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			var ip net.IP
+			switch v := addr.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+				continue
+			}
+			if v4 := ip.To4(); v4 != nil {
+				ips = append(ips, v4.String())
+			}
+		}
+	}
+	return ips
+}
 
 func main() {
 	cfg := config.Load()
@@ -31,29 +66,35 @@ func main() {
 
 	srv := server.New(cfg, conn)
 
-	port := strings.TrimSpace(os.Getenv("PORT"))
-	if port == "" {
-		port = "8000"
-	}
+	listenAddr := cfg.ListenAddr()
+	localURL := cfg.LocalAccessURL()
 
 	httpServer := &http.Server{
-		Addr:              fmt.Sprintf(":%s", port),
+		Addr:              listenAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 
 	go func() {
-		log.Printf("SmartGrader Go server listening on http://0.0.0.0:%s", port)
+		applog.Infof("server", "SmartGrader 服务已启动，本机访问地址: %s", localURL)
+		if cfg.Host == "" || cfg.Host == "0.0.0.0" || cfg.Host == "::" {
+			for _, lanIP := range listLANIPv4s() {
+				applog.Infof("server", "局域网访问地址: http://%s:%s", lanIP, cfg.Port)
+			}
+		}
+		applog.Info("server", fmt.Sprintf("默认模型接口: %s (模型: %s)", cfg.LLMAPIBaseURL, strings.TrimSpace(cfg.LLMModelName)), "可在「引擎设置」页随时覆盖并测试连通性")
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server error: %v", err)
 		}
 	}()
 
 	<-stop
-	log.Printf("Shutting down SmartGrader server...")
+	applog.Info("server", "正在关闭 SmartGrader 服务...")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := httpServer.Shutdown(ctx); err != nil {
