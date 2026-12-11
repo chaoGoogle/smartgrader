@@ -10,6 +10,14 @@ export interface TeacherProfile {
  * 与 Go 后端 /api/* 生产路由一一对应。
  */
 
+export interface RosterEntry {
+  student_no: string;
+  student_name: string;
+  grade?: string;
+  class_name?: string;
+  note?: string;
+}
+
 export interface AssignmentSummary {
   id: number;
   title: string;
@@ -17,7 +25,7 @@ export interface AssignmentSummary {
   total_score: number;
   question_count: number;
   roster_count: number;
-  roster_json: Array<{ student_no: string; student_name: string; note?: string }>;
+  roster_json: RosterEntry[];
   submitted_count: number;
   graded_count: number;
   confirmed_count: number;
@@ -93,7 +101,7 @@ export interface AnalyticsResponse {
 
 export interface AssignmentDetail extends AssignmentSummary {
   questions: QuestionItem[];
-  missing_students: Array<{ student_no: string; student_name: string; note?: string }>;
+  missing_students: RosterEntry[];
 }
 
 export interface L2StepDiff {
@@ -291,7 +299,7 @@ export function createAssignment(payload: {
   title: string;
   course_name?: string;
   total_score?: number;
-  roster_json?: Array<{ student_no: string; student_name: string; note?: string }>;
+  roster_json?: RosterEntry[];
 }): Promise<AssignmentSummary> {
   return requestJson('/api/assignments', {
     method: 'POST',
@@ -307,7 +315,7 @@ export function updateAssignment(
     title?: string;
     course_name?: string;
     total_score?: number;
-    roster_json?: Array<{ student_no: string; student_name: string; note?: string }>;
+    roster_json?: RosterEntry[];
   },
 ): Promise<AssignmentSummary> {
   return requestJson(`/api/assignments/${assignmentId}`, {

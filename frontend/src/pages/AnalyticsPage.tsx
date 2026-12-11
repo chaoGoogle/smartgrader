@@ -6,6 +6,11 @@ import { EmptyState } from '../components/EmptyState';
 import { GlassButton, GlassCard } from '../components/liquid-glass';
 import { getTierLabel } from '../types';
 import { classifyScoreLevel, getScoreRateTone, SCORE_LEVEL_STYLE } from '../utils/scoreColors';
+import {
+  buildGradeClassTree,
+  buildRosterMap,
+  formatStudentClassLabel,
+} from '../utils/roster';
 
 interface AnalyticsPageProps {
   detail: AssignmentDetail | null;
@@ -24,6 +29,8 @@ export function AnalyticsPage({
   const [exportError, setExportError] = useState<string | null>(null);
   const [studentSearch, setStudentSearch] = useState('');
   const [studentStatusFilter, setStudentStatusFilter] = useState<string>('all');
+  const [selectedGrade, setSelectedGrade] = useState<string>('all');
+  const [selectedClass, setSelectedClass] = useState<string>('all');
   const [statsScope, setStatsScope] = useState<'all' | 'confirmed'>(analytics?.stats_scope ?? 'all');
   const [scopedStats, setScopedStats] = useState<AnalyticsResponse['question_stats'] | null>(null);
   const [scopeLoading, setScopeLoading] = useState(false);
@@ -32,7 +39,22 @@ export function AnalyticsPage({
   useEffect(() => {
     setStatsScope(analytics?.stats_scope ?? 'all');
     setScopedStats(null);
+    setSelectedGrade('all');
+    setSelectedClass('all');
   }, [analytics]);
+
+  const rosterMap = useMemo(
+    () => buildRosterMap(detail?.roster_json ?? []),
+    [detail?.roster_json],
+  );
+  const gradeClassTree = useMemo(
+    () => buildGradeClassTree(detail?.roster_json ?? []),
+    [detail?.roster_json],
+  );
+  const availableClasses = useMemo(() => {
+    if (selectedGrade === 'all') return gradeClassTree.allClasses;
+    return gradeClassTree.classesByGrade[selectedGrade] ?? [];
+  }, [gradeClassTree, selectedGrade]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -101,6 +123,24 @@ export function AnalyticsPage({
     () => [
       { title: '学号', dataIndex: 'student_no', key: 'student_no', render: (v: string) => <span className="font-mono">{v}</span> },
       { title: '姓名', dataIndex: 'student_name', key: 'student_name', render: (v: string) => <span className="font-medium text-slate-900">{v}</span> },
+      ...(gradeClassTree.hasClassification
+        ? [
+            {
+              title: '年级 / 班级',
+              key: 'grade_class',
+              render: (_v: unknown, row: AnalyticsResponse['student_rows'][number]) => {
+                const lbl = formatStudentClassLabel(rosterMap.get(row.student_no.trim().toLowerCase()));
+                return lbl ? (
+                  <Tag color="geekblue" className="!mr-0">
+                    {lbl}
+                  </Tag>
+                ) : (
+                  <span className="text-xs text-slate-400">未分类</span>
+                );
+              },
+            },
+          ]
+        : []),
       {
         title: '初评总分',
         dataIndex: 'ai_draft_total',
@@ -133,8 +173,45 @@ export function AnalyticsPage({
         },
       },
     ],
-    [effectiveTotalScore],
+    [effectiveTotalScore, gradeClassTree.hasClassification, rosterMap],
   );
+
+  // 按年级 / 班级聚合对比统计
+  const classComparisonRows = useMemo(() => {
+    if (!gradeClassTree.hasClassification) return [];
+    const rows = analytics?.student_rows ?? [];
+    const buckets = new Map<
+      string,
+      { key: string; grade: string; className: string; submitted: number; confirmed: number; scoreSum: number; scoreCnt: number }
+    >();
+    for (const r of rows) {
+      const entry = rosterMap.get(r.student_no.trim().toLowerCase());
+      const g = (entry?.grade ?? '').trim() || '未分年级';
+      const c = (entry?.class_name ?? '').trim() || '未分班';
+      const key = `${g}__${c}`;
+      let b = buckets.get(key);
+      if (!b) {
+        b = { key, grade: g, className: c, submitted: 0, confirmed: 0, scoreSum: 0, scoreCnt: 0 };
+        buckets.set(key, b);
+      }
+      b.submitted += 1;
+      if (r.review_status === 'teacher_confirmed') {
+        b.confirmed += 1;
+        if (r.final_total !== null) {
+          b.scoreSum += r.final_total;
+          b.scoreCnt += 1;
+        }
+      } else if (r.review_status === 'ai_draft') {
+        b.scoreSum += r.ai_draft_total;
+        b.scoreCnt += 1;
+      }
+    }
+    return [...buckets.values()].sort(
+      (a, b) =>
+        a.grade.localeCompare(b.grade, 'zh-CN', { numeric: true }) ||
+        a.className.localeCompare(b.className, 'zh-CN', { numeric: true }),
+    );
+  }, [analytics?.student_rows, gradeClassTree.hasClassification, rosterMap]);
 
   const filteredStudentRows = useMemo(() => {
     const rows = analytics?.student_rows ?? [];
@@ -142,6 +219,11 @@ export function AnalyticsPage({
     return rows.filter((row) => {
       if (studentStatusFilter !== 'all' && row.review_status !== studentStatusFilter) {
         return false;
+      }
+      if (selectedGrade !== 'all' || selectedClass !== 'all') {
+        const entry = rosterMap.get(row.student_no.trim().toLowerCase());
+        if (selectedGrade !== 'all' && (entry?.grade ?? '').trim() !== selectedGrade) return false;
+        if (selectedClass !== 'all' && (entry?.class_name ?? '').trim() !== selectedClass) return false;
       }
       if (
         kw &&
@@ -152,7 +234,7 @@ export function AnalyticsPage({
       }
       return true;
     });
-  }, [analytics?.student_rows, studentSearch, studentStatusFilter]);
+  }, [analytics?.student_rows, studentSearch, studentStatusFilter, rosterMap, selectedGrade, selectedClass]);
 
   if (!detail || !analytics) {
     return (
@@ -368,6 +450,36 @@ export function AnalyticsPage({
         )}
       </Card>
 
+      {/* 按年级 / 班级成绩对比（存在年级/班级分类时展示） */}
+      {gradeClassTree.hasClassification && classComparisonRows.length > 0 && (
+        <Card styles={{ body: { padding: 0 } }} title="按年级 / 班级成绩对比">
+          <Table
+            rowKey="key"
+            size="small"
+            pagination={false}
+            dataSource={classComparisonRows}
+            columns={[
+              { title: '年级', dataIndex: 'grade', key: 'grade' },
+              { title: '班级', dataIndex: 'className', key: 'className', render: (v: string) => <span className="font-medium text-slate-900">{v}</span> },
+              { title: '已提交', dataIndex: 'submitted', key: 'submitted', render: (v: number) => `${v} 份` },
+              { title: '已终审', dataIndex: 'confirmed', key: 'confirmed', render: (v: number) => `${v} 份` },
+              {
+                title: '班级均分',
+                key: 'avg',
+                render: (_v, row) =>
+                  row.scoreCnt > 0 ? (
+                    <span className="font-semibold text-indigo-700">
+                      {(row.scoreSum / row.scoreCnt).toFixed(1)} / {effectiveTotalScore}
+                    </span>
+                  ) : (
+                    <span className="text-slate-400">--</span>
+                  ),
+              },
+            ]}
+          />
+        </Card>
+      )}
+
       {/* 学生成绩明细表 */}
       <Card
         styles={{ body: { padding: 0 } }}
@@ -375,6 +487,42 @@ export function AnalyticsPage({
         extra={
           student_rows.length > 0 ? (
             <div className="flex flex-wrap items-center gap-2">
+              {gradeClassTree.hasClassification && gradeClassTree.grades.length > 0 && (
+                <Select
+                  size="small"
+                  aria-label="学情按年级筛选"
+                  value={selectedGrade}
+                  onChange={(nextGrade: string) => {
+                    setSelectedGrade(nextGrade);
+                    if (nextGrade === 'all') {
+                      setSelectedClass('all');
+                    } else {
+                      const allowed = gradeClassTree.classesByGrade[nextGrade] ?? [];
+                      if (selectedClass !== 'all' && !allowed.includes(selectedClass)) {
+                        setSelectedClass('all');
+                      }
+                    }
+                  }}
+                  className="!w-28"
+                  options={[
+                    { value: 'all', label: '全部年级' },
+                    ...gradeClassTree.grades.map((g) => ({ value: g, label: g })),
+                  ]}
+                />
+              )}
+              {gradeClassTree.hasClassification && availableClasses.length > 0 && (
+                <Select
+                  size="small"
+                  aria-label="学情按班级筛选"
+                  value={selectedClass}
+                  onChange={(v: string) => setSelectedClass(v)}
+                  className="!w-32"
+                  options={[
+                    { value: 'all', label: selectedGrade === 'all' ? '全部班级' : `${selectedGrade}全部班` },
+                    ...availableClasses.map((c) => ({ value: c, label: c })),
+                  ]}
+                />
+              )}
               <Input
                 size="small"
                 allowClear

@@ -47,13 +47,24 @@ func ExportAssignmentExcel(conn *sql.DB, assignmentID int64, official bool) ([]b
 
 	var roster []model.RosterEntry
 	_ = json.Unmarshal([]byte(rosterRaw), &roster)
+	rosterByNo := make(map[string]model.RosterEntry, len(roster))
+	hasGradeOrClass := false
+	for _, r := range roster {
+		key := strings.ToLower(strings.TrimSpace(r.StudentNo))
+		if key != "" {
+			rosterByNo[key] = r
+		}
+		if strings.TrimSpace(r.Grade) != "" || strings.TrimSpace(r.ClassName) != "" {
+			hasGradeOrClass = true
+		}
+	}
 	submittedNo := make(map[string]bool, len(subs))
 	for _, s := range subs {
-		submittedNo[strings.TrimSpace(s.StudentNo)] = true
+		submittedNo[strings.ToLower(strings.TrimSpace(s.StudentNo))] = true
 	}
 	missingRoster := make([]model.RosterEntry, 0)
 	for _, r := range roster {
-		sno := strings.TrimSpace(r.StudentNo)
+		sno := strings.ToLower(strings.TrimSpace(r.StudentNo))
 		if sno != "" && !submittedNo[sno] {
 			missingRoster = append(missingRoster, r)
 		}
@@ -116,8 +127,11 @@ func ExportAssignmentExcel(conn *sql.DB, assignmentID int64, official bool) ([]b
 	banner := security.SanitizeExcelCell(fmt.Sprintf("%s %s（%s）%s", titlePrefix, title, courseName, missingNote))
 	_ = f.SetCellValue(summarySheet, "A1", banner)
 
-	headers := make([]string, 0, len(questions)+6)
+	headers := make([]string, 0, len(questions)+8)
 	headers = append(headers, "学号", "姓名")
+	if hasGradeOrClass {
+		headers = append(headers, "年级", "班级")
+	}
 	for _, q := range questions {
 		headers = append(headers, fmt.Sprintf("%s (%g分)", q.QuestionNo, q.MaxScore))
 	}
@@ -145,6 +159,11 @@ func ExportAssignmentExcel(conn *sql.DB, assignmentID int64, official bool) ([]b
 
 		setSummaryCell(security.SanitizeExcelCell(sub.StudentNo))
 		setSummaryCell(security.SanitizeExcelCell(sub.StudentName))
+		if hasGradeOrClass {
+			entry := rosterByNo[strings.ToLower(strings.TrimSpace(sub.StudentNo))]
+			setSummaryCell(security.SanitizeExcelCell(entry.Grade))
+			setSummaryCell(security.SanitizeExcelCell(entry.ClassName))
+		}
 
 		for _, q := range questions {
 			g, ok := subGrades[q.ID]
@@ -191,6 +210,10 @@ func ExportAssignmentExcel(conn *sql.DB, assignmentID int64, official bool) ([]b
 		}
 		setMissingCell(security.SanitizeExcelCell(mr.StudentNo))
 		setMissingCell(security.SanitizeExcelCell(mr.StudentName))
+		if hasGradeOrClass {
+			setMissingCell(security.SanitizeExcelCell(mr.Grade))
+			setMissingCell(security.SanitizeExcelCell(mr.ClassName))
+		}
 		for range questions {
 			setMissingCell("缺交")
 		}
@@ -205,6 +228,9 @@ func ExportAssignmentExcel(conn *sql.DB, assignmentID int64, official bool) ([]b
 		const missingSheet = "缺交名单"
 		if _, err := f.NewSheet(missingSheet); err == nil {
 			missingHeaders := []string{"学号", "姓名", "状态", "备注"}
+			if hasGradeOrClass {
+				missingHeaders = []string{"学号", "姓名", "年级", "班级", "状态", "备注"}
+			}
 			for colIdx, h := range missingHeaders {
 				cell, _ := excelize.CoordinatesToCellName(colIdx+1, 1)
 				_ = f.SetCellValue(missingSheet, cell, security.SanitizeExcelCell(h))
@@ -217,6 +243,16 @@ func ExportAssignmentExcel(conn *sql.DB, assignmentID int64, official bool) ([]b
 					security.SanitizeExcelCell(mr.StudentName),
 					"未提交(缺交)",
 					security.SanitizeExcelCell(mr.Note),
+				}
+				if hasGradeOrClass {
+					vals = []any{
+						security.SanitizeExcelCell(mr.StudentNo),
+						security.SanitizeExcelCell(mr.StudentName),
+						security.SanitizeExcelCell(mr.Grade),
+						security.SanitizeExcelCell(mr.ClassName),
+						"未提交(缺交)",
+						security.SanitizeExcelCell(mr.Note),
+					}
 				}
 				for cIdx, v := range vals {
 					cell, _ := excelize.CoordinatesToCellName(cIdx+1, rowNum)

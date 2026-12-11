@@ -110,23 +110,31 @@ func fallbackSplitCSVLines(text string) [][]string {
 }
 
 // extractRosterRows 从二维文本提取学生名单：
-// 前 5 行内逐行独立探测，仅当单行同时包含「学号」与「姓名/名字」表头时才锁定列索引（防止大标题行跨行污染）。
+// 前 5 行内逐行独立探测，仅当单行同时包含「学号」与「姓名/名字」表头时才锁定列索引（防止大标题行跨行污染）；
+// 同时自动识别可选的「年级 / 届」与「班级 / 行政班」列，无表头时兼容 2~4 列（学号,姓名[,年级[,班级]]）。
 func extractRosterRows(rows [][]string) []model.RosterEntry {
-	noCol, nameCol := -1, -1
+	noCol, nameCol, gradeCol, classCol := -1, -1, -1, -1
 	headerRow := -1
 	for i := 0; i < len(rows) && i < 5; i++ {
-		rowNoCol, rowNameCol := -1, -1
+		rowNoCol, rowNameCol, rowGradeCol, rowClassCol := -1, -1, -1, -1
 		for j, cell := range rows[i] {
 			c := strings.TrimSpace(cell)
-			if rowNoCol < 0 && strings.Contains(c, "学号") {
+			cl := strings.ToLower(c)
+			if rowNoCol < 0 && (strings.Contains(c, "学号") || cl == "student_no") {
 				rowNoCol = j
 			}
-			if rowNameCol < 0 && (strings.Contains(c, "姓名") || strings.Contains(c, "名字")) {
+			if rowNameCol < 0 && (strings.Contains(c, "姓名") || strings.Contains(c, "名字") || cl == "student_name") {
 				rowNameCol = j
+			}
+			if rowGradeCol < 0 && (strings.Contains(c, "年级") || c == "届" || cl == "grade") {
+				rowGradeCol = j
+			}
+			if rowClassCol < 0 && (strings.Contains(c, "班级") || strings.Contains(c, "行政班") || strings.Contains(c, "自然班") || c == "班别" || cl == "class" || cl == "class_name") {
+				rowClassCol = j
 			}
 		}
 		if rowNoCol >= 0 && rowNameCol >= 0 {
-			noCol, nameCol = rowNoCol, rowNameCol
+			noCol, nameCol, gradeCol, classCol = rowNoCol, rowNameCol, rowGradeCol, rowClassCol
 			headerRow = i
 			break
 		}
@@ -141,16 +149,38 @@ func extractRosterRows(rows [][]string) []model.RosterEntry {
 		noCol, nameCol = 0, 1
 	}
 	for i := start; i < len(rows); i++ {
-		no := normalizeStudentNo(cellAt(rows[i], noCol))
+		row := rows[i]
+		no := normalizeStudentNo(cellAt(row, noCol))
 		if no == "" || seen[no] {
 			continue
 		}
-		name := strings.TrimSpace(cellAt(rows[i], nameCol))
+		name := strings.TrimSpace(cellAt(row, nameCol))
 		if name == "" {
 			name = no
 		}
+		grade := ""
+		className := ""
+		if headerRow >= 0 {
+			grade = cellAt(row, gradeCol)
+			className = cellAt(row, classCol)
+		} else if len(row) >= 4 {
+			grade = cellAt(row, 2)
+			className = cellAt(row, 3)
+		} else if len(row) == 3 {
+			c2 := cellAt(row, 2)
+			if (strings.HasSuffix(c2, "级") || strings.Contains(c2, "年级")) && !strings.Contains(c2, "班") {
+				grade = c2
+			} else {
+				className = c2
+			}
+		}
 		seen[no] = true
-		out = append(out, model.RosterEntry{StudentNo: no, StudentName: name})
+		out = append(out, model.RosterEntry{
+			StudentNo:   no,
+			StudentName: name,
+			Grade:       grade,
+			ClassName:   className,
+		})
 	}
 	return out
 }

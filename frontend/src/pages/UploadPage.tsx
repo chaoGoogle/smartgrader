@@ -5,6 +5,7 @@ import type { ColumnsType } from 'antd/es/table';
 import {
   AssignmentDetail,
   GradeProgress,
+  RosterEntry,
   SubmissionDetail,
   UploadProgressState,
 } from '../api/client';
@@ -12,7 +13,14 @@ import { EmptyState } from '../components/EmptyState';
 import { GlassButton, GlassTabs } from '../components/liquid-glass';
 import { Checkbox } from '../components/liquid-glass/controls/Checkbox';
 import { UploadLogItem } from '../types';
-import { matchStudentNoFromFilename, parseRosterText } from '../utils/roster';
+import {
+  buildGradeClassTree,
+  buildRosterMap,
+  formatRosterText,
+  formatStudentClassLabel,
+  matchStudentNoFromFilename,
+  parseRosterText,
+} from '../utils/roster';
 
 const IMAGE_EXT_RE = /\.(jpe?g|png|webp|bmp|gif)$/i;
 const HEIC_EXT_RE = /\.(heic|heif)$/i;
@@ -37,10 +45,8 @@ interface UploadPageProps {
     groups: Array<{ student_no: string; student_name: string; files: File[]; mode?: 'replace' | 'append' }>,
     autoGrade: boolean,
   ) => Promise<{ ok: boolean; failedStudentNos: string[] }>;
-  onSaveRoster: (roster: Array<{ student_no: string; student_name: string }>) => Promise<boolean>;
-  onImportRosterFile: (
-    file: File,
-  ) => Promise<Array<{ student_no: string; student_name: string }>>;
+  onSaveRoster: (roster: RosterEntry[]) => Promise<boolean>;
+  onImportRosterFile: (file: File) => Promise<RosterEntry[]>;
   onTriggerGrading: () => Promise<void>;
   onDeleteSubmission: (submissionId: number, studentName: string) => Promise<void>;
   onOpenReviewForStudent: (submissionId: number) => void;
@@ -84,23 +90,63 @@ export function UploadPage({
   const [pending, setPending] = useState<PendingPhoto[]>([]);
   const [rosterModalOpen, setRosterModalOpen] = useState(false);
   const [rosterDraft, setRosterDraft] = useState('');
+  const [rosterDefaultGrade, setRosterDefaultGrade] = useState('');
+  const [rosterDefaultClass, setRosterDefaultClass] = useState('');
   const [rosterError, setRosterError] = useState('');
   const [rosterImporting, setRosterImporting] = useState(false);
+  // 年级 -> 同年级班级 级联筛选状态
+  const [selectedGrade, setSelectedGrade] = useState<string>('all');
+  const [selectedClass, setSelectedClass] = useState<string>('all');
   const [conflictModal, setConflictModal] = useState<{
     kind: 'single' | 'batch';
     studentLabels: string[];
     onChoose: (mode: 'append' | 'replace') => void;
   } | null>(null);
 
-  // 切换作业任务时自动清空待上传队列与错误提示，防止跨作业误传
+  // 切换作业任务时自动清空待上传队列、筛选与错误提示，防止跨作业误传
   useEffect(() => {
     setPending([]);
     setLocalError('');
     setStudentNo('');
     setStudentName('');
+    setSelectedGrade('all');
+    setSelectedClass('all');
   }, [detail?.id]);
 
   const submittedNoSet = useMemo(() => new Set(submissions.map((s) => s.student_no)), [submissions]);
+
+  const rosterMap = useMemo(
+    () => buildRosterMap(detail?.roster_json ?? []),
+    [detail?.roster_json],
+  );
+  const gradeClassTree = useMemo(
+    () => buildGradeClassTree(detail?.roster_json ?? []),
+    [detail?.roster_json],
+  );
+  const availableClasses = useMemo(() => {
+    if (selectedGrade === 'all') return gradeClassTree.allClasses;
+    return gradeClassTree.classesByGrade[selectedGrade] ?? [];
+  }, [gradeClassTree, selectedGrade]);
+
+  const handleGradeFilterChange = (nextGrade: string) => {
+    setSelectedGrade(nextGrade);
+    if (nextGrade === 'all') {
+      setSelectedClass('all');
+    } else {
+      const allowed = gradeClassTree.classesByGrade[nextGrade] ?? [];
+      if (selectedClass !== 'all' && !allowed.includes(selectedClass)) {
+        setSelectedClass('all');
+      }
+    }
+  };
+
+  const matchesGradeClass = (sno: string): boolean => {
+    if (selectedGrade === 'all' && selectedClass === 'all') return true;
+    const entry = rosterMap.get(sno.trim().toLowerCase());
+    if (selectedGrade !== 'all' && (entry?.grade ?? '').trim() !== selectedGrade) return false;
+    if (selectedClass !== 'all' && (entry?.class_name ?? '').trim() !== selectedClass) return false;
+    return true;
+  };
 
   // 学生索引：已提交 > 名单/缺交，供搜索选择与批量绑定；同名学号以已提交姓名为准。
   const studentIndex = useMemo(() => {
@@ -119,9 +165,29 @@ export function UploadPage({
   const studentOptions = useMemo(
     () =>
       [...studentIndex.entries()]
+        .filter(([no]) => matchesGradeClass(no))
         .sort((a, b) => a[0].localeCompare(b[0]))
-        .map(([no, name]) => ({ value: no, label: `${name} (${no})` })),
-    [studentIndex],
+        .map(([no, name]) => {
+          const clsLabel = formatStudentClassLabel(rosterMap.get(no.trim().toLowerCase()));
+          return {
+            value: no,
+            label: clsLabel ? `${name} (${no}) · ${clsLabel}` : `${name} (${no})`,
+          };
+        }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [studentIndex, rosterMap, selectedGrade, selectedClass],
+  );
+
+  const filteredMissingStudents = useMemo(
+    () => (detail?.missing_students ?? []).filter((m) => matchesGradeClass(m.student_no)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [detail?.missing_students, rosterMap, selectedGrade, selectedClass],
+  );
+
+  const filteredSubmissions = useMemo(
+    () => submissions.filter((s) => matchesGradeClass(s.student_no)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [submissions, rosterMap, selectedGrade, selectedClass],
   );
 
   const filterStudentOption = (input: string, option?: { value?: string; label?: string }) => {
@@ -276,25 +342,32 @@ export function UploadPage({
   };
 
   const openRosterModal = () => {
-    setRosterDraft(
-      detail.roster_json.map((r) => `${r.student_no},${r.student_name}`).join('\n'),
-    );
+    setRosterDraft(formatRosterText(detail.roster_json));
+    setRosterDefaultGrade('');
+    setRosterDefaultClass('');
     setRosterError('');
     setRosterModalOpen(true);
   };
 
-  // Excel / CSV 导入：解析为草案并与现有名单合并（同学号以导入内容覆盖），回填文本域供教师确认。
+  // Excel / CSV 导入：解析为草案并与现有名单合并（同学号以导入内容覆盖，缺省年级/班级自动套用顶部默认值）。
   const handleRosterFile = async (file: File) => {
     setRosterImporting(true);
     setRosterError('');
     try {
       const imported = await onImportRosterFile(file);
-      const map = new Map<string, { student_no: string; student_name: string }>();
+      const defGrade = rosterDefaultGrade.trim();
+      const defClass = rosterDefaultClass.trim();
+      const map = new Map<string, RosterEntry>();
       for (const r of parseRosterText(rosterDraft)) map.set(r.student_no, r);
-      for (const r of imported) map.set(r.student_no, r);
-      setRosterDraft(
-        [...map.values()].map((r) => `${r.student_no},${r.student_name}`).join('\n'),
-      );
+      for (const r of imported) {
+        const merged: RosterEntry = {
+          ...r,
+          grade: (r.grade ?? '').trim() || defGrade || undefined,
+          class_name: (r.class_name ?? '').trim() || defClass || undefined,
+        };
+        map.set(r.student_no, merged);
+      }
+      setRosterDraft(formatRosterText([...map.values()]));
     } catch (err) {
       setRosterError((err as Error).message || '名单文件解析失败');
     } finally {
@@ -312,6 +385,24 @@ export function UploadPage({
   const columns: ColumnsType<SubmissionDetail> = [
     { title: '学号', dataIndex: 'student_no', key: 'student_no', render: (v: string) => <span className="font-mono">{v}</span> },
     { title: '姓名', dataIndex: 'student_name', key: 'student_name', render: (v: string) => <span className="font-medium text-slate-900">{v}</span> },
+    ...(gradeClassTree.hasClassification
+      ? [
+          {
+            title: '年级 / 班级',
+            key: 'grade_class',
+            render: (_v: unknown, s: SubmissionDetail) => {
+              const lbl = formatStudentClassLabel(rosterMap.get(s.student_no.trim().toLowerCase()));
+              return lbl ? (
+                <Tag color="geekblue" className="!mr-0">
+                  {lbl}
+                </Tag>
+              ) : (
+                <span className="text-xs text-slate-400">未分类</span>
+              );
+            },
+          },
+        ]
+      : []),
     { title: '页数', key: 'pages', render: (_v, s) => `${s.pages.length} 页` },
     { title: '状态', key: 'status', render: (_v, s) => statusTag(s) },
     {
@@ -649,47 +740,90 @@ export function UploadPage({
         {localError && <p className="mt-3 text-center text-sm font-medium text-rose-600">{localError}</p>}
       </Card>
 
-      {/* 学生名单与未提交快捷填入 */}
+      {/* 学生名单与年级/班级级联筛选 + 未提交快捷填入 */}
       <Card
         variant="outlined"
         title={
           <span className="text-base font-semibold text-slate-900">
             学生名单（{detail.roster_count}）
-            {detail.missing_students.length > 0 && (
+            {filteredMissingStudents.length > 0 && (
               <span className="ml-2 text-sm font-normal text-amber-700">
-                未提交 {detail.missing_students.length}
+                未提交 {filteredMissingStudents.length}
+                {selectedGrade !== 'all' || selectedClass !== 'all'
+                  ? ` / 全班 ${detail.missing_students.length}`
+                  : ''}
               </span>
             )}
           </span>
         }
         extra={
-          <Button size="small" disabled={busy} onClick={openRosterModal}>
-            导入 / 更新名单
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {gradeClassTree.hasClassification && (
+              <>
+                {gradeClassTree.grades.length > 0 && (
+                  <Select
+                    size="small"
+                    aria-label="按年级筛选"
+                    value={selectedGrade}
+                    onChange={handleGradeFilterChange}
+                    style={{ minWidth: 112 }}
+                    options={[
+                      { value: 'all', label: '全部年级' },
+                      ...gradeClassTree.grades.map((g) => ({ value: g, label: g })),
+                    ]}
+                  />
+                )}
+                {availableClasses.length > 0 && (
+                  <Select
+                    size="small"
+                    aria-label="按班级筛选"
+                    value={selectedClass}
+                    onChange={(v: string) => setSelectedClass(v)}
+                    style={{ minWidth: 120 }}
+                    options={[
+                      { value: 'all', label: selectedGrade === 'all' ? '全部班级' : `${selectedGrade}全部班` },
+                      ...availableClasses.map((c) => ({ value: c, label: c })),
+                    ]}
+                  />
+                )}
+              </>
+            )}
+            <Button size="small" disabled={busy} onClick={openRosterModal}>
+              导入 / 更新名单
+            </Button>
+          </div>
         }
       >
         <div className="mb-3 text-xs text-slate-600">
-          名单用于批量上传绑定与学生搜索；点击缺交学生自动填入上方学号与姓名。
+          名单支持按「年级 → 同年级多班级」分类筛选，联动上方学生选择与下方已提交列表；点击缺交学生自动填入上方学号与姓名。
         </div>
-        {detail.missing_students.length > 0 ? (
+        {filteredMissingStudents.length > 0 ? (
           <div className="flex flex-wrap gap-2">
-            {detail.missing_students.map((m) => (
-              <Button
-                key={m.student_no}
-                disabled={busy}
-                onClick={() => {
-                  setStudentNo(m.student_no);
-                  setStudentName(m.student_name);
-                  setLocalError('');
-                }}
-              >
-                {m.student_name} ({m.student_no})
-              </Button>
-            ))}
+            {filteredMissingStudents.map((m) => {
+              const clsLabel = formatStudentClassLabel(m);
+              return (
+                <Button
+                  key={m.student_no}
+                  disabled={busy}
+                  onClick={() => {
+                    setStudentNo(m.student_no);
+                    setStudentName(m.student_name);
+                    setLocalError('');
+                  }}
+                >
+                  {m.student_name} ({m.student_no})
+                  {clsLabel ? <span className="ml-1 text-xs text-indigo-600">· {clsLabel}</span> : null}
+                </Button>
+              );
+            })}
           </div>
         ) : (
           <div className="text-sm text-slate-600">
-            {detail.roster_count > 0 ? '名单学生均已提交。' : '尚未导入名单：点击右上角「导入 / 更新名单」粘贴「学号,姓名」。'}
+            {detail.roster_count > 0
+              ? selectedGrade !== 'all' || selectedClass !== 'all'
+                ? '当前筛选年级/班级下的学生均已提交。'
+                : '名单学生均已提交。'
+              : '尚未导入名单：点击右上角「导入 / 更新名单」粘贴「学号,姓名,年级,班级」。'}
           </div>
         )}
       </Card>
@@ -697,7 +831,7 @@ export function UploadPage({
       {/* 名单导入弹窗 */}
       <Modal
         open={rosterModalOpen}
-        title="导入学生名单"
+        title="导入学生名单（支持年级与同年级多班级）"
         okText="保存名单"
         cancelText="取消"
         confirmLoading={busy}
@@ -706,7 +840,10 @@ export function UploadPage({
           setRosterError('');
         }}
         onOk={async () => {
-          const parsed = parseRosterText(rosterDraft);
+          const parsed = parseRosterText(rosterDraft, {
+            grade: rosterDefaultGrade,
+            class_name: rosterDefaultClass,
+          });
           if (parsed.length === 0) {
             setRosterError('请至少填写一行「学号,姓名」');
             return;
@@ -718,9 +855,33 @@ export function UploadPage({
           }
         }}
       >
+        <div className="mb-3 grid grid-cols-1 gap-2 rounded-xl border border-slate-200 bg-slate-50 p-2.5 sm:grid-cols-2">
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-700">
+              默认年级（选填，补齐缺省行）
+            </label>
+            <Input
+              size="small"
+              value={rosterDefaultGrade}
+              onChange={(e) => setRosterDefaultGrade(e.target.value)}
+              placeholder="如：2024级 / 大二"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-700">
+              默认班级（选填，便于按班逐份导入）
+            </label>
+            <Input
+              size="small"
+              value={rosterDefaultClass}
+              onChange={(e) => setRosterDefaultClass(e.target.value)}
+              placeholder="如：计科1班 / 计科2班"
+            />
+          </div>
+        </div>
         <div className="mb-3 flex items-center justify-between gap-2">
           <span className="text-xs font-medium text-slate-700">
-            粘贴名单（每行：学号,姓名）
+            粘贴名单（每行：学号,姓名[,年级,班级]）
           </span>
           <Upload
             accept=".xlsx,.xlsm,.csv"
@@ -739,11 +900,11 @@ export function UploadPage({
           rows={8}
           value={rosterDraft}
           onChange={(e) => setRosterDraft(e.target.value)}
-          placeholder={'每行：学号,姓名\n202601,张小明\n202602,王雨桐'}
+          placeholder={'每行：学号,姓名,年级,班级（年级与班级选填）\n202601,张小明,2024级,计科1班\n202602,王雨桐,2024级,计科2班'}
         />
         <p className="mt-2 text-xs text-slate-600">
-          Excel 自动识别「学号 / 姓名」表头列（无表头时第 1 列学号、第 2 列姓名），学号去重、
-          数值尾 .0 清理；与现有名单合并时同学号以导入内容覆盖。保存后批量上传与复测队列即时生效。
+          Excel / CSV 自动识别「学号 / 姓名 / 年级 / 班级」表头列；按班逐份导入时可先填上方「默认年级/默认班级」，
+          系统会自动为新导入学生打标并与现有名单合并（同学号覆盖去重）。
         </p>
         {rosterError && <p className="mt-1 text-sm text-rose-600">{rosterError}</p>}
       </Modal>
@@ -823,7 +984,7 @@ export function UploadPage({
             size="middle"
             pagination={{ pageSize: 20, showSizeChanger: true, hideOnSinglePage: true }}
             columns={columns}
-            dataSource={submissions}
+            dataSource={filteredSubmissions}
             scroll={{ x: 820 }}
           />
         )}

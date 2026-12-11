@@ -70,6 +70,8 @@ type ImageAsset struct {
 type RosterEntry struct {
 	StudentNo   string `json:"student_no"`
 	StudentName string `json:"student_name"`
+	Grade       string `json:"grade,omitempty"`
+	ClassName   string `json:"class_name,omitempty"`
 	Note        string `json:"note,omitempty"`
 }
 

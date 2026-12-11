@@ -1,10 +1,10 @@
 import React, { useCallback, useMemo, useState } from 'react';
 import { Button, Card, Checkbox, Empty, Form, Input, InputNumber, Modal, Popconfirm, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { AssignmentSummary } from '../api/client';
+import { AssignmentSummary, RosterEntry } from '../api/client';
 import { GlassButton, GlassCard } from '../components/liquid-glass';
 import { PageId } from '../types';
-import { parseRosterText } from '../utils/roster';
+import { buildGradeClassTree, formatRosterText, parseRosterText } from '../utils/roster';
 
 /** 常见课程与满分预设：本课程「计算机组成与结构」置顶为默认，特殊情况再手动输入。 */
 const DEFAULT_COURSE = '计算机组成与结构';
@@ -19,8 +19,8 @@ interface OverviewPageProps {
     title: string;
     course_name: string;
     total_score: number;
-    roster?: Array<{ student_no: string; student_name: string }>;
-    roster_json?: Array<{ student_no: string; student_name: string; note?: string }>;
+    roster?: RosterEntry[];
+    roster_json?: RosterEntry[];
     with_examples?: boolean;
   }) => Promise<boolean>;
   onUpdateAssignment: (
@@ -29,7 +29,7 @@ interface OverviewPageProps {
       title?: string;
       course_name?: string;
       total_score?: number;
-      roster_json?: Array<{ student_no: string; student_name: string; note?: string }>;
+      roster_json?: RosterEntry[];
     },
   ) => Promise<boolean>;
   onDeleteAssignment: (assignmentId: number, title: string) => Promise<void>;
@@ -128,8 +128,8 @@ export function OverviewPage({
         setScoreSelect(CUSTOM);
         setScoreCustom(a.total_score);
       }
-      // 回填现有学生名单，避免编辑任务时把名单清空
-      setRosterText((a.roster_json ?? []).map((r) => `${r.student_no},${r.student_name}`).join('\n'));
+      // 回填现有学生名单（含年级、班级），避免编辑任务时丢弃分类信息
+      setRosterText(formatRosterText(a.roster_json ?? []));
       setFormError('');
       setModalOpen(true);
     },
@@ -180,14 +180,25 @@ export function OverviewPage({
         title: '作业名称',
         dataIndex: 'title',
         key: 'title',
-        render: (_v, a) => (
-          <div>
-            <div className="font-semibold text-slate-900">{a.title}</div>
-            <div className="text-xs text-slate-600">
-              {a.course_name} · 满分 {a.total_score} 分
+        render: (_v, a) => {
+          const tree = buildGradeClassTree(a.roster_json ?? []);
+          return (
+            <div>
+              <div className="font-semibold text-slate-900">{a.title}</div>
+              <div className="text-xs text-slate-600">
+                {a.course_name} · 满分 {a.total_score} 分
+                {tree.hasClassification && (
+                  <span className="ml-2 text-indigo-700">
+                    {tree.grades.length > 0 ? tree.grades.join(' / ') : ''}
+                    {tree.allClasses.length > 0
+                      ? `${tree.grades.length > 0 ? ' · ' : ''}${tree.allClasses.length} 个班`
+                      : ''}
+                  </span>
+                )}
+              </div>
             </div>
-          </div>
-        ),
+          );
+        },
       },
       {
         title: '题目数',

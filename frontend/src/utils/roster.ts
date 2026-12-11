@@ -1,17 +1,27 @@
+import type { RosterEntry } from '../api/client';
+
 /**
- * 学生名单文本解析：每行「学号,姓名」，支持英文逗号 / 中文逗号 / Tab 分隔；
- * 自动跳过常见表头行（含「学号」「姓名」），按学号去重（后者覆盖前者），姓名缺省时以学号兜底。
+ * 学生名单文本解析：支持 2~4 列：
+ * - 「学号,姓名」
+ * - 「学号,姓名,班级」（若第 3 列含「级/年级」且不含「班」，识别为年级）
+ * - 「学号,姓名,年级,班级」
+ * 支持英文逗号 / 中文逗号 / Tab 分隔，自动跳过表头行，按学号去重（后者覆盖前者）。
+ * 可传入 defaults（默认年级/默认班级），为缺省列自动补齐。
  */
 export function parseRosterText(
   text: string,
-): Array<{ student_no: string; student_name: string }> {
-  const map = new Map<string, { student_no: string; student_name: string }>();
+  defaults?: { grade?: string; class_name?: string },
+): RosterEntry[] {
+  const defGrade = (defaults?.grade ?? '').trim();
+  const defClass = (defaults?.class_name ?? '').trim();
+  const map = new Map<string, RosterEntry>();
   for (const rawLine of text.split(/\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
-    const [no, name] = line.split(/[,，\t]/).map((x) => x.trim());
+    const cols = line.split(/[,，\t]/).map((x) => x.trim());
+    const [no, name] = cols;
     if (!no) continue;
-    // 跳过表头行（如 "学号,姓名"、"学号\t名字"、"student_no,student_name"）
+    // 跳过表头行（如 "学号,姓名,年级,班级"、"学号\t名字"、"student_no,student_name"）
     const lowerNo = no.toLowerCase();
     const lowerName = (name || '').toLowerCase();
     if (
@@ -22,9 +32,107 @@ export function parseRosterText(
     ) {
       continue;
     }
-    map.set(no, { student_no: no, student_name: name || no });
+    let grade = '';
+    let className = '';
+    if (cols.length >= 4) {
+      grade = cols[2] || '';
+      className = cols[3] || '';
+    } else if (cols.length === 3) {
+      const c2 = cols[2] || '';
+      if ((c2.endsWith('级') || c2.includes('年级')) && !c2.includes('班')) {
+        grade = c2;
+      } else {
+        className = c2;
+      }
+    }
+    if (!grade && defGrade) grade = defGrade;
+    if (!className && defClass) className = defClass;
+
+    const entry: RosterEntry = { student_no: no, student_name: name || no };
+    if (grade) entry.grade = grade;
+    if (className) entry.class_name = className;
+    map.set(no, entry);
   }
   return [...map.values()];
+}
+
+/** 将学生名单格式化为多行文本（有年级或班级时输出 4 列「学号,姓名,年级,班级」，否则 2 列）。 */
+export function formatRosterText(roster: ReadonlyArray<RosterEntry>): string {
+  return roster
+    .map((r) => {
+      const g = (r.grade ?? '').trim();
+      const c = (r.class_name ?? '').trim();
+      if (g || c) {
+        return `${r.student_no},${r.student_name},${g},${c}`;
+      }
+      return `${r.student_no},${r.student_name}`;
+    })
+    .join('\n');
+}
+
+/** 构造按归一化（trim + lowercase）学号索引的花名册映射。 */
+export function buildRosterMap(roster: ReadonlyArray<RosterEntry>): Map<string, RosterEntry> {
+  const map = new Map<string, RosterEntry>();
+  for (const r of roster) {
+    const key = r.student_no.trim().toLowerCase();
+    if (key) map.set(key, r);
+  }
+  return map;
+}
+
+/** 格式化单名学生的「年级 · 班级」展示标签。 */
+export function formatStudentClassLabel(entry?: Pick<RosterEntry, 'grade' | 'class_name'> | null): string {
+  if (!entry) return '';
+  const g = (entry.grade ?? '').trim();
+  const c = (entry.class_name ?? '').trim();
+  if (g && c) return `${g} · ${c}`;
+  return g || c || '';
+}
+
+export interface GradeClassTree {
+  grades: string[];
+  classesByGrade: Record<string, string[]>;
+  allClasses: string[];
+  hasClassification: boolean;
+}
+
+/**
+ * 从花名册构建「年级 -> 同年级班级列表」级联树（自然序排列，如 1班 < 2班 < 10班）。
+ */
+export function buildGradeClassTree(roster: ReadonlyArray<RosterEntry>): GradeClassTree {
+  const gradeSet = new Set<string>();
+  const allClassSet = new Set<string>();
+  const byGradeMap = new Map<string, Set<string>>();
+
+  for (const r of roster) {
+    const g = (r.grade ?? '').trim();
+    const c = (r.class_name ?? '').trim();
+    if (g) gradeSet.add(g);
+    if (c) allClassSet.add(c);
+    if (g && c) {
+      let set = byGradeMap.get(g);
+      if (!set) {
+        set = new Set<string>();
+        byGradeMap.set(g, set);
+      }
+      set.add(c);
+    }
+  }
+
+  const natSort = (a: string, b: string) => a.localeCompare(b, 'zh-CN', { numeric: true });
+  const grades = [...gradeSet].sort(natSort);
+  const allClasses = [...allClassSet].sort(natSort);
+  const classesByGrade: Record<string, string[]> = {};
+  for (const [g, set] of byGradeMap.entries()) {
+    classesByGrade[g] = [...set].sort(natSort);
+  }
+
+  return {
+    grades,
+    classesByGrade,
+    allClasses,
+    hasClassification: grades.length > 0 || allClasses.length > 0,
+  };
 }
 
 /**

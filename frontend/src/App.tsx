@@ -10,6 +10,7 @@ import type {
   ProbeOverridePayload,
   QuestionItem,
   QuestionPayload,
+  RosterEntry,
   RubricAnalyzePayload,
   RubricAnalyzeResult,
   RuntimeSettings,
@@ -360,7 +361,8 @@ export default function App(): React.ReactElement {
     title: string;
     course_name: string;
     total_score: number;
-    roster?: Array<{ student_no: string; student_name: string }>;
+    roster?: RosterEntry[];
+    roster_json?: RosterEntry[];
     with_examples?: boolean;
   }): Promise<boolean> => {
     setBusy(true);
@@ -406,7 +408,7 @@ export default function App(): React.ReactElement {
       title?: string;
       course_name?: string;
       total_score?: number;
-      roster_json?: Array<{ student_no: string; student_name: string; note?: string }>;
+      roster_json?: RosterEntry[];
     },
   ): Promise<boolean> => {
     setBusy(true);
@@ -990,10 +992,8 @@ export default function App(): React.ReactElement {
     }
   };
 
-  // 收图页保存学生名单：导入 / 更新本任务的班级名单（批量上传按名单绑定学生）。
-  const handleSaveRoster = async (
-    roster: Array<{ student_no: string; student_name: string }>,
-  ): Promise<boolean> => {
+  // 收图页保存学生名单：导入 / 更新本任务的班级名单（支持年级与同年级多班级分类）。
+  const handleSaveRoster = async (roster: RosterEntry[]): Promise<boolean> => {
     if (!activeId || !detail) return false;
     return handleUpdateAssignment(activeId, {
       title: detail.title,
@@ -1003,10 +1003,8 @@ export default function App(): React.ReactElement {
     });
   };
 
-  // Excel / CSV 名单解析：返回去重草案，由收图页名单弹窗回填合并、教师确认保存。
-  const handleImportRosterFile = async (
-    file: File,
-  ): Promise<Array<{ student_no: string; student_name: string }>> => {
+  // Excel / CSV 名单解析：返回去重草案（含年级/班级），由收图页名单弹窗回填合并、教师确认保存。
+  const handleImportRosterFile = async (file: File): Promise<RosterEntry[]> => {
     if (!activeId) return [];
     const res = await importRoster(activeId, file);
     notify(`解析到 ${res.count} 名学生`, 'success');

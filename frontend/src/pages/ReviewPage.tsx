@@ -25,6 +25,11 @@ import {
   SCORE_LEVEL_STYLE,
   SCORE_POINT_STYLE,
 } from '../utils/scoreColors';
+import {
+  buildGradeClassTree,
+  buildRosterMap,
+  formatStudentClassLabel,
+} from '../utils/roster';
 
 type QueueFilter = 'all' | 'pending' | 'confirmed';
 type CenterView = 'image' | 'ocr';
@@ -358,6 +363,8 @@ export function ReviewPage({
 }: ReviewPageProps): React.ReactElement {
   const [queueFilter, setQueueFilter] = useState<QueueFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [selectedGrade, setSelectedGrade] = useState<string>('all');
+  const [selectedClass, setSelectedClass] = useState<string>('all');
   const [pageIdx, setPageIdx] = useState(0);
   const [zoom, setZoom] = useState(100);
   const [refDiagramZoom, setRefDiagramZoom] = useState(100);
@@ -438,6 +445,24 @@ export function ReviewPage({
     }
   }, [l3Grades.length, onChangeReviewMode, reviewMode]);
 
+  const rosterMap = useMemo(
+    () => buildRosterMap(detail?.roster_json ?? []),
+    [detail?.roster_json],
+  );
+  const gradeClassTree = useMemo(
+    () => buildGradeClassTree(detail?.roster_json ?? []),
+    [detail?.roster_json],
+  );
+  const availableClasses = useMemo(() => {
+    if (selectedGrade === 'all') return gradeClassTree.allClasses;
+    return gradeClassTree.classesByGrade[selectedGrade] ?? [];
+  }, [gradeClassTree, selectedGrade]);
+
+  useEffect(() => {
+    setSelectedGrade('all');
+    setSelectedClass('all');
+  }, [detail?.id]);
+
   const filteredQueue = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return reviewQueue
@@ -449,6 +474,11 @@ export function ReviewPage({
         if (queueFilter === 'confirmed' && item.review_status !== 'teacher_confirmed') {
           return false;
         }
+        if (selectedGrade !== 'all' || selectedClass !== 'all') {
+          const entry = rosterMap.get(item.student_no.trim().toLowerCase());
+          if (selectedGrade !== 'all' && (entry?.grade ?? '').trim() !== selectedGrade) return false;
+          if (selectedClass !== 'all' && (entry?.class_name ?? '').trim() !== selectedClass) return false;
+        }
         if (
           q &&
           !item.student_no.toLowerCase().includes(q) &&
@@ -458,7 +488,7 @@ export function ReviewPage({
         }
         return true;
       });
-  }, [queueFilter, reviewQueue, searchQuery]);
+  }, [queueFilter, reviewQueue, searchQuery, rosterMap, selectedGrade, selectedClass]);
 
   // 复核台快捷键：仅在整卷模式且非输入元素聚焦时，按 Enter 确认终审并切换下一份
   useEffect(() => {
@@ -646,6 +676,44 @@ export function ReviewPage({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
               />
+              {gradeClassTree.hasClassification && (
+                <div className="mt-2 grid grid-cols-2 gap-1.5">
+                  {gradeClassTree.grades.length > 0 && (
+                    <Select
+                      size="small"
+                      aria-label="复核按年级筛选"
+                      value={selectedGrade}
+                      onChange={(nextGrade: string) => {
+                        setSelectedGrade(nextGrade);
+                        if (nextGrade === 'all') {
+                          setSelectedClass('all');
+                        } else {
+                          const allowed = gradeClassTree.classesByGrade[nextGrade] ?? [];
+                          if (selectedClass !== 'all' && !allowed.includes(selectedClass)) {
+                            setSelectedClass('all');
+                          }
+                        }
+                      }}
+                      options={[
+                        { value: 'all', label: '全部年级' },
+                        ...gradeClassTree.grades.map((g) => ({ value: g, label: g })),
+                      ]}
+                    />
+                  )}
+                  {availableClasses.length > 0 && (
+                    <Select
+                      size="small"
+                      aria-label="复核按班级筛选"
+                      value={selectedClass}
+                      onChange={(v: string) => setSelectedClass(v)}
+                      options={[
+                        { value: 'all', label: '全部班级' },
+                        ...availableClasses.map((c) => ({ value: c, label: c })),
+                      ]}
+                    />
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="flex-1 space-y-2 overflow-y-auto p-3">
@@ -694,7 +762,13 @@ export function ReviewPage({
                           )}
                         </div>
                         <div className="mt-1 flex items-center justify-between gap-2 text-xs text-slate-600">
-                          <span className="truncate">{s.student_no}</span>
+                          <span className="truncate">
+                            {s.student_no}
+                            {(() => {
+                              const cls = formatStudentClassLabel(rosterMap.get(s.student_no.trim().toLowerCase()));
+                              return cls ? ` · ${cls}` : '';
+                            })()}
+                          </span>
                           {confirmed ? (
                             <Tag color="success" className="!mr-0">已确认</Tag>
                           ) : ocrFailed ? (
