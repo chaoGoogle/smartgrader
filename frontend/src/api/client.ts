@@ -69,6 +69,7 @@ export interface QuestionItem {
 export interface AnalyticsResponse {
   summary: AssignmentSummary;
   confirmed_avg_score: number;
+  stats_scope?: 'all' | 'confirmed';
   question_stats: Array<{
     question_id: number;
     question_no: string;
@@ -551,9 +552,14 @@ export function deleteQuestion(questionId: number): Promise<void> {
   return requestJson(`/api/questions/${questionId}`, { method: 'DELETE' });
 }
 
-/** 获取学情统计数据与导出状态。 */
-export function fetchAnalytics(assignmentId: number, signal?: AbortSignal): Promise<AnalyticsResponse> {
-  return requestJson(`/api/assignments/${assignmentId}/analytics`, { signal });
+/** 获取学情统计数据与导出状态（支持 scope=all|confirmed 口径切换）。 */
+export function fetchAnalytics(
+  assignmentId: number,
+  signal?: AbortSignal,
+  scope?: 'all' | 'confirmed',
+): Promise<AnalyticsResponse> {
+  const qs = scope ? `?scope=${encodeURIComponent(scope)}` : '';
+  return requestJson(`/api/assignments/${assignmentId}/analytics${qs}`, { signal });
 }
 
 /** 通过 fetch 下载成绩单 Excel（非 2xx 留在当前页抛出具体错误，避免 401/409/500 跳离 SPA 展示裸 JSON）。 */

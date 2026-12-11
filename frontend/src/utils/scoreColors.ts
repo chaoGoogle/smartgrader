@@ -136,9 +136,11 @@ export function getScoreRateTone(ratePct: number): ScoreRateTone {
 export function findIndexIgnoreSpaces(
   haystack: string,
   needle: string,
+  fromIndex = 0,
 ): { start: number; end: number } | null {
   if (!needle) return null;
-  const direct = haystack.indexOf(needle);
+  const safeFrom = Math.max(0, Math.min(fromIndex, haystack.length));
+  const direct = haystack.indexOf(needle, safeFrom);
   if (direct >= 0) {
     return { start: direct, end: direct + needle.length };
   }
@@ -147,7 +149,7 @@ export function findIndexIgnoreSpaces(
 
   let hayClean = '';
   const positions: number[] = [];
-  for (let i = 0; i < haystack.length; i += 1) {
+  for (let i = safeFrom; i < haystack.length; i += 1) {
     const ch = haystack[i];
     if (/\s/.test(ch)) continue;
     const norm = ch.normalize('NFKC').toLowerCase();
@@ -164,4 +166,24 @@ export function findIndexIgnoreSpaces(
   const start = positions[idx];
   const end = positions[idx + needleClean.length - 1] + 1;
   return { start, end };
+}
+
+/**
+ * 查找子串在原文本中全部忽略空白/大小写/全半角差异的匹配区间（上限 maxMatches 防短词噪声刷屏）。
+ */
+export function findAllIndexesIgnoreSpaces(
+  haystack: string,
+  needle: string,
+  maxMatches = 8,
+): Array<{ start: number; end: number }> {
+  const results: Array<{ start: number; end: number }> = [];
+  if (!needle) return results;
+  let cursor = 0;
+  while (cursor < haystack.length && results.length < maxMatches) {
+    const hit = findIndexIgnoreSpaces(haystack, needle, cursor);
+    if (!hit || hit.end <= cursor) break;
+    results.push(hit);
+    cursor = hit.end;
+  }
+  return results;
 }

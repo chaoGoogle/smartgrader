@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Card, Empty, Input, Progress, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { AnalyticsResponse, AssignmentDetail, downloadAssignmentExcel } from '../api/client';
+import { AnalyticsResponse, AssignmentDetail, downloadAssignmentExcel, fetchAnalytics } from '../api/client';
 import { EmptyState } from '../components/EmptyState';
 import { GlassButton, GlassCard } from '../components/liquid-glass';
 import { getTierLabel } from '../types';
@@ -24,7 +24,15 @@ export function AnalyticsPage({
   const [exportError, setExportError] = useState<string | null>(null);
   const [studentSearch, setStudentSearch] = useState('');
   const [studentStatusFilter, setStudentStatusFilter] = useState<string>('all');
+  const [statsScope, setStatsScope] = useState<'all' | 'confirmed'>(analytics?.stats_scope ?? 'all');
+  const [scopedStats, setScopedStats] = useState<AnalyticsResponse['question_stats'] | null>(null);
+  const [scopeLoading, setScopeLoading] = useState(false);
   const mountedRef = useRef(true);
+
+  useEffect(() => {
+    setStatsScope(analytics?.stats_scope ?? 'all');
+    setScopedStats(null);
+  }, [analytics]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -180,6 +188,30 @@ export function AnalyticsPage({
       ? Math.round((summary.confirmed_count / summary.submitted_count) * 100)
       : 0;
 
+  const handleScopeChange = async (nextScope: 'all' | 'confirmed') => {
+    setStatsScope(nextScope);
+    if (nextScope === (analytics.stats_scope ?? 'all')) {
+      setScopedStats(null);
+      return;
+    }
+    setScopeLoading(true);
+    try {
+      const res = await fetchAnalytics(summary.id, undefined, nextScope);
+      if (mountedRef.current) {
+        setScopedStats(res.question_stats);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setExportError((err as Error)?.message || '切换统计口径失败，请重试');
+      }
+    } finally {
+      if (mountedRef.current) {
+        setScopeLoading(false);
+      }
+    }
+  };
+  const displayedQuestionStats = scopedStats ?? question_stats;
+
   return (
     <div className="space-y-6">
       {exportError && (
@@ -294,8 +326,32 @@ export function AnalyticsPage({
       </div>
 
       {/* 逐题得分统计 */}
-      <Card styles={{ body: { padding: 0 } }} title="逐题得分统计">
-        {question_stats.length === 0 ? (
+      <Card
+        styles={{ body: { padding: 0 } }}
+        title={
+          <div className="flex flex-wrap items-center gap-2">
+            <span>逐题得分统计</span>
+            <Tag color={statsScope === 'confirmed' ? 'green' : 'blue'} className="!mr-0">
+              {statsScope === 'confirmed' ? '仅已终审口径' : '全部已评口径'}
+            </Tag>
+          </div>
+        }
+        extra={
+          <Select<'all' | 'confirmed'>
+            size="small"
+            value={statsScope}
+            loading={scopeLoading}
+            onChange={(v) => void handleScopeChange(v)}
+            aria-label="分题统计口径"
+            className="!w-32"
+            options={[
+              { value: 'all', label: '全部已评' },
+              { value: 'confirmed', label: '仅已终审' },
+            ]}
+          />
+        }
+      >
+        {displayedQuestionStats.length === 0 ? (
           <div className="px-6 py-10">
             <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无题目统计数据" />
           </div>
@@ -303,9 +359,10 @@ export function AnalyticsPage({
           <Table
             rowKey="question_id"
             size="middle"
+            loading={scopeLoading}
             pagination={false}
             columns={questionColumns}
-            dataSource={question_stats}
+            dataSource={displayedQuestionStats}
             scroll={{ x: 820 }}
           />
         )}

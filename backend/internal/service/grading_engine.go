@@ -2054,6 +2054,24 @@ func persistSubmissionGradesMultiPage(
 			}
 		}
 		out.Diff["ocr_region_matched"] = sec.Matched
+		// 若本题所在页之后存在 OCR 失败页，强制标记待人工核对，防止跨页续写后半段遗漏未察觉。
+		if len(failedPageNums) > 0 && m.pageArrayIdx >= 0 {
+			laterFailed := make([]string, 0, len(failedPageNums))
+			for _, fn := range failedPageNums {
+				if fn > m.pageArrayIdx+1 {
+					laterFailed = append(laterFailed, fmt.Sprintf("第%d页", fn))
+				}
+			}
+			if len(laterFailed) > 0 {
+				out.NeedsAttention = true
+				warnMsg := fmt.Sprintf("后续%s OCR 失败，请核对是否存在跨页续写", strings.Join(laterFailed, "、"))
+				if strings.TrimSpace(out.AttentionReason) == "" {
+					out.AttentionReason = warnMsg
+				} else if !strings.Contains(out.AttentionReason, warnMsg) {
+					out.AttentionReason = out.AttentionReason + "；" + warnMsg
+				}
+			}
+		}
 		// 得分点明细：命中/漏掉维度、验算项、逐轮步骤 → 带 OCR 证据摘录，供复核台颜色加重。
 		annotateScorePoints(q, &out, qText)
 		reconcileOutcomeScorePoints(q, &out)

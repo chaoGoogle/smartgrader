@@ -21,7 +21,7 @@ import { Checkbox } from '../components/liquid-glass/controls/Checkbox';
 import { ReviewMode } from '../types';
 import {
   classifyScoreLevel,
-  findIndexIgnoreSpaces,
+  findAllIndexesIgnoreSpaces,
   SCORE_LEVEL_STYLE,
   SCORE_POINT_STYLE,
 } from '../utils/scoreColors';
@@ -78,11 +78,13 @@ function renderOcrWithScoreHighlight(grade: SubmissionDetail['question_grades'][
   for (const p of points) {
     const ev = (p.evidence || '').replace(/^…+|…+$/g, '').trim();
     if (ev.length < 2) continue;
-    const match = findIndexIgnoreSpaces(text, ev);
-    if (!match) continue;
+    const matches = findAllIndexesIgnoreSpaces(text, ev, 8);
+    if (matches.length === 0) continue;
     const status: ScorePointStatus =
       p.status in SCORE_POINT_STYLE ? p.status : 'manual';
-    ranges.push({ s: match.start, e: match.end, status, label: p.label });
+    for (const match of matches) {
+      ranges.push({ s: match.start, e: match.end, status, label: p.label });
+    }
   }
   if (ranges.length === 0) return text;
   ranges.sort(

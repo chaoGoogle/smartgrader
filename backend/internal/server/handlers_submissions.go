@@ -68,6 +68,7 @@ type SubmissionDetail struct {
 type AnalyticsResponse struct {
 	Summary           AssignmentSummary      `json:"summary"`
 	ConfirmedAvgScore float64                `json:"confirmed_avg_score"`
+	StatsScope        string                 `json:"stats_scope"`
 	QuestionStats     []AnalyticsQuestionRow `json:"question_stats"`
 	StudentRows       []AnalyticsStudentRow  `json:"student_rows"`
 }
@@ -849,6 +850,10 @@ func (s *Server) handleConfirmSubmission(w http.ResponseWriter, r *http.Request)
 		writeError(w, status, msg)
 		return
 	}
+	if service.IsGrading(assignmentID) {
+		writeError(w, http.StatusConflict, "该任务正在批量批改/复测中，请等待完成后再终审确认")
+		return
+	}
 
 	var reviewStatus string
 	if err := s.db.QueryRow(`SELECT review_status FROM submissions WHERE id = ?`, subID).Scan(&reviewStatus); err != nil {
@@ -1269,6 +1274,7 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, AnalyticsResponse{
 		Summary:           *sum,
 		ConfirmedAvgScore: confirmedAvg,
+		StatsScope:        statsScope,
 		QuestionStats:     qStats,
 		StudentRows:       studentRows,
 	})

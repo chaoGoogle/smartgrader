@@ -178,12 +178,8 @@ func (s *Server) handleGuest(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	if user == nil {
-		var adminCount int
-		_ = s.db.QueryRow(`SELECT COUNT(1) FROM teacher_users WHERE role = 'admin'`).Scan(&adminCount)
+		// 本地单机免密教师工作台默认授予管理员权限，避免库中存在其他管理员时访客被锁死在引擎设置页外。
 		role := "admin"
-		if adminCount > 0 {
-			role = "teacher"
-		}
 		hash, err := auth.HashPassword("guest-teacher-default-pass")
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "初始化默认教师账号失败")

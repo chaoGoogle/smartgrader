@@ -597,6 +597,19 @@ export default function App(): React.ReactElement {
         setReviewQueue(q.items);
         setAnalytics(a);
         setAssignments(list);
+        // 定向同步被改判单题的分数、草稿与清单，同时保留同份答卷其他题未保存的手工编辑
+        const updatedSub = q.items.find((item) => item.id === subId);
+        const updatedGrade = updatedSub?.question_grades.find((g) => g.id === gradeId);
+        if (updatedGrade) {
+          setScoreEdits((prev) => ({ ...prev, [updatedGrade.question_id]: updatedGrade.final_score }));
+          setScoreDrafts((prev) => ({ ...prev, [updatedGrade.question_id]: String(updatedGrade.final_score) }));
+          if (updatedGrade.checklist_state_json?.length) {
+            setChecklistEdits((prev) => ({
+              ...prev,
+              [updatedGrade.question_id]: updatedGrade.checklist_state_json,
+            }));
+          }
+        }
       }
       notify('成功', 'success');
       return true;
@@ -911,6 +924,10 @@ export default function App(): React.ReactElement {
     autoGrade: boolean,
   ): Promise<{ ok: boolean; failedStudentNos: string[] }> => {
     if (groups.length === 0 || !activeId) return { ok: false, failedStudentNos: [] };
+    if (uploadClearTimerRef.current !== null) {
+      window.clearTimeout(uploadClearTimerRef.current);
+      uploadClearTimerRef.current = null;
+    }
     const totalCount = groups.reduce((acc, g) => acc + g.files.length, 0);
     setBusy(true);
     setUploadProgress({ currentFile: 1, total: totalCount, percent: 0 });
