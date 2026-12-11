@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 
@@ -77,6 +78,7 @@ type AnalyticsQuestionRow struct {
 	Title          string  `json:"title"`
 	CapabilityTier string  `json:"capability_tier"`
 	MaxScore       float64 `json:"max_score"`
+	GradedCount    int     `json:"graded_count"`
 	AvgScore       float64 `json:"avg_score"`
 	ScoreRatePct   float64 `json:"score_rate_pct"`
 	Advice         string  `json:"advice"`
@@ -203,7 +205,13 @@ func (s *Server) handleServeImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	data, err := os.ReadFile(safePath)
+	f, err := os.Open(safePath)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "图片文件不存在")
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		writeError(w, http.StatusNotFound, "图片文件不存在")
 		return
@@ -212,8 +220,7 @@ func (s *Server) handleServeImage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "private, max-age=86400")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
 
 func (s *Server) handleServeCroppedDiagram(w http.ResponseWriter, r *http.Request) {
@@ -270,23 +277,24 @@ func (s *Server) handleServeCroppedDiagram(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	data, err := os.ReadFile(safePath)
+	f, err := os.Open(safePath)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "读取裁切图失败")
 		return
 	}
+	defer f.Close()
 
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "private, max-age=3600")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
 
 type upsertSubmissionRequest struct {
 	StudentNo    string  `json:"student_no"`
 	StudentName  string  `json:"student_name"`
 	PageImageIDs []int64 `json:"page_image_ids"`
+	Mode         string  `json:"mode"` // "replace" (默认) 或 "append"（追加页到已有答卷末尾）
 }
 
 func (s *Server) handleUpsertSubmission(w http.ResponseWriter, r *http.Request) {
@@ -298,6 +306,10 @@ func (s *Server) handleUpsertSubmission(w http.ResponseWriter, r *http.Request) 
 	}
 	if _, status, msg := s.loadOwnedAssignment(assignmentID, user.ID); status != 0 {
 		writeError(w, status, msg)
+		return
+	}
+	if service.IsGrading(assignmentID) {
+		writeError(w, http.StatusConflict, "该任务正在批量批改/复测中，请等待完成后再上传或覆盖答卷")
 		return
 	}
 
@@ -314,16 +326,21 @@ func (s *Server) handleUpsertSubmission(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	pageIDs := req.PageImageIDs
-	if pageIDs == nil {
-		pageIDs = []int64{}
-	}
-	for _, pid := range pageIDs {
+	// 保序去重，避免前端快速连点或重复提交导致同一页答卷入库多次并重复 OCR
+	rawPageIDs := req.PageImageIDs
+	pageIDs := make([]int64, 0, len(rawPageIDs))
+	seenPageIDs := make(map[int64]struct{}, len(rawPageIDs))
+	for _, pid := range rawPageIDs {
+		if _, dup := seenPageIDs[pid]; dup {
+			continue
+		}
+		seenPageIDs[pid] = struct{}{}
 		ok, err := s.userOwnsImageAsset(pid, user.ID)
 		if err != nil || !ok {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("包含无权访问或不存在的图片资产 ID: %d", pid))
 			return
 		}
+		pageIDs = append(pageIDs, pid)
 	}
 	pageBytes, _ := json.Marshal(pageIDs)
 
@@ -364,30 +381,61 @@ func (s *Server) handleUpsertSubmission(w http.ResponseWriter, r *http.Request) 
 		if tx.QueryRow(`SELECT page_image_ids_json FROM submissions WHERE id = ?`, subID).Scan(&oldPagesRaw) == nil {
 			_ = json.Unmarshal([]byte(oldPagesRaw), &oldAssetIDs)
 		}
-		if cRows, cErr := tx.Query(`SELECT cropped_diagram_path FROM submission_question_grades WHERE submission_id = ? AND cropped_diagram_path IS NOT NULL AND cropped_diagram_path != ''`, subID); cErr == nil {
-			for cRows.Next() {
-				var cp string
-				if cRows.Scan(&cp) == nil && cp != "" {
-					oldCropPaths = append(oldCropPaths, cp)
+		appendMode := strings.EqualFold(strings.TrimSpace(req.Mode), "append")
+		if appendMode {
+			merged := make([]int64, 0, len(oldAssetIDs)+len(pageIDs))
+			seenMerged := make(map[int64]struct{}, len(oldAssetIDs)+len(pageIDs))
+			for _, id := range oldAssetIDs {
+				if _, dup := seenMerged[id]; !dup {
+					seenMerged[id] = struct{}{}
+					merged = append(merged, id)
 				}
 			}
-			_ = cRows.Close()
-		}
-		_, err := tx.Exec(
-			`UPDATE submissions
-			    SET student_name = ?, page_image_ids_json = ?,
-			        review_status = ?, priority_score = 0.0, priority_tags_json = '[]',
-			        ai_draft_total = 0.0, final_total = NULL, teacher_comment = '', confirmed_at = NULL
-			  WHERE id = ?`,
-			studentName, string(pageBytes), model.StatusPendingOCR, subID,
-		)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "更新学生提交失败")
-			return
-		}
-		if _, err := tx.Exec(`DELETE FROM submission_question_grades WHERE submission_id = ?`, subID); err != nil {
-			writeError(w, http.StatusInternalServerError, "清理历史评分记录失败")
-			return
+			for _, id := range pageIDs {
+				if _, dup := seenMerged[id]; !dup {
+					seenMerged[id] = struct{}{}
+					merged = append(merged, id)
+				}
+			}
+			mergedBytes, _ := json.Marshal(merged)
+			// 追加页保留旧页不触发孤儿回收；重置为 pending_ocr 待补评（保留评语不清空）
+			oldAssetIDs = nil
+			_, err := tx.Exec(
+				`UPDATE submissions
+				    SET student_name = ?, page_image_ids_json = ?, review_status = ?
+				  WHERE id = ?`,
+				studentName, string(mergedBytes), model.StatusPendingOCR, subID,
+			)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "追加学生答卷页失败")
+				return
+			}
+		} else {
+			if cRows, cErr := tx.Query(`SELECT cropped_diagram_path FROM submission_question_grades WHERE submission_id = ? AND cropped_diagram_path IS NOT NULL AND cropped_diagram_path != ''`, subID); cErr == nil {
+				for cRows.Next() {
+					var cp string
+					if cRows.Scan(&cp) == nil && cp != "" {
+						oldCropPaths = append(oldCropPaths, cp)
+					}
+				}
+				_ = cRows.Close()
+			}
+			_, err := tx.Exec(
+				`UPDATE submissions
+				    SET student_name = ?, page_image_ids_json = ?,
+				        review_status = ?, priority_score = 0.0, priority_tags_json = '[]',
+				        ai_draft_total = 0.0, final_total = NULL, teacher_comment = '', confirmed_at = NULL
+				  WHERE id = ?`,
+				studentName, string(pageBytes), model.StatusPendingOCR, subID,
+			)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "更新学生提交失败")
+				return
+			}
+			if _, err := tx.Exec(`DELETE FROM submission_question_grades WHERE submission_id = ?`, subID); err != nil {
+				writeError(w, http.StatusInternalServerError, "清理历史评分记录失败")
+				return
+			}
 		}
 	}
 
@@ -415,8 +463,13 @@ func (s *Server) handleDeleteSubmission(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if _, status, msg := s.findSubmissionParentAssignment(subID, user.ID); status != 0 {
+	assignmentID, status, msg := s.findSubmissionParentAssignment(subID, user.ID)
+	if status != 0 {
 		writeError(w, status, msg)
+		return
+	}
+	if service.IsGrading(assignmentID) {
+		writeError(w, http.StatusConflict, "该任务正在批量批改/复测中，请等待完成后再删除答卷")
 		return
 	}
 
@@ -794,9 +847,25 @@ func (s *Server) handleConfirmSubmission(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusNotFound, "学生提交不存在")
 		return
 	}
-	if reviewStatus == model.StatusPendingOCR {
-		writeError(w, http.StatusBadRequest, "答卷尚未完成 OCR 初评，无法终审确认")
+	if reviewStatus == model.StatusPendingOCR || reviewStatus == model.StatusOCRFailed {
+		writeError(w, http.StatusBadRequest, "答卷尚未完成有效 OCR 初评，无法终审确认")
 		return
+	}
+
+	// 校验该答卷是否已覆盖当前作业的全部题目（防止增题后漏评新题即通过终审门禁）
+	var totalQuestions int
+	if err := s.db.QueryRow(`SELECT COUNT(1) FROM assignment_questions WHERE assignment_id = ?`, assignmentID).Scan(&totalQuestions); err == nil && totalQuestions > 0 {
+		var gradedQuestions int
+		if err := s.db.QueryRow(
+			`SELECT COUNT(DISTINCT g.question_id)
+			   FROM submission_question_grades g
+			   JOIN assignment_questions q ON q.id = g.question_id
+			  WHERE g.submission_id = ? AND q.assignment_id = ?`,
+			subID, assignmentID,
+		).Scan(&gradedQuestions); err == nil && gradedQuestions < totalQuestions {
+			writeError(w, http.StatusConflict, fmt.Sprintf("该答卷缺少 %d 道新增题目的评分记录，请先执行 AI 复测补全后再终审确认", totalQuestions-gradedQuestions))
+			return
+		}
 	}
 
 	var req confirmSubmissionRequest
@@ -1143,19 +1212,21 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 
 	qStats := make([]AnalyticsQuestionRow, 0, len(questions))
 	for _, q := range questions {
+		cnt := qCnt[q.ID]
 		avg := 0.0
-		if qCnt[q.ID] > 0 {
-			avg = qSum[q.ID] / float64(qCnt[q.ID])
-		}
 		rate := 0.0
-		if q.MaxScore > 0 {
-			rate = (avg / q.MaxScore) * 100.0
-		}
-		advice := "掌握良好"
-		if rate < 70.0 {
-			advice = "重点板书精讲"
-		} else if rate < 85.0 {
-			advice = "易错点辨析"
+		advice := "暂无已评数据"
+		if cnt > 0 {
+			avg = qSum[q.ID] / float64(cnt)
+			if q.MaxScore > 0 {
+				rate = (avg / q.MaxScore) * 100.0
+			}
+			advice = "掌握良好"
+			if rate < 70.0 {
+				advice = "重点板书精讲"
+			} else if rate < 85.0 {
+				advice = "易错点辨析"
+			}
 		}
 		qStats = append(qStats, AnalyticsQuestionRow{
 			QuestionID:     q.ID,
@@ -1163,6 +1234,7 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 			Title:          q.Title,
 			CapabilityTier: q.CapabilityTier,
 			MaxScore:       q.MaxScore,
+			GradedCount:    cnt,
 			AvgScore:       round2(avg),
 			ScoreRatePct:   round1(rate),
 			Advice:         advice,
@@ -1203,7 +1275,7 @@ func (s *Server) handleExportExcel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, filename, url.PathEscape(filename)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(xlsxBytes)
 }

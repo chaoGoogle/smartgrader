@@ -23,7 +23,8 @@ test.describe('Welcome 启动动画与开关持久化验收', () => {
     // 3. 进入「引擎设置」页关闭启动动画开关
     await page.locator('aside').getByRole('button', { name: /引擎设置/ }).click();
     await expect(page.getByText('界面体验与启动动画')).toBeVisible();
-    const animSwitch = page.getByRole('switch').first();
+    const animCard = page.locator('.ant-card', { hasText: '界面体验与启动动画' });
+    const animSwitch = animCard.getByRole('switch').first();
     await expect(animSwitch).toHaveAttribute('aria-checked', 'true');
     await animSwitch.click();
     await expect(animSwitch).toHaveAttribute('aria-checked', 'false');

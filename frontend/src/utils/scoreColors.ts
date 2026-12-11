@@ -130,8 +130,8 @@ export function getScoreRateTone(ratePct: number): ScoreRateTone {
 }
 
 /**
- * 忽略空白差异定位子串在原文本中的起止位置 [start, end)。
- * 解决 OCR 竖式转写与证据摘录空白字符数量不一致导致的高亮截断/错位问题。
+ * 忽略空白、大小写与全半角差异（NFKC 归一化）定位子串在原文本中的起止位置 [start, end)。
+ * 解决 OCR 转写出现全角字符/大小写不一致/空白差异导致证据高亮丢失的问题。
  */
 export function findIndexIgnoreSpaces(
   haystack: string,
@@ -142,7 +142,7 @@ export function findIndexIgnoreSpaces(
   if (direct >= 0) {
     return { start: direct, end: direct + needle.length };
   }
-  const needleClean = needle.replace(/\s+/g, '');
+  const needleClean = needle.normalize('NFKC').toLowerCase().replace(/\s+/g, '');
   if (!needleClean) return null;
 
   let hayClean = '';
@@ -150,8 +150,12 @@ export function findIndexIgnoreSpaces(
   for (let i = 0; i < haystack.length; i += 1) {
     const ch = haystack[i];
     if (/\s/.test(ch)) continue;
-    positions.push(i);
-    hayClean += ch;
+    const norm = ch.normalize('NFKC').toLowerCase();
+    for (let k = 0; k < norm.length; k += 1) {
+      if (/\s/.test(norm[k])) continue;
+      positions.push(i);
+      hayClean += norm[k];
+    }
   }
 
   const idx = hayClean.indexOf(needleClean);

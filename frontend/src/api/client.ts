@@ -75,6 +75,7 @@ export interface AnalyticsResponse {
     title: string;
     capability_tier: string;
     max_score: number;
+    graded_count?: number;
     avg_score: number;
     score_rate_pct: number;
     advice: string;
@@ -96,14 +97,23 @@ export interface AssignmentDetail extends AssignmentSummary {
 
 export interface L2StepDiff {
   step: number;
-  multiplier_bit: string;
-  operation: string;
-  expected_shifted_p: string;
-  expected_shifted_q: string;
-  student_shifted_p: string;
-  student_shifted_q: string;
+  multiplier_bit?: string;
+  judge_pair?: string;
+  operation?: string;
+  expected_shifted_p?: string;
+  expected_shifted_q?: string;
+  student_shifted_p?: string;
+  student_shifted_q?: string;
+  expected_p?: string;
+  expected_q?: string;
+  student_p?: string;
+  student_q?: string;
+  expected_q_bit?: string;
+  student_q_bit?: string;
+  expected_remainder?: string;
+  student_remainder?: string;
   status: 'exact_match' | 'carry_over_exempt' | 'independent_error' | 'missing' | 'ocr_uncertain';
-  mismatch_indices: number[];
+  mismatch_indices?: number[];
   deducted_points: number;
   note: string;
 }
@@ -206,34 +216,53 @@ export function setUnauthorizedHandler(cb: (() => void) | null): void {
 
 /** 统一 JSON 请求辅助函数（自动解析 FastAPI 错误明细并处理会话过期 401）。 */
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(url, { credentials: 'same-origin', ...init });
+  let resp: Response;
+  try {
+    resp = await fetch(url, { credentials: 'same-origin', ...init });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw err;
+    }
+    throw new Error('网络连接失败或后端服务未响应，请确认 SmartGrader 服务已启动后重试');
+  }
   if (!resp.ok) {
     if (resp.status === 401 && !url.startsWith('/api/auth/')) {
       onUnauthorizedCb?.();
     }
     const text = await resp.text();
-    let message = text || `HTTP ${resp.status}`;
-    try {
-      const parsed = JSON.parse(text) as { detail?: unknown };
-      if (typeof parsed.detail === 'string' && parsed.detail) {
-        message = parsed.detail;
-      } else if (Array.isArray(parsed.detail)) {
-        // 422 校验错误数组：逐条拼「字段: msg」，不再把整坨 JSON 甩给用户
-        const joined = parsed.detail
-          .map((item) => {
-            const rec = item as { loc?: unknown[]; msg?: unknown };
-            const field = Array.isArray(rec.loc)
-              ? rec.loc.filter((x) => x !== "body").join(".")
-              : "";
-            const msg = String(rec.msg ?? "");
-            return field ? `${field}: ${msg}` : msg;
-          })
-          .filter(Boolean)
-          .join("；");
-        if (joined) message = joined;
+    let message = `HTTP ${resp.status}`;
+    if (text) {
+      try {
+        const parsed = JSON.parse(text) as { detail?: unknown };
+        if (typeof parsed.detail === 'string' && parsed.detail) {
+          message = parsed.detail;
+        } else if (Array.isArray(parsed.detail)) {
+          // 422 校验错误数组：逐条拼「字段: msg」，不再把整坨 JSON 甩给用户
+          const joined = parsed.detail
+            .map((item) => {
+              const rec = item as { loc?: unknown[]; msg?: unknown };
+              const field = Array.isArray(rec.loc)
+                ? rec.loc.filter((x) => x !== 'body').join('.')
+                : '';
+              const msg = String(rec.msg ?? '');
+              return field ? `${field}: ${msg}` : msg;
+            })
+            .filter(Boolean)
+            .join('；');
+          if (joined) message = joined;
+        }
+      } catch {
+        // 非 JSON 响应（如网关 502/504 HTML 错误页）：剥离 HTML 标签并截断，避免撑爆提示框
+        const plain = text
+          .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+          .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (plain) {
+          message = plain.length > 180 ? `${plain.slice(0, 180)}…` : plain;
+        }
       }
-    } catch {
-      // 非 JSON 响应保持原文本
     }
     throw new Error(message);
   }
@@ -325,6 +354,7 @@ export function uploadHomeworkImage(
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/images/upload');
     xhr.withCredentials = true;
+    xhr.timeout = 120_000;
     let interim = 0;
     xhr.upload.onprogress = (ev) => {
       if (!onProgress) return;
@@ -387,12 +417,13 @@ export function fetchGradeProgress(
   return requestJson(`/api/assignments/${assignmentId}/grade-progress`, { signal });
 }
 
-/** 为学生创建提交并绑定图片资产。 */
+/** 为学生创建提交并绑定图片资产（支持 replace 覆盖或 append 追加页）。 */
 export function createSubmission(
   assignmentId: number,
   studentNo: string,
   studentName: string,
   pageImageIds: number[],
+  mode: 'replace' | 'append' = 'replace',
 ): Promise<SubmissionDetail> {
   return requestJson(`/api/assignments/${assignmentId}/submissions`, {
     method: 'POST',
@@ -401,6 +432,7 @@ export function createSubmission(
       student_no: studentNo,
       student_name: studentName,
       page_image_ids: pageImageIds,
+      mode,
     }),
   });
 }
@@ -452,6 +484,7 @@ export function reverseRubricImage(
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/questions/reverse-rubric');
     xhr.withCredentials = true;
+    xhr.timeout = 120_000;
     let interim = 0;
     xhr.upload.onprogress = (ev) => {
       if (!onProgress) return;
@@ -521,6 +554,51 @@ export function deleteQuestion(questionId: number): Promise<void> {
 /** 获取学情统计数据与导出状态。 */
 export function fetchAnalytics(assignmentId: number, signal?: AbortSignal): Promise<AnalyticsResponse> {
   return requestJson(`/api/assignments/${assignmentId}/analytics`, { signal });
+}
+
+/** 通过 fetch 下载成绩单 Excel（非 2xx 留在当前页抛出具体错误，避免 401/409/500 跳离 SPA 展示裸 JSON）。 */
+export async function downloadAssignmentExcel(assignmentId: number, official: boolean): Promise<void> {
+  const url = `/api/assignments/${assignmentId}/export?official=${official ? 'true' : 'false'}`;
+  const resp = await fetch(url, { credentials: 'same-origin' });
+  if (!resp.ok) {
+    if (resp.status === 401) {
+      onUnauthorizedCb?.();
+    }
+    const text = await resp.text().catch(() => '');
+    let msg = text || `导出失败 (HTTP ${resp.status})`;
+    try {
+      const parsed = JSON.parse(text) as { detail?: unknown };
+      if (typeof parsed.detail === 'string' && parsed.detail) msg = parsed.detail;
+    } catch {
+      // keep raw text
+    }
+    throw new Error(msg);
+  }
+  const blob = await resp.blob();
+  const cd = resp.headers.get('Content-Disposition') || '';
+  let filename = `smartgrader_assignment_${assignmentId}_${official ? 'official' : 'draft'}.xlsx`;
+  const utf8Match = cd.match(/filename\*=UTF-8''([^;]+)/i);
+  const asciiMatch = cd.match(/filename="([^"]+)"/i);
+  if (utf8Match?.[1]) {
+    try {
+      filename = decodeURIComponent(utf8Match[1]);
+    } catch {
+      filename = utf8Match[1];
+    }
+  } else if (asciiMatch?.[1]) {
+    filename = asciiMatch[1];
+  }
+  const objUrl = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } finally {
+    URL.revokeObjectURL(objUrl);
+  }
 }
 
 /** 读取与更新OCR 转写服务 产线及大模型设置。 */

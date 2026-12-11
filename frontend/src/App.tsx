@@ -219,15 +219,22 @@ export default function App(): React.ReactElement {
     [clearActiveWorkspace, probeAiConnectivity, refreshActiveAssignment],
   );
 
+  const reauthPromiseRef = useRef<Promise<void> | null>(null);
+
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      // Single-flight 锁：页面并行请求同时返回 401 时只触发一次 guestTeacher + bootstrap，避免重登风暴
+      if (reauthPromiseRef.current) return;
       clearPrefetchCache();
-      void guestTeacher()
+      reauthPromiseRef.current = guestTeacher()
         .then((res) => {
           setCurrentUser(res.user);
-          void bootstrap();
+          return bootstrap();
         })
-        .catch(() => notify('失败', 'error'));
+        .catch((err) => notify((err as Error)?.message || '会话恢复失败', 'error'))
+        .finally(() => {
+          reauthPromiseRef.current = null;
+        });
     });
     return () => setUnauthorizedHandler(null);
   }, [bootstrap]);
@@ -312,8 +319,8 @@ export default function App(): React.ReactElement {
       notify('成功', 'success');
       setPage('rubric');
       return true;
-    } catch {
-      notify('失败', 'error');
+    } catch (err) {
+      notify(`创建任务失败：${(err as Error)?.message || '请稍后重试'}`, 'error');
       return false;
     } finally {
       setBusy(false);
@@ -338,8 +345,8 @@ export default function App(): React.ReactElement {
       }
       notify('成功', 'success');
       return true;
-    } catch {
-      notify('失败', 'error');
+    } catch (err) {
+      notify(`更新任务失败：${(err as Error)?.message || '请稍后重试'}`, 'error');
       return false;
     } finally {
       setBusy(false);
@@ -361,8 +368,8 @@ export default function App(): React.ReactElement {
         }
       }
       notify('成功', 'success');
-    } catch {
-      notify('失败', 'error');
+    } catch (err) {
+      notify(`删除任务「${title}」失败：${(err as Error)?.message || '请稍后重试'}`, 'error');
     } finally {
       setBusy(false);
     }
@@ -378,8 +385,8 @@ export default function App(): React.ReactElement {
       setSelectedQuestionIdx((detail?.questions.length ?? 0));
       notify('成功', 'success');
       return true;
-    } catch {
-      notify('失败', 'error');
+    } catch (err) {
+      notify(`创建题目失败：${(err as Error)?.message || '请稍后重试'}`, 'error');
       return false;
     } finally {
       setBusy(false);
@@ -394,8 +401,8 @@ export default function App(): React.ReactElement {
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
       notify('成功', 'success');
-    } catch {
-      notify('失败', 'error');
+    } catch (err) {
+      notify(`保存题目失败：${(err as Error)?.message || '请稍后重试'}`, 'error');
     } finally {
       setBusy(false);
     }
@@ -439,8 +446,8 @@ export default function App(): React.ReactElement {
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
       notify('成功', 'success');
-    } catch {
-      notify('失败', 'error');
+    } catch (err) {
+      notify(`删除题目失败：${(err as Error)?.message || '请稍后重试'}`, 'error');
     } finally {
       setBusy(false);
     }
@@ -476,8 +483,8 @@ export default function App(): React.ReactElement {
       setAnalytics(a);
       setAssignments(list);
       notify(`AI 复测完成 ${count} 份（已终审成绩已自动保护）`, 'success');
-    } catch {
-      notify('失败', 'error');
+    } catch (err) {
+      notify((err as Error)?.message || 'AI 复测失败', 'error');
     } finally {
       setBusy(false);
     }
@@ -559,10 +566,14 @@ export default function App(): React.ReactElement {
     }
     try {
       const res = await analyzeRubric(payload);
-      notify(`采分点分析完成（${res.checklist_items.length} 项）`, 'success');
+      if (res.degraded) {
+        notify(`AI 采分点分析已降级（${res.checklist_items.length} 项），请人工核对`, 'info');
+      } else {
+        notify(`采分点分析完成（${res.checklist_items.length} 项）`, 'success');
+      }
       return res;
-    } catch {
-      notify('失败', 'error');
+    } catch (err) {
+      notify(`采分点分析失败：${(err as Error)?.message || '请稍后重试'}`, 'error');
       return null;
     }
   };
@@ -691,8 +702,21 @@ export default function App(): React.ReactElement {
         total: totalCount,
         percent: Math.round(((startOffset + i) / totalCount) * 100),
       });
-      const slim: SlimmedImageResult = await slimImageBeforeUpload(f, 2560);
-      const uploaded = await uploadHomeworkImage(slim.file, (p) => {
+      const slimEnabled = runtimeSettings?.image_lossless_slim_enabled !== false;
+      let fileToUpload = f;
+      let origSize = f.size;
+      let slimSize = f.size;
+      let mimeInfo = f.type || 'image';
+      let savedPct = '0.0%';
+      if (slimEnabled) {
+        const slim: SlimmedImageResult = await slimImageBeforeUpload(f, 2560);
+        fileToUpload = slim.file;
+        origSize = slim.originalSize;
+        slimSize = slim.slimmedSize;
+        mimeInfo = slim.mimeType;
+        savedPct = slim.savedPercent;
+      }
+      const uploaded = await uploadHomeworkImage(fileToUpload, (p) => {
         const clampedP = Math.min(100, Math.max(0, p));
         setUploadProgress({
           currentFile,
@@ -704,12 +728,12 @@ export default function App(): React.ReactElement {
         });
       });
       assetIds.push(uploaded.asset_id);
-      const origMb = (slim.originalSize / 1024 / 1024).toFixed(2);
-      const slimKb = (slim.slimmedSize / 1024).toFixed(0);
+      const origMb = (origSize / 1024 / 1024).toFixed(2);
+      const slimKb = (slimSize / 1024).toFixed(0);
       newLogs.push({
         id: ++uploadLogSeq,
         name: f.name,
-        info: `${origMb}MB → ${slimKb}KB (${slim.mimeType}, 节省 ${slim.savedPercent})${uploaded.deduplicated ? ' · 已去重复用' : ''}`,
+        info: `${origMb}MB → ${slimKb}KB (${mimeInfo}, 节省 ${savedPct})${uploaded.deduplicated ? ' · 已去重复用' : ''}`,
       });
     }
     return assetIds;
@@ -720,6 +744,7 @@ export default function App(): React.ReactElement {
     studentName: string,
     files: File[],
     autoGrade: boolean,
+    mode: 'replace' | 'append' = 'replace',
   ): Promise<boolean> => {
     if (files.length === 0 || !activeId) return false;
     setBusy(true);
@@ -728,20 +753,19 @@ export default function App(): React.ReactElement {
       const newLogs: UploadLogItem[] = [];
       const assetIds = await uploadFilesWithProgress(files, 0, files.length, newLogs);
       setUploadProgress({ currentFile: files.length, total: files.length, percent: 100 });
-      await createSubmission(activeId, studentNo, studentName, assetIds);
+      await createSubmission(activeId, studentNo, studentName, assetIds, mode);
       setUploadLogs((prev) => [...newLogs, ...prev]);
-      // 先刷新提交列表（判分进行中也能看到新提交），再执行初评
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
-      if (autoGrade && aiAvailable) {
+      if (autoGrade) {
         await runGradingWithProgress(activeId);
       }
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
-      notify('成功', 'success');
+      notify(mode === 'append' ? '已追加页并保存' : '上传成功', 'success');
       return true;
-    } catch {
-      notify('失败', 'error');
+    } catch (err) {
+      notify((err as Error)?.message || '上传失败', 'error');
       return false;
     } finally {
       setBusy(false);
@@ -749,39 +773,62 @@ export default function App(): React.ReactElement {
     }
   };
 
-  // 批量上传：多张照片按学号分组绑定到不同学生，逐份排队上传建提交；
-  // 勾选自动初评时全部完成后对全班一键判分。
+  // 批量上传：逐份容错提交，部分失败时仍刷新已入库记录并返回失败学号列表供队列保留。
   const handleBatchUploadHomework = async (
-    groups: Array<{ student_no: string; student_name: string; files: File[] }>,
+    groups: Array<{ student_no: string; student_name: string; files: File[]; mode?: 'replace' | 'append' }>,
     autoGrade: boolean,
-  ): Promise<boolean> => {
-    if (groups.length === 0 || !activeId) return false;
+  ): Promise<{ ok: boolean; failedStudentNos: string[] }> => {
+    if (groups.length === 0 || !activeId) return { ok: false, failedStudentNos: [] };
     const totalCount = groups.reduce((acc, g) => acc + g.files.length, 0);
     setBusy(true);
     setUploadProgress({ currentFile: 1, total: totalCount, percent: 0 });
+    const newLogs: UploadLogItem[] = [];
+    const failedStudentNos: string[] = [];
+    let succeededCount = 0;
+    let firstErrMsg = '';
     try {
-      const newLogs: UploadLogItem[] = [];
       let done = 0;
       for (const g of groups) {
-        const assetIds = await uploadFilesWithProgress(g.files, done, totalCount, newLogs);
-        done += g.files.length;
-        await createSubmission(activeId, g.student_no, g.student_name, assetIds);
+        try {
+          const assetIds = await uploadFilesWithProgress(g.files, done, totalCount, newLogs);
+          await createSubmission(activeId, g.student_no, g.student_name, assetIds, g.mode ?? 'replace');
+          succeededCount++;
+        } catch (err) {
+          failedStudentNos.push(g.student_no);
+          if (!firstErrMsg) firstErrMsg = (err as Error)?.message || '上传失败';
+        } finally {
+          done += g.files.length;
+        }
       }
       setUploadProgress({ currentFile: totalCount, total: totalCount, percent: 100 });
-      setUploadLogs((prev) => [...newLogs, ...prev]);
-      // 先刷新提交列表（判分进行中也能看到新提交），再一键判分
-      await refreshActiveAssignment(activeId);
-      setAssignments(await fetchAssignments());
-      if (autoGrade && aiAvailable) {
-        await runGradingWithProgress(activeId);
+      if (newLogs.length > 0) {
+        setUploadLogs((prev) => [...newLogs, ...prev]);
       }
-      await refreshActiveAssignment(activeId);
-      setAssignments(await fetchAssignments());
-      notify('成功', 'success');
-      return true;
-    } catch {
-      notify('失败', 'error');
-      return false;
+      if (succeededCount > 0) {
+        await refreshActiveAssignment(activeId);
+        setAssignments(await fetchAssignments());
+        if (autoGrade) {
+          await runGradingWithProgress(activeId);
+          await refreshActiveAssignment(activeId);
+          setAssignments(await fetchAssignments());
+        }
+      }
+      if (failedStudentNos.length === 0) {
+        notify(`批量上传完成（${succeededCount} 名学生）`, 'success');
+        return { ok: true, failedStudentNos: [] };
+      }
+      notify(
+        `已成功上传 ${succeededCount} 份，${failedStudentNos.length} 份失败（${firstErrMsg}），失败项已保留在队列中`,
+        'error',
+      );
+      return { ok: false, failedStudentNos };
+    } catch (err) {
+      if (succeededCount > 0) {
+        await refreshActiveAssignment(activeId).catch(() => undefined);
+        await fetchAssignments().then(setAssignments).catch(() => undefined);
+      }
+      notify((err as Error)?.message || '批量上传失败', 'error');
+      return { ok: false, failedStudentNos };
     } finally {
       setBusy(false);
       window.setTimeout(() => setUploadProgress(null), 800);
@@ -940,8 +987,8 @@ export default function App(): React.ReactElement {
       notify('成功', 'success');
       void probeAiConnectivity();
       return true;
-    } catch {
-      notify('失败', 'error');
+    } catch (err) {
+      notify((err as Error)?.message || '保存配置失败', 'error');
       return false;
     } finally {
       setBusy(false);

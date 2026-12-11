@@ -52,7 +52,7 @@ type FieldCheckResult struct {
 
 var (
 	bitNoiseRe = regexp.MustCompile(`[\s._,]`)
-	capacityRe = regexp.MustCompile(`^(\d+(?:\.\d+)?)([KkMmGg])?(字节|Bytes|Byte|bytes|byte|B|位|bits|bit|b|字|words|word)?$`)
+	capacityRe = regexp.MustCompile(`^(\d+(?:\.\d+)?)([KkMmGg]i?)?(字节|Bytes|Byte|bytes|byte|B|比特|位|bits|bit|b|字|words|word)?$`)
 )
 
 func strPtr(s string) *string {
@@ -254,38 +254,77 @@ func ParseCapacityToBits(value any, wordSizeBits int) (int64, error) {
 		}
 		return int64(v), nil
 	case string:
-		text := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(v), ",", ""), " ", "")
-		m := capacityRe.FindStringSubmatch(text)
-		if m == nil {
-			return 0, fmt.Errorf("无法解析容量表达式：%q", v)
+		raw := strings.TrimSpace(v)
+		if bits, err := parseSingleCapacityToken(raw, wordSizeBits); err == nil {
+			return bits, nil
 		}
-		numStr, prefix, unit := m[1], m[2], m[3]
-		rat, ok := new(big.Rat).SetString(numStr)
-		if !ok {
-			return 0, fmt.Errorf("无法解析容量表达式：%q", v)
+		// 支持等价多单位写法（如 "148K位 = 18.5KB"、"18.5KB (148K位)"、"18.5 KiB（148K 比特）"）
+		candidates := splitCapacityCandidates(raw)
+		for _, cand := range candidates {
+			if bits, err := parseSingleCapacityToken(cand, wordSizeBits); err == nil {
+				return bits, nil
+			}
 		}
-		var mult int64 = 1
-		switch strings.ToUpper(prefix) {
-		case "K":
-			mult = 1024
-		case "M":
-			mult = 1024 * 1024
-		case "G":
-			mult = 1024 * 1024 * 1024
-		}
-		var unitBits int64 = 1
-		switch unit {
-		case "B", "字节", "Byte", "Bytes", "byte", "bytes":
-			unitBits = 8
-		case "字", "word", "words":
-			unitBits = int64(wordSizeBits)
-		}
-		rat.Mul(rat, new(big.Rat).SetInt64(mult*unitBits))
-		if !rat.IsInt() {
-			return 0, fmt.Errorf("容量换算结果不是整数位：%q", v)
-		}
-		return rat.Num().Int64(), nil
+		return 0, fmt.Errorf("无法解析容量表达式：%q", v)
 	default:
 		return 0, fmt.Errorf("无法解析容量表达式：%v", value)
 	}
+}
+
+func splitCapacityCandidates(raw string) []string {
+	var out []string
+	if strings.Contains(raw, "=") || strings.Contains(raw, "＝") {
+		norm := strings.ReplaceAll(raw, "＝", "=")
+		parts := strings.Split(norm, "=")
+		for i := len(parts) - 1; i >= 0; i-- {
+			if t := strings.TrimSpace(parts[i]); t != "" {
+				out = append(out, t)
+			}
+		}
+	}
+	reParen := regexp.MustCompile(`[（(]([^（）()]+)[）)]`)
+	for _, m := range reParen.FindAllStringSubmatch(raw, -1) {
+		if t := strings.TrimSpace(m[1]); t != "" {
+			out = append(out, t)
+		}
+	}
+	outside := strings.TrimSpace(reParen.ReplaceAllString(raw, " "))
+	if outside != "" && outside != raw {
+		out = append(out, outside)
+	}
+	return out
+}
+
+func parseSingleCapacityToken(raw string, wordSizeBits int) (int64, error) {
+	text := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(raw), ",", ""), " ", "")
+	m := capacityRe.FindStringSubmatch(text)
+	if m == nil {
+		return 0, fmt.Errorf("无法解析容量表达式：%q", raw)
+	}
+	numStr, prefix, unit := m[1], m[2], m[3]
+	rat, ok := new(big.Rat).SetString(numStr)
+	if !ok {
+		return 0, fmt.Errorf("无法解析容量表达式：%q", raw)
+	}
+	var mult int64 = 1
+	switch strings.ToUpper(strings.TrimSuffix(strings.ToLower(prefix), "i")) {
+	case "K":
+		mult = 1024
+	case "M":
+		mult = 1024 * 1024
+	case "G":
+		mult = 1024 * 1024 * 1024
+	}
+	var unitBits int64 = 1
+	switch unit {
+	case "B", "字节", "Byte", "Bytes", "byte", "bytes":
+		unitBits = 8
+	case "字", "word", "words":
+		unitBits = int64(wordSizeBits)
+	}
+	rat.Mul(rat, new(big.Rat).SetInt64(mult*unitBits))
+	if !rat.IsInt() {
+		return 0, fmt.Errorf("容量换算结果不是整数位：%q", raw)
+	}
+	return rat.Num().Int64(), nil
 }

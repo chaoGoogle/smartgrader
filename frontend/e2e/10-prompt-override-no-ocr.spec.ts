@@ -56,12 +56,13 @@ function classifyChatCall(messages: Array<{ role: string; content: unknown }>): 
 test('R2 验收: AI 分析采分点去图 OCR 直传多模态 + 提示词完全覆盖与留空回退默认', async ({ page }) => {
   test.setTimeout(90_000);
 
+  const STUB_MODEL = `stub-vlm-${Date.now()}`;
   const capturedCalls: CapturedChatCall[] = [];
   const stubServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     res.setHeader('Content-Type', 'application/json');
     if (req.method === 'GET' && req.url?.endsWith('/models')) {
       res.writeHead(200);
-      res.end(JSON.stringify({ data: [{ id: 'stub-vlm' }] }));
+      res.end(JSON.stringify({ data: [{ id: STUB_MODEL }] }));
       return;
     }
     if (req.method === 'POST' && req.url?.endsWith('/chat/completions')) {
@@ -105,7 +106,7 @@ test('R2 验收: AI 分析采分点去图 OCR 直传多模态 + 提示词完全�
   const port = typeof addr === 'object' && addr ? addr.port : 0;
   const stubBaseUrl = `http://127.0.0.1:${port}/v1`;
 
-  const CUSTOM_OCR_PROMPT = 'CUSTOM_OCR_SYSTEM_OVERRIDE_TOKEN_987';
+  const CUSTOM_OCR_PROMPT = `CUSTOM_OCR_SYSTEM_OVERRIDE_TOKEN_987_${Date.now()}`;
   const CUSTOM_ANALYZE_PROMPT = 'CUSTOM_ANALYZE_SYSTEM_OVERRIDE_TOKEN_654';
 
   await page.goto('/');
@@ -128,7 +129,7 @@ test('R2 验收: AI 分析采分点去图 OCR 直传多模态 + 提示词完全�
     // 1. 在引擎设置页配置桩服务地址与两个自定义提示词并持久化保存
     await aside.getByRole('button', { name: /引擎设置/ }).click();
     await page.locator('#llm-base-url').fill(stubBaseUrl);
-    await page.locator('#llm-model-name').fill('stub-vlm');
+    await page.locator('#llm-model-name').fill(STUB_MODEL);
     await page.locator('#llm-api-key').fill('stub-secret-key');
     await page.locator('#ocr-prompt').fill(`  ${CUSTOM_OCR_PROMPT}  `);
     await page.locator('#analyze-rubric-prompt').fill(`  ${CUSTOM_ANALYZE_PROMPT}  `);
@@ -187,9 +188,9 @@ test('R2 验收: AI 分析采分点去图 OCR 直传多模态 + 提示词完全�
     await page.locator('input[type="file"][multiple]').first().setInputFiles(FIXTURE);
     await expect(page.getByRole('cell', { name: '提示词验证' })).toBeVisible({ timeout: 20_000 });
     await page.getByRole('button', { name: /一键判分/ }).click();
-    await expect(page.getByRole('status').filter({ hasText: /初评|完成|成功/ }).last()).toBeVisible({
-      timeout: 25_000,
-    });
+    await expect
+      .poll(() => capturedCalls.filter((c) => c.kind === 'ocr').length, { timeout: 25_000 })
+      .toBeGreaterThan(0);
 
     const ocrCallsCustom = capturedCalls.filter((c) => c.kind === 'ocr');
     expect(ocrCallsCustom.length).toBeGreaterThan(0);

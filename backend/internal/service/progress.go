@@ -116,13 +116,22 @@ func SetGradeError(assignmentID int64, errMsg string) {
 }
 
 // FinishGradeProgress 结束并保留最终结果（running=false）供前端读取最后一次状态。
+// 当缓存条目超过 128 条时，清理超过 1 小时的非运行态历史记录，防止长期运行内存增长。
 func FinishGradeProgress(assignmentID int64) {
+	now := time.Now()
 	gradeProgressStore.Lock()
 	defer gradeProgressStore.Unlock()
 	if p, ok := gradeProgressStore.items[assignmentID]; ok {
 		p.Running = false
 		p.CurrentQuestion = ""
-		p.UpdatedAt = time.Now()
+		p.UpdatedAt = now
+	}
+	if len(gradeProgressStore.items) > 128 {
+		for id, p := range gradeProgressStore.items {
+			if id != assignmentID && !p.Running && now.Sub(p.UpdatedAt) > time.Hour {
+				delete(gradeProgressStore.items, id)
+			}
+		}
 	}
 }
 

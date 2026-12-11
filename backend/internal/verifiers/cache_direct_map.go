@@ -119,14 +119,14 @@ type CacheDirectMapReport struct {
 
 func classifyBoxRole(label string) string {
 	s := strings.ToLower(strings.TrimSpace(label))
-	if (strings.Contains(s, "主存") || strings.Contains(s, "tag") || strings.Contains(s, "标记位")) && !strings.Contains(s, "cache") {
-		return "tag"
-	}
-	if strings.Contains(s, "cache") || strings.Contains(s, "行号") || strings.Contains(s, "index") || strings.Contains(s, "组号") {
-		return "index"
-	}
 	if strings.Contains(s, "块内") || strings.Contains(s, "字块内") || strings.Contains(s, "offset") || strings.Contains(s, "偏移") {
 		return "offset"
+	}
+	if strings.Contains(s, "cache") || strings.Contains(s, "行号") || strings.Contains(s, "index") || strings.Contains(s, "组号") || strings.Contains(s, "块号") || strings.Contains(s, "字块号") || strings.Contains(s, "槽号") {
+		return "index"
+	}
+	if strings.Contains(s, "主存") || strings.Contains(s, "tag") || strings.Contains(s, "标记") || strings.Contains(s, "区号") {
+		return "tag"
 	}
 	return "unknown"
 }
@@ -174,7 +174,11 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 	if req.WriteBack {
 		dirtyBits = 1
 	}
-	expEntryBits := expTag + 1 + dirtyBits
+	replBits := 0
+	if req.HasReplacementBits {
+		replBits = 1
+	}
+	expEntryBits := expTag + 1 + dirtyBits + replBits
 	dataBits := int64(req.CacheDataWords) * int64(req.WordSizeBits)
 	tagArrayBits := int64(cacheLines) * int64(expEntryBits)
 	expTotalBits := dataBits + tagArrayBits
@@ -471,17 +475,28 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 	if req.StudentAddress != nil {
 		w := nextWeight()
 		addr := *req.StudentAddress
-		upper := uint64(1) << uint(req.MainMemAddrBits)
-		if addr < 0 || uint64(addr) >= upper {
+		outOfBounds := addr < 0
+		var upper uint64
+		if req.MainMemAddrBits > 0 && req.MainMemAddrBits < 64 {
+			upper = uint64(1) << uint(req.MainMemAddrBits)
+			if addr >= 0 && uint64(addr) >= upper {
+				outOfBounds = true
+			}
+		}
+		if outOfBounds {
 			independentErrors++
+			rangeDesc := ">= 0"
+			if upper > 0 {
+				rangeDesc = fmt.Sprintf("0 ~ %d", upper-1)
+			}
 			checks = append(checks, WeightedFieldCheck{
 				FieldCheckResult: FieldCheckResult{
 					FieldName:        "address_decomposition",
 					Status:           StatusIndependentError,
-					ExpectedStandard: strPtr(fmt.Sprintf("0 ~ %d", upper-1)),
+					ExpectedStandard: strPtr(rangeDesc),
 					Actual:           strPtr(strconv.FormatInt(addr, 10)),
 					Deducted:         true,
-					Message:          fmt.Sprintf("主存地址 %d 越界（%d 位地址应落在 0 ~ %d）", addr, req.MainMemAddrBits, upper-1),
+					Message:          fmt.Sprintf("主存地址 %d 越界（%d 位地址应落在 %s）", addr, req.MainMemAddrBits, rangeDesc),
 				},
 				WeightPoints: w,
 				EarnedPoints: 0.0,

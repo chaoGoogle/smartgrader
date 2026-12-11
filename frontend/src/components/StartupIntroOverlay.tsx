@@ -195,6 +195,16 @@ export function StartupIntroOverlay({
       next();
     };
 
+    // 尊重系统减少动态效果偏好：开启 prefers-reduced-motion 时直接跳过启动动画
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) {
+      onFinishRef.current();
+      return;
+    }
+
     // 重置状态
     overlay.classList.remove('fade-out');
     welcomeWrap.classList.remove('exit');
@@ -469,6 +479,13 @@ export function StartupIntroOverlay({
           </svg>
         </div>
       </div>
+      <button
+        type="button"
+        onClick={() => onFinishRef.current()}
+        className="fixed right-6 bottom-6 z-50 rounded-full border border-white/25 bg-black/45 px-4 py-1.5 text-xs font-medium text-white/90 backdrop-blur-md transition hover:bg-white/20"
+      >
+        跳过动画 (Esc)
+      </button>
     </div>,
     document.body,
   );

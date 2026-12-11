@@ -1,7 +1,7 @@
-import React from 'react';
-import { Alert, Card, Empty, Progress, Table, Tag } from 'antd';
+import React, { useMemo, useState } from 'react';
+import { Alert, Card, Empty, Input, Progress, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { AnalyticsResponse, AssignmentDetail } from '../api/client';
+import { AnalyticsResponse, AssignmentDetail, downloadAssignmentExcel } from '../api/client';
 import { EmptyState } from '../components/EmptyState';
 import { GlassButton, GlassCard } from '../components/liquid-glass';
 import { getTierLabel } from '../types';
@@ -20,6 +20,29 @@ export function AnalyticsPage({
   onGoOverview,
   onGoReview,
 }: AnalyticsPageProps): React.ReactElement {
+  const [exporting, setExporting] = useState<'draft' | 'official' | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [studentSearch, setStudentSearch] = useState('');
+  const [studentStatusFilter, setStudentStatusFilter] = useState<string>('all');
+
+  const filteredStudentRows = useMemo(() => {
+    const rows = analytics?.student_rows ?? [];
+    const kw = studentSearch.trim().toLowerCase();
+    return rows.filter((row) => {
+      if (studentStatusFilter !== 'all' && row.review_status !== studentStatusFilter) {
+        return false;
+      }
+      if (
+        kw &&
+        !row.student_no.toLowerCase().includes(kw) &&
+        !row.student_name.toLowerCase().includes(kw)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [analytics?.student_rows, studentSearch, studentStatusFilter]);
+
   if (!detail || !analytics) {
     return (
       <EmptyState
@@ -32,6 +55,21 @@ export function AnalyticsPage({
   }
 
   const { summary, confirmed_avg_score, question_stats, student_rows } = analytics;
+  const questionMaxSum = Math.round(detail.questions.reduce((acc, q) => acc + (q.max_score || 0), 0) * 10) / 10;
+  const effectiveTotalScore = questionMaxSum > 0 ? questionMaxSum : summary.total_score;
+  const totalScoreMismatch = questionMaxSum > 0 && Math.abs(questionMaxSum - summary.total_score) > 0.05;
+
+  const handleExport = async (official: boolean) => {
+    setExportError(null);
+    setExporting(official ? 'official' : 'draft');
+    try {
+      await downloadAssignmentExcel(summary.id, official);
+    } catch (err) {
+      setExportError((err as Error)?.message || '导出成绩表失败，请重试');
+    } finally {
+      setExporting(null);
+    }
+  };
   const progressPct =
     summary.submitted_count > 0
       ? Math.round((summary.confirmed_count / summary.submitted_count) * 100)
@@ -49,11 +87,23 @@ export function AnalyticsPage({
         </div>
       ),
     },
-    { title: '平均分 / 满分', key: 'avg', render: (_v, qs) => `${qs.avg_score} / ${qs.max_score}` },
+    {
+      title: '平均分 / 满分',
+      key: 'avg',
+      render: (_v, qs) =>
+        qs.graded_count === 0 ? (
+          <span className="text-slate-500">-- / {qs.max_score}</span>
+        ) : (
+          `${qs.avg_score} / ${qs.max_score}`
+        ),
+    },
     {
       title: '得分率',
       key: 'rate',
       render: (_v, qs) => {
+        if (qs.graded_count === 0) {
+          return <span className="text-xs text-slate-500">--</span>;
+        }
         const tone = getScoreRateTone(qs.score_rate_pct);
         return (
           <span
@@ -75,8 +125,11 @@ export function AnalyticsPage({
       title: '初评总分',
       dataIndex: 'ai_draft_total',
       key: 'ai_draft_total',
-      render: (v: number) => {
-        const style = SCORE_LEVEL_STYLE[classifyScoreLevel(v, summary.total_score)];
+      render: (v: number, row) => {
+        if (row.review_status === 'pending_ocr' || row.review_status === 'ocr_failed') {
+          return <span className="text-slate-500">--</span>;
+        }
+        const style = SCORE_LEVEL_STYLE[classifyScoreLevel(v, effectiveTotalScore)];
         return <span className={`font-semibold ${style.textClass}`}>{v}</span>;
       },
     },
@@ -85,24 +138,40 @@ export function AnalyticsPage({
       key: 'final_total',
       render: (_v, row) => {
         if (row.final_total === null) return <span className="text-slate-600">--</span>;
-        const style = SCORE_LEVEL_STYLE[classifyScoreLevel(row.final_total, summary.total_score)];
+        const style = SCORE_LEVEL_STYLE[classifyScoreLevel(row.final_total, effectiveTotalScore)];
         return <span className={`font-semibold ${style.textClass}`}>{row.final_total}</span>;
       },
     },
     {
       title: '复核状态',
       key: 'status',
-      render: (_v, row) =>
-        row.review_status === 'teacher_confirmed' ? (
-          <Tag color="success">已终审</Tag>
-        ) : (
-          <Tag color="warning">待复核</Tag>
-        ),
+      render: (_v, row) => {
+        if (row.review_status === 'teacher_confirmed') return <Tag color="success">已终审</Tag>;
+        if (row.review_status === 'pending_ocr') return <Tag>待初评</Tag>;
+        if (row.review_status === 'ocr_failed') return <Tag color="error">OCR 失败</Tag>;
+        return <Tag color="warning">待复核</Tag>;
+      },
     },
   ];
 
   return (
     <div className="space-y-6">
+      {exportError && (
+        <Alert
+          type="error"
+          showIcon
+          closable
+          onClose={() => setExportError(null)}
+          message={exportError}
+        />
+      )}
+      {totalScoreMismatch && (
+        <Alert
+          type="info"
+          showIcon
+          message={`当前各题满分合计为 ${questionMaxSum} 分（与作业设定总分 ${summary.total_score} 分不一致），得分率与颜色等级已按实际题目满分 ${questionMaxSum} 分计算。`}
+        />
+      )}
       {/* 导出状态与操作栏 */}
       <Alert
         type={summary.can_publish_official ? 'success' : 'warning'}
@@ -119,21 +188,22 @@ export function AnalyticsPage({
                 继续复核
               </GlassButton>
             )}
-            <GlassButton size="sm" asChild>
-              <a href={`/api/assignments/${summary.id}/export?official=false`}>
-                导出草案 (.xlsx)
-              </a>
+            <GlassButton
+              size="sm"
+              disabled={exporting !== null}
+              onClick={() => void handleExport(false)}
+            >
+              {exporting === 'draft' ? '导出中…' : '导出草案 (.xlsx)'}
             </GlassButton>
             {summary.can_publish_official ? (
               <GlassButton
                 material="tinted"
                 size="sm"
                 className="bg-[#3291ff] text-white"
-                asChild
+                disabled={exporting !== null}
+                onClick={() => void handleExport(true)}
               >
-                <a href={`/api/assignments/${summary.id}/export?official=true`}>
-                  导出正式成绩表 (.xlsx)
-                </a>
+                {exporting === 'official' ? '导出中…' : '导出正式成绩表 (.xlsx)'}
               </GlassButton>
             ) : (
               <GlassButton
@@ -157,12 +227,12 @@ export function AnalyticsPage({
             <div
               className={`mt-2 text-2xl font-bold ${
                 summary.confirmed_count > 0
-                  ? SCORE_LEVEL_STYLE[classifyScoreLevel(confirmed_avg_score, summary.total_score)].textClass
+                  ? SCORE_LEVEL_STYLE[classifyScoreLevel(confirmed_avg_score, effectiveTotalScore)].textClass
                   : 'text-slate-700'
               }`}
             >
               {confirmed_avg_score}{' '}
-              <span className="text-sm font-normal text-slate-600">/ {summary.total_score}</span>
+              <span className="text-sm font-normal text-slate-600">/ {effectiveTotalScore}</span>
             </div>
           </GlassCard>
         </div>
@@ -218,7 +288,36 @@ export function AnalyticsPage({
       {/* 学生成绩明细表 */}
       <Card
         styles={{ body: { padding: 0 } }}
-        title={`学生成绩明细 (${student_rows.length})`}
+        title={`学生成绩明细 (${filteredStudentRows.length}/${student_rows.length})`}
+        extra={
+          student_rows.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                size="small"
+                allowClear
+                value={studentSearch}
+                onChange={(e) => setStudentSearch(e.target.value)}
+                placeholder="搜索学号 / 姓名"
+                aria-label="搜索学生成绩"
+                className="!w-40"
+              />
+              <Select
+                size="small"
+                value={studentStatusFilter}
+                onChange={(v: string) => setStudentStatusFilter(v)}
+                aria-label="筛选复核状态"
+                className="!w-28"
+                options={[
+                  { value: 'all', label: '全部状态' },
+                  { value: 'teacher_confirmed', label: '已终审' },
+                  { value: 'ai_draft', label: '待复核' },
+                  { value: 'pending_ocr', label: '待初评' },
+                  { value: 'ocr_failed', label: 'OCR 失败' },
+                ]}
+              />
+            </div>
+          ) : null
+        }
       >
         {student_rows.length === 0 ? (
           <div className="px-6 py-10">
@@ -228,9 +327,9 @@ export function AnalyticsPage({
           <Table
             rowKey="submission_id"
             size="middle"
-            pagination={false}
+            pagination={{ pageSize: 20, showSizeChanger: true, hideOnSinglePage: true }}
             columns={studentColumns}
-            dataSource={student_rows}
+            dataSource={filteredStudentRows}
             scroll={{ x: 760 }}
           />
         )}

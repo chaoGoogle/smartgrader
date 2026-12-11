@@ -230,6 +230,9 @@ func RegradeAllAssignmentsWithLockHeld(
 			AdvanceGradeProgress(assignmentID, true)
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return regraded, err
+		}
 		SetGradeCurrent(assignmentID, sub.StudentName, "AI 复测中")
 		if err := persistSubmissionGradesMultiPage(ctx, conn, sub, questions, pages, llmClient, storageDir); err != nil {
 			if firstErr == nil {
@@ -240,6 +243,9 @@ func RegradeAllAssignmentsWithLockHeld(
 		}
 		AdvanceGradeProgress(assignmentID, false)
 		regraded++
+	}
+	if err := ctx.Err(); err != nil {
+		return regraded, err
 	}
 	if regraded == 0 && firstErr != nil {
 		return 0, firstErr

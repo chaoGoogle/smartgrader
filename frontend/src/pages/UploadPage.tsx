@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Button, Card, Empty, Input, Modal, Progress, Select, Table, Tag, Upload } from 'antd';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Button, Card, Empty, Input, Modal, Popconfirm, Progress, Select, Table, Tag, Upload } from 'antd';
 import { InboxOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import {
@@ -14,7 +14,8 @@ import { Checkbox } from '../components/liquid-glass/controls/Checkbox';
 import { UploadLogItem } from '../types';
 import { matchStudentNoFromFilename, parseRosterText } from '../utils/roster';
 
-const IMAGE_EXT_RE = /\.(jpe?g|png|webp|bmp|gif|heic)$/i;
+const IMAGE_EXT_RE = /\.(jpe?g|png|webp|bmp|gif)$/i;
+const HEIC_EXT_RE = /\.(heic|heif)$/i;
 
 interface UploadPageProps {
   detail: AssignmentDetail | null;
@@ -30,11 +31,12 @@ interface UploadPageProps {
     studentName: string,
     files: File[],
     autoGrade: boolean,
+    mode?: 'replace' | 'append',
   ) => Promise<boolean>;
   onBatchUploadHomework: (
-    groups: Array<{ student_no: string; student_name: string; files: File[] }>,
+    groups: Array<{ student_no: string; student_name: string; files: File[]; mode?: 'replace' | 'append' }>,
     autoGrade: boolean,
-  ) => Promise<boolean>;
+  ) => Promise<{ ok: boolean; failedStudentNos: string[] }>;
   onSaveRoster: (roster: Array<{ student_no: string; student_name: string }>) => Promise<boolean>;
   onImportRosterFile: (
     file: File,
@@ -84,6 +86,21 @@ export function UploadPage({
   const [rosterDraft, setRosterDraft] = useState('');
   const [rosterError, setRosterError] = useState('');
   const [rosterImporting, setRosterImporting] = useState(false);
+  const [conflictModal, setConflictModal] = useState<{
+    kind: 'single' | 'batch';
+    studentLabels: string[];
+    onChoose: (mode: 'append' | 'replace') => void;
+  } | null>(null);
+
+  // 切换作业任务时自动清空待上传队列与错误提示，防止跨作业误传
+  useEffect(() => {
+    setPending([]);
+    setLocalError('');
+    setStudentNo('');
+    setStudentName('');
+  }, [detail?.id]);
+
+  const submittedNoSet = useMemo(() => new Set(submissions.map((s) => s.student_no)), [submissions]);
 
   // 学生索引：已提交 > 名单/缺交，供搜索选择与批量绑定；同名学号以已提交姓名为准。
   const studentIndex = useMemo(() => {
@@ -142,8 +159,25 @@ export function UploadPage({
     );
   }
 
+  const executeSingleUpload = async (
+    cleanedNo: string,
+    cleanedName: string,
+    files: File[],
+    mode: 'replace' | 'append',
+  ) => {
+    const ok = await onUploadHomework(cleanedNo, cleanedName, files, autoGrade, mode);
+    if (ok) {
+      setStudentNo('');
+      setStudentName('');
+    }
+  };
+
   const handleFiles = async (files: File[]) => {
     if (files.length === 0 || busy) return;
+    if (files.some((f) => HEIC_EXT_RE.test(f.name))) {
+      setLocalError('暂不支持 iPhone HEIC/HEIF 原图格式，请先在相册/设置中转为 JPG 或 PNG 后上传');
+      return;
+    }
     const cleanedNo = studentNo.trim();
     const cleanedName = studentName.trim();
     if (!cleanedNo || !cleanedName) {
@@ -151,19 +185,37 @@ export function UploadPage({
       return;
     }
     setLocalError('');
-    const ok = await onUploadHomework(cleanedNo, cleanedName, files, autoGrade);
-    if (ok) {
-      setStudentNo('');
-      setStudentName('');
+    const sorted = [...files].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    if (submittedNoSet.has(cleanedNo)) {
+      setConflictModal({
+        kind: 'single',
+        studentLabels: [`${cleanedName} (${cleanedNo})`],
+        onChoose: (mode) => {
+          setConflictModal(null);
+          void executeSingleUpload(cleanedNo, cleanedName, sorted, mode);
+        },
+      });
+      return;
     }
+    await executeSingleUpload(cleanedNo, cleanedName, sorted, 'replace');
   };
 
-  // 批量模式：照片先进待上传队列，按文件名中的学号自动匹配名单学生。
+  // 批量模式：照片按文件名自然序进入待上传队列，按学号自动匹配名单学生（支持字母+数字学号）。
   const addPendingFiles = (files: File[]) => {
+    const heicFiles = files.filter((f) => HEIC_EXT_RE.test(f.name));
+    const validFiles = files
+      .filter((f) => !HEIC_EXT_RE.test(f.name))
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    if (heicFiles.length > 0) {
+      setLocalError(`已跳过 ${heicFiles.length} 个不支持的 HEIC/HEIF 文件，请先转为 JPG/PNG 后再上传`);
+    } else {
+      setLocalError('');
+    }
+    const knownNos = new Set<string>(studentIndex.keys());
     setPending((prev) => {
       const next = [...prev];
-      for (const f of files) {
-        const autoNo = matchStudentNoFromFilename(f.name, studentIndex);
+      for (const f of validFiles) {
+        const autoNo = matchStudentNoFromFilename(f.name, knownNos);
         next.push({
           key: `${f.name}-${f.size}-${f.lastModified}-${next.length}`,
           file: f,
@@ -174,6 +226,31 @@ export function UploadPage({
       }
       return next;
     });
+  };
+
+  const movePendingItem = (index: number, delta: -1 | 1) => {
+    setPending((prev) => {
+      const target = index + delta;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(index, 1);
+      copy.splice(target, 0, item);
+      return copy;
+    });
+  };
+
+  const executeBatchUpload = async (mode: 'replace' | 'append') => {
+    const payload = batchGroups.map((g) => ({
+      ...g,
+      mode: submittedNoSet.has(g.student_no) ? mode : 'replace',
+    }));
+    const res = await onBatchUploadHomework(payload, autoGrade);
+    if (res.ok) {
+      setPending([]);
+    } else if (res.failedStudentNos.length > 0) {
+      const failedSet = new Set(res.failedStudentNos);
+      setPending((prev) => prev.filter((p) => !p.studentNo || failedSet.has(p.studentNo)));
+    }
   };
 
   const openRosterModal = () => {
@@ -220,7 +297,9 @@ export function UploadPage({
       render: (_v, s) =>
         s.review_status === 'teacher_confirmed' && s.final_total !== null
           ? `${s.final_total} 分`
-          : `${s.ai_draft_total} 分（初评）`,
+          : s.review_status === 'pending_ocr' || s.review_status === 'ocr_failed'
+            ? '--'
+            : `${s.ai_draft_total} 分（初评）`,
     },
     {
       title: '操作',
@@ -231,9 +310,18 @@ export function UploadPage({
           <Button size="small" onClick={() => onOpenReviewForStudent(s.id)}>
             查看复核
           </Button>
-          <Button size="small" danger disabled={busy} onClick={() => void onDeleteSubmission(s.id, s.student_name)}>
-            删除
-          </Button>
+          <Popconfirm
+            title={`确认删除「${s.student_name}」的答卷？`}
+            description="删除后将同时清空该生的所有分题评分与评语，且无法恢复。"
+            okText="确认删除"
+            cancelText="取消"
+            okButtonProps={{ danger: true }}
+            onConfirm={() => void onDeleteSubmission(s.id, s.student_name)}
+          >
+            <Button size="small" danger disabled={busy}>
+              删除
+            </Button>
+          </Popconfirm>
         </div>
       ),
     },
@@ -246,17 +334,21 @@ export function UploadPage({
       disabled={busy}
       showUploadList={false}
       beforeUpload={(file, fileList) => {
-        const all = (fileList ?? []).filter(
-          (f) => f.type.startsWith('image/') || IMAGE_EXT_RE.test(f.name),
+        const list = fileList ?? [];
+        if (file !== list[list.length - 1]) return false;
+        const heicOnly = list.every((f) => HEIC_EXT_RE.test(f.name));
+        if (heicOnly) {
+          setLocalError('暂不支持 iPhone HEIC/HEIF 格式，请先转为 JPG / PNG 后上传');
+          return false;
+        }
+        const all = list.filter(
+          (f) => !HEIC_EXT_RE.test(f.name) && (f.type.startsWith('image/') || IMAGE_EXT_RE.test(f.name)),
         );
         if (all.length === 0) {
           setLocalError('未检测到支持的图片文件，请拖入 JPG / PNG / WebP 等格式图片');
           return false;
         }
-        // 仅在批量中的最后一个文件上触发一次，避免重复提交
-        if (file === fileList[fileList.length - 1]) {
-          onFiles(all as File[]);
-        }
+        onFiles(all as File[]);
         return false;
       }}
       className="!rounded-xl"
@@ -381,9 +473,20 @@ export function UploadPage({
                       type="primary"
                       disabled={busy || unboundCount > 0}
                       loading={busy}
-                      onClick={async () => {
-                        const ok = await onBatchUploadHomework(batchGroups, autoGrade);
-                        if (ok) setPending([]);
+                      onClick={() => {
+                        const existing = batchGroups.filter((g) => submittedNoSet.has(g.student_no));
+                        if (existing.length > 0) {
+                          setConflictModal({
+                            kind: 'batch',
+                            studentLabels: existing.map((g) => `${g.student_name} (${g.student_no})`),
+                            onChoose: (mode) => {
+                              setConflictModal(null);
+                              void executeBatchUpload(mode);
+                            },
+                          });
+                          return;
+                        }
+                        void executeBatchUpload('replace');
                       }}
                     >
                       确认批量上传（{batchGroups.length} 名学生 · {pending.length} 张）
@@ -452,19 +555,39 @@ export function UploadPage({
                         ),
                     },
                     {
-                      title: '',
+                      title: '页序 / 操作',
                       key: 'rm',
                       align: 'right',
-                      render: (_v, p) => (
-                        <Button
-                          size="small"
-                          type="text"
-                          danger
-                          disabled={busy}
-                          onClick={() => setPending((prev) => prev.filter((x) => x.key !== p.key))}
-                        >
-                          移除
-                        </Button>
+                      render: (_v, p, idx) => (
+                        <div className="flex items-center justify-end gap-1">
+                          <Button
+                            size="small"
+                            type="text"
+                            disabled={busy || idx === 0}
+                            aria-label={`上移 ${p.file.name}`}
+                            onClick={() => movePendingItem(idx, -1)}
+                          >
+                            ↑
+                          </Button>
+                          <Button
+                            size="small"
+                            type="text"
+                            disabled={busy || idx === pending.length - 1}
+                            aria-label={`下移 ${p.file.name}`}
+                            onClick={() => movePendingItem(idx, 1)}
+                          >
+                            ↓
+                          </Button>
+                          <Button
+                            size="small"
+                            type="text"
+                            danger
+                            disabled={busy}
+                            onClick={() => setPending((prev) => prev.filter((x) => x.key !== p.key))}
+                          >
+                            移除
+                          </Button>
+                        </div>
                       ),
                     },
                   ]}
@@ -675,13 +798,51 @@ export function UploadPage({
           <Table
             rowKey="id"
             size="middle"
-            pagination={false}
+            pagination={{ pageSize: 20, showSizeChanger: true, hideOnSinglePage: true }}
             columns={columns}
             dataSource={submissions}
             scroll={{ x: 820 }}
           />
         )}
       </Card>
+
+      <Modal
+        open={Boolean(conflictModal)}
+        title="检测到同学号已有答卷"
+        onCancel={() => setConflictModal(null)}
+        footer={
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button onClick={() => setConflictModal(null)}>取消</Button>
+            <Button
+              danger
+              onClick={() => conflictModal?.onChoose('replace')}
+            >
+              覆盖重交（清空原评分）
+            </Button>
+            <Button
+              type="primary"
+              onClick={() => conflictModal?.onChoose('append')}
+            >
+              追加到已有答卷末尾
+            </Button>
+          </div>
+        }
+      >
+        <p className="text-sm text-slate-700">
+          以下学生在本任务中已有提交记录，请选择处理方式：
+        </p>
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          {(conflictModal?.studentLabels ?? []).slice(0, 10).map((lbl) => (
+            <Tag key={lbl} color="orange">{lbl}</Tag>
+          ))}
+          {(conflictModal?.studentLabels.length ?? 0) > 10 && (
+            <Tag>等共 {conflictModal?.studentLabels.length} 人</Tag>
+          )}
+        </div>
+        <p className="mt-3 text-xs text-slate-500">
+          「追加到已有答卷末尾」会保留已上传页面并把新图追加到末尾（适合多页补传）；「覆盖重交」会替换全部页面并清空历史评分与评语。
+        </p>
+      </Modal>
     </div>
   );
 }

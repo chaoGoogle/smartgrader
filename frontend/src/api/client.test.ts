@@ -110,6 +110,7 @@ describe('api/client requestJson 与端点封装', () => {
           student_no: '202614',
           student_name: '李思远',
           page_image_ids: [11, 12],
+          mode: 'replace',
         }),
       }),
     );

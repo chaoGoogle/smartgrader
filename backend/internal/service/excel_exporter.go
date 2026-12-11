@@ -237,27 +237,31 @@ func ExportAssignmentExcel(conn *sql.DB, assignmentID int64, official bool) ([]b
 	for idx, q := range questions {
 		rowNum := 2 + idx
 		cnt := qCnt[q.ID]
-		avg := 0.0
+		var avgVal any = "--"
+		var rateVal any = "--"
+		advice := "暂无已评数据"
 		if cnt > 0 {
-			avg = qSum[q.ID] / float64(cnt)
-		}
-		rate := 0.0
-		if q.MaxScore > 0 {
-			rate = (avg / q.MaxScore) * 100.0
-		}
-		advice := "掌握良好"
-		if rate < 70.0 {
-			advice = "重点板书精讲"
-		} else if rate < 85.0 {
-			advice = "易错点辨析"
+			avg := qSum[q.ID] / float64(cnt)
+			rate := 0.0
+			if q.MaxScore > 0 {
+				rate = (avg / q.MaxScore) * 100.0
+			}
+			avgVal = math.Round(avg*100) / 100
+			rateVal = fmt.Sprintf("%.1f%%", rate)
+			advice = "掌握良好"
+			if rate < 70.0 {
+				advice = "重点板书精讲"
+			} else if rate < 85.0 {
+				advice = "易错点辨析"
+			}
 		}
 
 		rowVals := []any{
 			security.SanitizeExcelCell(q.QuestionNo),
 			security.SanitizeExcelCell(fmt.Sprintf("%s [%s]", q.Title, q.CapabilityTier)),
 			q.MaxScore,
-			math.Round(avg*100) / 100,
-			fmt.Sprintf("%.1f%%", rate),
+			avgVal,
+			rateVal,
 			advice,
 		}
 		for cIdx, v := range rowVals {

@@ -227,9 +227,10 @@ describe('slimImageBeforeUpload', () => {
     expect(cIB).toHaveBeenCalledWith(expect.any(File), { imageOrientation: 'from-image' });
     expect(bitmap.close).toHaveBeenCalled();
     const ctx = ctxs[0];
-    expect(ctx.scale).toHaveBeenCalledWith(2560 / 3000, 1280 / 1500);
-    expect(ctx.transform).not.toHaveBeenCalled(); // 方向 1 无变换
-    expect(ctx.drawImage).toHaveBeenCalledWith(bitmap, 0, 0);
+    expect(ctx.fillStyle).toBe('#ffffff');
+    expect(ctx.fillRect).toHaveBeenCalledWith(0, 0, 2560, 1280);
+    expect(ctx.transform).not.toHaveBeenCalled(); // 不再二次施加 EXIF 旋转
+    expect(ctx.drawImage).toHaveBeenCalledWith(bitmap, 0, 0, 2560, 1280);
     // 第 1 次为探测调用（image/webp, 0.92），第 2 次为正式编码
     expect(toBlobCalls[0]).toEqual({ type: 'image/webp', quality: 0.92 });
     expect(toBlobCalls[1]).toEqual({ type: 'image/webp', quality: 0.92 });
@@ -244,7 +245,7 @@ describe('slimImageBeforeUpload', () => {
     expect(result.sha256).toMatch(/^[0-9a-f]{64}$/);
   });
 
-  it('长边 ≤ 2560 不放大：1000×500 保持原尺寸，scale(1,1)', async () => {
+  it('长边 ≤ 2560 不放大：1000×500 保持原尺寸绘制并铺白底', async () => {
     const ctxs = captureCtxs();
     mockToBlob();
     const bitmap = fakeBitmap(1000, 500);
@@ -253,8 +254,9 @@ describe('slimImageBeforeUpload', () => {
     const { slimImageBeforeUpload: slim } = await freshSlimmer();
     const result = await slim(makePhotoFile());
 
-    expect(ctxs[0].scale).toHaveBeenCalledWith(1, 1);
-    expect(ctxs[0].drawImage).toHaveBeenCalledWith(bitmap, 0, 0);
+    expect(ctxs[0].fillStyle).toBe('#ffffff');
+    expect(ctxs[0].fillRect).toHaveBeenCalledWith(0, 0, 1000, 500);
+    expect(ctxs[0].drawImage).toHaveBeenCalledWith(bitmap, 0, 0, 1000, 500);
     expect(result.resized).toBe(false);
     expect(result.width).toBe(1000);
     expect(result.height).toBe(500);
@@ -277,26 +279,25 @@ describe('slimImageBeforeUpload', () => {
     expect(result.file.name).toBe('photo.jpg');
   });
 
-  it('createImageBitmap 失败 → HTMLImageElement 回退，方向 6 施加顺时针 90° 旋转矩阵', async () => {
+  it('createImageBitmap 失败 → HTMLImageElement 回退，不二次施加 EXIF 旋转矩阵', async () => {
     const ctxs = captureCtxs();
     mockToBlob();
     vi.stubGlobal('createImageBitmap', vi.fn().mockRejectedValue(new Error('无 bitmap 支持')));
-    vi.stubGlobal('Image', fakeImageClass(3000, 1500));
+    vi.stubGlobal('Image', fakeImageClass(1500, 3000));
 
     const { slimImageBeforeUpload: slim } = await freshSlimmer();
     const result = await slim(buildJpeg({ orientation: 6 }));
 
-    // 方向 6：宽高互换后 1500×3000 → 缩放至 1280×2560
+    // 现代浏览器 HTMLImageElement 已自动按 EXIF 旋正为 1500×3000 → 缩放至 1280×2560，不再调用 transform
     const ctx = ctxs[0];
-    expect(ctx.transform).toHaveBeenCalledWith(0, 1, -1, 0, 1500, 0);
-    expect(ctx.scale).toHaveBeenCalledWith(1280 / 1500, 2560 / 3000);
-    expect(ctx.drawImage).toHaveBeenCalled();
+    expect(ctx.transform).not.toHaveBeenCalled();
+    expect(ctx.drawImage).toHaveBeenCalledWith(expect.anything(), 0, 0, 1280, 2560);
     expect(result.resized).toBe(true);
     expect(result.width).toBe(1280);
     expect(result.height).toBe(2560);
   });
 
-  it('方向 2 水平镜像：transform(-1,0,0,1,srcW,0)', async () => {
+  it('方向 2 JPEG 在 HTMLImageElement 回退时不二次镜像', async () => {
     const ctxs = captureCtxs();
     mockToBlob();
     vi.stubGlobal('createImageBitmap', vi.fn().mockRejectedValue(new Error('x')));
@@ -305,8 +306,8 @@ describe('slimImageBeforeUpload', () => {
     const { slimImageBeforeUpload: slim } = await freshSlimmer();
     const result = await slim(buildJpeg({ orientation: 2 }));
 
-    expect(ctxs[0].transform).toHaveBeenCalledWith(-1, 0, 0, 1, 3000, 0);
-    expect(ctxs[0].scale).toHaveBeenCalledWith(2560 / 3000, 1280 / 1500);
+    expect(ctxs[0].transform).not.toHaveBeenCalled();
+    expect(ctxs[0].drawImage).toHaveBeenCalledWith(expect.anything(), 0, 0, 2560, 1280);
     expect(result.width).toBe(2560);
     expect(result.height).toBe(1280);
   });
@@ -343,6 +344,6 @@ describe('slimImageBeforeUpload', () => {
     expect(result.resized).toBe(true);
     expect(result.width).toBe(1280);
     expect(result.height).toBe(640);
-    expect(ctxs[0].scale).toHaveBeenCalledWith(1280 / 2000, 640 / 1000);
+    expect(ctxs[0].drawImage).toHaveBeenCalledWith(expect.anything(), 0, 0, 1280, 640);
   });
 });

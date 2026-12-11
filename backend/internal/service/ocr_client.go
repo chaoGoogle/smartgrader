@@ -396,7 +396,7 @@ func (c *OCRClient) HealthCheck(ctx context.Context) map[string]any {
 		}
 	}
 
-	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
+	httpOK := resp.StatusCode >= 200 && resp.StatusCode < 300
 	modelMatched := configuredModel == ""
 	if configuredModel != "" {
 		for _, m := range models {
@@ -406,9 +406,10 @@ func (c *OCRClient) HealthCheck(ctx context.Context) map[string]any {
 			}
 		}
 	}
+	ok := httpOK && len(models) > 0 && modelMatched
 
 	detail := fmt.Sprintf("OCR 转写服务网络可达（耗时 %dms，检测到 %d 个模型）", latencyMs, len(models))
-	if !ok {
+	if !httpOK {
 		detail = fmt.Sprintf("OCR 服务探测返回异常状态码 (%d)：%s", resp.StatusCode, truncateStr(string(respBody), 200))
 		applog.Error("ocr", fmt.Sprintf("OCR 连通性测试异常 HTTP %d", resp.StatusCode), fmt.Sprintf("endpoint=%s %s", url, detail))
 	} else if len(models) == 0 {
@@ -422,6 +423,7 @@ func (c *OCRClient) HealthCheck(ctx context.Context) map[string]any {
 	}
 	return map[string]any{
 		"ok":               ok,
+		"http_ok":          httpOK,
 		"mode":             string(c.Config.Mode),
 		"endpoint":         url,
 		"status_code":      resp.StatusCode,
@@ -502,13 +504,15 @@ func (c *OCRClient) postOpenAIVisionOCR(ctx context.Context, rawBytes []byte) (*
 		if readErr != nil {
 			lastErr = &OCRError{HTTPStatus: resp.StatusCode, Message: fmt.Sprintf("读取视觉 OCR 响应失败: %v", readErr)}
 			if attempt < c.Config.MaxRetries && ctx.Err() == nil {
-				_ = sleepBackoff(ctx, c.Config.RetryBackoffBase, attempt)
+				if sleepErr := sleepBackoff(ctx, c.Config.RetryBackoffBase, attempt); sleepErr != nil {
+					return nil, lastErr
+				}
 				continue
 			}
 			return nil, lastErr
 		}
 
-		if resp.StatusCode >= 500 && resp.StatusCode <= 599 {
+		if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.StatusCode <= 599) {
 			lastErr = &OCRError{
 				HTTPStatus: resp.StatusCode,
 				ErrorCode:  resp.StatusCode,

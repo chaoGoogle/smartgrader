@@ -261,12 +261,13 @@ func extractBalancedJSONObjects(s string) []string {
 // llmRefineResult 是 LLM 语义精修结果：精修分数、反馈、降级/相关性标记，
 // 以及模型给出的命中/漏掉维度（覆盖基准关键词判定，驱动得分点明细）。
 type llmRefineResult struct {
-	Score    float64
-	Feedback string
-	Degraded bool
-	Relevant bool
-	Matched  []string
-	Missed   []string
+	Score     float64
+	Feedback  string
+	Degraded  bool
+	Relevant  bool
+	Uncertain bool
+	Matched   []string
+	Missed    []string
 }
 
 // RefineL1Text refines an L1 text question's baseline score and feedback via the configured LLM.
@@ -296,9 +297,10 @@ func (c *LLMClient) RefineL1Text(
 		standardSection = "\n标准答案：\n" + truncateStr(standardAnswer, 1000)
 	}
 	checklistSection := buildChecklistPromptSection(checklistItems)
+	// 不向 LLM 注入机械关键词 baseScore，避免锚定偏差；由模型结合题干、标准答案与采分点清单独立语义判分。
 	userPrompt := fmt.Sprintf(
-		"题目：%s\n满分：%g\n基准初评分：%g（%s）%s%s%s\n学生作答：\n%s",
-		questionTitle, maxScore, baseScore, baseFeedback, customSection, standardSection, checklistSection, truncateStr(ocrText, 2000),
+		"题目：%s\n满分：%g%s%s%s\n学生作答：\n%s",
+		questionTitle, maxScore, customSection, standardSection, checklistSection, truncateStr(ocrText, 2000),
 	)
 
 	parsed, ok := c.chatJSON(ctx, l1RefineSystemPrompt, userPrompt)
@@ -328,12 +330,18 @@ func (c *LLMClient) RefineL1Text(
 		feedback = strings.TrimSpace(fb)
 	}
 
+	uncertain := false
+	if u, ok := parsed["uncertain"].(bool); ok {
+		uncertain = u
+	}
+
 	return llmRefineResult{
-		Score:    score,
-		Feedback: feedback,
-		Relevant: relevant,
-		Matched:  asStringSlice(parsed["matched_dimensions"]),
-		Missed:   asStringSlice(parsed["missed_dimensions"]),
+		Score:     score,
+		Feedback:  feedback,
+		Relevant:  relevant,
+		Uncertain: uncertain,
+		Matched:   asStringSlice(parsed["matched_dimensions"]),
+		Missed:    asStringSlice(parsed["missed_dimensions"]),
 	}
 }
 
@@ -964,7 +972,7 @@ func (c *LLMClient) HealthCheck(ctx context.Context) map[string]any {
 		}
 	}
 
-	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
+	httpOK := resp.StatusCode >= 200 && resp.StatusCode < 300
 	modelMatched := configuredModel == ""
 	if configuredModel != "" {
 		for _, m := range models {
@@ -974,9 +982,11 @@ func (c *LLMClient) HealthCheck(ctx context.Context) map[string]any {
 			}
 		}
 	}
+	// 仅当 HTTP 可达、至少存在 1 个已加载模型且配置模型匹配时才返回 ok=true，避免前端放行必败任务
+	ok := httpOK && len(models) > 0 && modelMatched
 
 	detail := fmt.Sprintf("语义大模型服务可达（耗时 %dms，检测到 %d 个模型）", latencyMs, len(models))
-	if !ok {
+	if !httpOK {
 		detail = fmt.Sprintf("服务返回异常状态码 (%d)：%s", resp.StatusCode, truncateStr(string(respBody), 200))
 		applog.Error("llm", fmt.Sprintf("大模型连通性测试异常 HTTP %d", resp.StatusCode), fmt.Sprintf("endpoint=%s %s", url, detail))
 	} else if len(models) == 0 {
@@ -991,6 +1001,7 @@ func (c *LLMClient) HealthCheck(ctx context.Context) map[string]any {
 
 	return map[string]any{
 		"ok":               ok,
+		"http_ok":          httpOK,
 		"mode":             string(c.Config.Mode),
 		"endpoint":         url,
 		"status_code":      resp.StatusCode,

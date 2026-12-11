@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -54,9 +55,11 @@ func listLANIPv4s() []string {
 
 func main() {
 	cfg := config.Load()
-	if _, err := cfg.EnsureDirectories(); err != nil {
+	storageAbs, err := cfg.EnsureDirectories()
+	if err != nil {
 		log.Fatalf("ensure storage directory failed: %v", err)
 	}
+	_ = applog.InitFileLogger(filepath.Join(filepath.Dir(storageAbs), "logs", "smartgrader.log"))
 
 	conn, err := db.Open(cfg.DatabaseURL)
 	if err != nil {
@@ -69,16 +72,18 @@ func main() {
 	listenAddr := cfg.ListenAddr()
 	localURL := cfg.LocalAccessURL()
 
+	// 绑定关机信号到 BaseContext，Ctrl+C / SIGTERM 时立即取消在途 OCR/LLM 请求释放本地显存
+	rootCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
 	httpServer := &http.Server{
 		Addr:              listenAddr,
 		Handler:           srv.Handler(),
+		BaseContext:       func(net.Listener) context.Context { return rootCtx },
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
-
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 
 	go func() {
 		applog.Infof("server", "SmartGrader 服务已启动，本机访问地址: %s", localURL)
@@ -93,11 +98,11 @@ func main() {
 		}
 	}()
 
-	<-stop
+	<-rootCtx.Done()
 	applog.Info("server", "正在关闭 SmartGrader 服务...")
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := httpServer.Shutdown(ctx); err != nil {
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		log.Printf("graceful shutdown error: %v", err)
 	}
 }

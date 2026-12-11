@@ -122,6 +122,10 @@ func normProductBits(raw string) (string, string, error) {
 		if err != nil {
 			return "", "", err
 		}
+		// 仅允许单符号位（0/1）或一致双符号位（00/11），拒绝 01/10 溢出符号位静默截断
+		if left != "0" && left != "1" && left != "00" && left != "11" {
+			return "", "", fmt.Errorf("乘积符号位异常（疑似溢出）：%q", raw)
+		}
 		return left[:1], right, nil
 	}
 	b, err := NormalizeBits(s)

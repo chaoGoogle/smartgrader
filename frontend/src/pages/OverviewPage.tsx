@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Button, Card, Checkbox, Empty, Form, Input, InputNumber, Modal, Select, Table, Tag } from 'antd';
+import { Button, Card, Checkbox, Empty, Form, Input, InputNumber, Modal, Popconfirm, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { AssignmentSummary } from '../api/client';
 import { GlassButton, GlassCard } from '../components/liquid-glass';
@@ -220,9 +220,18 @@ export function OverviewPage({
           <Button size="small" type="primary" onClick={() => void onOpenAssignment(a.id, 'review')}>
             复核
           </Button>
-          <Button size="small" danger disabled={busy} onClick={() => void onDeleteAssignment(a.id, a.title)}>
-            删除
-          </Button>
+          <Popconfirm
+            title={`确认删除作业「${a.title}」？`}
+            description={`该操作将永久删除本作业的全部 ${a.question_count} 道题目与 ${a.submitted_count} 份学生答卷成绩，无法恢复。`}
+            okText="确认删除"
+            cancelText="取消"
+            okButtonProps={{ danger: true }}
+            onConfirm={() => void onDeleteAssignment(a.id, a.title)}
+          >
+            <Button size="small" danger disabled={busy}>
+              删除
+            </Button>
+          </Popconfirm>
         </div>
       ),
     },
@@ -276,14 +285,10 @@ export function OverviewPage({
             </div>
           </div>
         ) : (
-          <Table
-            rowKey="id"
-            size="middle"
+          <OverviewFilterableTable
+            assignments={assignments}
+            activeId={activeId}
             columns={columns}
-            dataSource={assignments}
-            pagination={false}
-            rowClassName={(a) => (a.id === activeId ? 'bg-indigo-50/50' : '')}
-            scroll={{ x: 900 }}
           />
         )}
       </Card>
@@ -370,6 +375,93 @@ export function OverviewPage({
           {formError && <p className="text-sm text-rose-600">{formError}</p>}
         </Form>
       </Modal>
+    </div>
+  );
+}
+
+function OverviewFilterableTable({
+  assignments,
+  activeId,
+  columns,
+}: {
+  assignments: AssignmentSummary[];
+  activeId: number | null;
+  columns: ColumnsType<AssignmentSummary>;
+}): React.ReactElement {
+  const [keyword, setKeyword] = useState('');
+  const [courseFilter, setCourseFilter] = useState<string>('ALL');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'PENDING' | 'READY' | 'EMPTY'>('ALL');
+
+  const courseOptions = useMemo(() => {
+    const unique = Array.from(new Set(assignments.map((a) => a.course_name).filter(Boolean)));
+    return [{ value: 'ALL', label: '全部课程' }, ...unique.map((c) => ({ value: c, label: c }))];
+  }, [assignments]);
+
+  const filtered = useMemo(() => {
+    const q = keyword.trim().toLowerCase();
+    return assignments.filter((a) => {
+      if (courseFilter !== 'ALL' && a.course_name !== courseFilter) return false;
+      if (statusFilter === 'READY' && !a.can_publish_official) return false;
+      if (statusFilter === 'PENDING' && !(a.submitted_count > 0 && a.pending_review_count > 0)) return false;
+      if (statusFilter === 'EMPTY' && a.submitted_count > 0) return false;
+      if (!q) return true;
+      return (
+        a.title.toLowerCase().includes(q) ||
+        a.course_name.toLowerCase().includes(q)
+      );
+    });
+  }, [assignments, courseFilter, keyword, statusFilter]);
+
+  return (
+    <div>
+      <div className="flex flex-wrap items-center gap-2.5 border-b border-slate-100 px-4 py-3">
+        <Input
+          allowClear
+          size="small"
+          placeholder="搜索作业标题或课程名…"
+          aria-label="搜索作业任务"
+          value={keyword}
+          onChange={(e) => setKeyword(e.target.value)}
+          className="w-56"
+        />
+        <Select
+          size="small"
+          aria-label="按课程筛选"
+          value={courseFilter}
+          onChange={setCourseFilter}
+          options={courseOptions}
+          className="w-44"
+        />
+        <Select
+          size="small"
+          aria-label="按状态筛选"
+          value={statusFilter}
+          onChange={setStatusFilter}
+          options={[
+            { value: 'ALL', label: '全部状态' },
+            { value: 'PENDING', label: '待复核' },
+            { value: 'READY', label: '可导出正式成绩' },
+            { value: 'EMPTY', label: '待收图' },
+          ]}
+          className="w-36"
+        />
+        <span className="ml-auto text-xs text-slate-500">
+          显示 {filtered.length} / {assignments.length} 个任务
+        </span>
+      </div>
+      <Table
+        rowKey="id"
+        size="middle"
+        columns={columns}
+        dataSource={filtered}
+        pagination={
+          filtered.length > 10
+            ? { pageSize: 10, showSizeChanger: false, showTotal: (t) => `共 ${t} 个作业任务` }
+            : false
+        }
+        rowClassName={(a) => (a.id === activeId ? 'bg-indigo-50/50' : '')}
+        scroll={{ x: 900 }}
+      />
     </div>
   );
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -30,17 +31,23 @@ type Entry struct {
 	Detail    string `json:"detail,omitempty"`
 }
 
-// Buffer is a thread-safe ring buffer of recent runtime logs.
+// Buffer is a thread-safe O(1) circular ring buffer of recent runtime logs.
 type Buffer struct {
 	mu      sync.RWMutex
 	entries []Entry
 	maxSize int
+	head    int // index of oldest entry
+	count   int // number of valid entries in ring
 	nextID  int64
 }
 
 var (
 	defaultMaxSize = loadBufferSize()
 	globalBuf      = NewBuffer(defaultMaxSize)
+
+	fileMu      sync.Mutex
+	logFilePath string
+	logFileMax  int64 = 5 * 1024 * 1024 // 5MB rolling rotation
 
 	bearerSecretRe = regexp.MustCompile(`(?i)(Bearer\s+)([^\s"',;]+)`)
 	skSecretRe     = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{8,}\b`)
@@ -57,13 +64,13 @@ func loadBufferSize() int {
 	return 500
 }
 
-// NewBuffer constructs a bounded log buffer.
+// NewBuffer constructs a bounded O(1) ring log buffer.
 func NewBuffer(maxSize int) *Buffer {
 	if maxSize <= 0 {
 		maxSize = 500
 	}
 	return &Buffer{
-		entries: make([]Entry, 0, maxSize),
+		entries: make([]Entry, maxSize),
 		maxSize: maxSize,
 	}
 }
@@ -71,6 +78,41 @@ func NewBuffer(maxSize int) *Buffer {
 // Default returns the process-wide runtime log buffer.
 func Default() *Buffer {
 	return globalBuf
+}
+
+// InitFileLogger enables optional rolling local file logging (e.g. data/logs/smartgrader.log).
+func InitFileLogger(path string) error {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	fileMu.Lock()
+	logFilePath = p
+	fileMu.Unlock()
+	return nil
+}
+
+func appendLogFile(line string) {
+	fileMu.Lock()
+	p := logFilePath
+	fileMu.Unlock()
+	if p == "" {
+		return
+	}
+	fileMu.Lock()
+	defer fileMu.Unlock()
+	if st, err := os.Stat(p); err == nil && st.Size() >= logFileMax {
+		_ = os.Rename(p, p+".1")
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString(line + "\n")
+	_ = f.Close()
 }
 
 // Sanitize redacts API keys and bearer tokens before logging.
@@ -83,7 +125,7 @@ func Sanitize(s string) string {
 	return s
 }
 
-// Append adds a log entry to the buffer and returns it.
+// Append adds a log entry in O(1) time to the circular ring buffer and returns it.
 func (b *Buffer) Append(level Level, source, message, detail string) Entry {
 	if b == nil {
 		return Entry{}
@@ -107,11 +149,13 @@ func (b *Buffer) Append(level Level, source, message, detail string) Entry {
 		Message:   cleanMsg,
 		Detail:    cleanDetail,
 	}
-	if len(b.entries) >= b.maxSize {
-		copy(b.entries, b.entries[1:])
-		b.entries[len(b.entries)-1] = e
+	if b.count < b.maxSize {
+		idx := (b.head + b.count) % b.maxSize
+		b.entries[idx] = e
+		b.count++
 	} else {
-		b.entries = append(b.entries, e)
+		b.entries[b.head] = e
+		b.head = (b.head + 1) % b.maxSize
 	}
 	b.mu.Unlock()
 	return e
@@ -127,8 +171,9 @@ func (b *Buffer) List(sinceID int64, level string, limit int) ([]Entry, int64) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 
-	out := make([]Entry, 0, len(b.entries))
-	for _, e := range b.entries {
+	out := make([]Entry, 0, b.count)
+	for i := 0; i < b.count; i++ {
+		e := b.entries[(b.head+i)%b.maxSize]
 		if e.ID <= sinceID {
 			continue
 		}
@@ -149,17 +194,21 @@ func (b *Buffer) Clear() {
 		return
 	}
 	b.mu.Lock()
-	b.entries = b.entries[:0]
+	b.head = 0
+	b.count = 0
 	b.mu.Unlock()
 }
 
 func emit(level Level, source, message, detail string) Entry {
 	e := globalBuf.Append(level, source, message, detail)
+	var line string
 	if detail != "" {
-		log.Printf("[%s][%s] %s | %s", e.Level, e.Source, e.Message, e.Detail)
+		line = fmt.Sprintf("[%s][%s] %s | %s", e.Level, e.Source, e.Message, e.Detail)
 	} else {
-		log.Printf("[%s][%s] %s", e.Level, e.Source, e.Message)
+		line = fmt.Sprintf("[%s][%s] %s", e.Level, e.Source, e.Message)
 	}
+	log.Print(line)
+	appendLogFile(e.Timestamp + " " + line)
 	return e
 }
 

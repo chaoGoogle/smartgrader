@@ -251,34 +251,73 @@ function renderHighlightedBits(bits: string, mismatchIndices: number[]): React.R
   );
 }
 
-const stepDiffColumns: ColumnsType<StepDiff> = [
-  { title: '轮次', dataIndex: 'step', key: 'step', render: (v: number) => `第${v}轮` },
-  { title: '操作', dataIndex: 'operation', key: 'operation' },
-  {
-    title: '学生结果',
-    key: 'student',
-    render: (_v, st) => (
-      <>
-        {renderHighlightedBits(st.student_shifted_p, st.mismatch_indices)} | {st.student_shifted_q}
-      </>
-    ),
-  },
-  {
-    title: '标准值',
-    key: 'expected',
-    render: (_v, st) => `${st.expected_shifted_p} | ${st.expected_shifted_q}`,
-  },
-  {
-    title: '判定',
-    key: 'status',
-    render: (_v, st) => {
-      if (st.status === 'exact_match') return <span className="font-medium text-emerald-800">准确</span>;
-      if (st.status === 'carry_over_exempt') return <Tag color="blue">连带免扣</Tag>;
-      if (st.status === 'ocr_uncertain') return <Tag color="gold">OCR 未识别</Tag>;
-      return <Tag color="error">错位 -{st.deducted_points}</Tag>;
+function getStepDiffColumns(pluginId?: string): ColumnsType<StepDiff> {
+  const isBooth = pluginId === 'booth_mul';
+  const isDiv = pluginId === 'restoring_div';
+  return [
+    { title: '轮次', dataIndex: 'step', key: 'step', render: (v: number) => `第${v}轮` },
+    {
+      title: isDiv ? '商位' : '操作',
+      key: 'operation',
+      render: (_v, st) => {
+        if (isDiv) return st.expected_q_bit ?? '--';
+        if (isBooth && st.judge_pair) {
+          return `${st.judge_pair} · ${st.operation || ''}`;
+        }
+        return st.operation || '--';
+      },
     },
-  },
-];
+    {
+      title: '学生结果',
+      key: 'student',
+      render: (_v, st) => {
+        if (isDiv) {
+          const q = st.student_q_bit || '--';
+          const r = st.student_remainder ? ` 余=${st.student_remainder}` : '';
+          return `商=${q}${r}`;
+        }
+        if (isBooth) {
+          return (
+            <>
+              {renderHighlightedBits(st.student_p || '', st.mismatch_indices || [])}
+              {st.student_q ? ` | ${st.student_q}` : ''}
+            </>
+          );
+        }
+        return (
+          <>
+            {renderHighlightedBits(st.student_shifted_p || '', st.mismatch_indices || [])} |{' '}
+            {st.student_shifted_q || '--'}
+          </>
+        );
+      },
+    },
+    {
+      title: '标准值',
+      key: 'expected',
+      render: (_v, st) => {
+        if (isDiv) {
+          return `商=${st.expected_q_bit || '--'}${st.expected_remainder ? ` 余=${st.expected_remainder}` : ''}`;
+        }
+        if (isBooth) {
+          return `${st.expected_p || '--'}${st.expected_q ? ` | ${st.expected_q}` : ''}`;
+        }
+        return `${st.expected_shifted_p || '--'} | ${st.expected_shifted_q || '--'}`;
+      },
+    },
+    {
+      title: '判定',
+      key: 'status',
+      render: (_v, st) => {
+        if (st.status === 'exact_match') return <span className="font-medium text-emerald-800">准确</span>;
+        if (st.status === 'carry_over_exempt') return <Tag color="blue">连带免扣</Tag>;
+        if (st.status === 'ocr_uncertain') return <Tag color="gold">OCR 未识别</Tag>;
+        if (st.status === 'missing') return <Tag color="default">缺失 -{st.deducted_points}</Tag>;
+        return <Tag color="error">错位 -{st.deducted_points}</Tag>;
+      },
+    },
+  ];
+}
 
 export function ReviewPage({
   detail,
@@ -309,6 +348,8 @@ export function ReviewPage({
   const [searchQuery, setSearchQuery] = useState('');
   const [pageIdx, setPageIdx] = useState(0);
   const [zoom, setZoom] = useState(100);
+  const [refDiagramZoom, setRefDiagramZoom] = useState(100);
+  const [studentDiagramZoom, setStudentDiagramZoom] = useState(100);
   const [centerView, setCenterView] = useState<CenterView>('image');
   const [l3Idx, setL3Idx] = useState(0);
   // 当前正在对照的标准参考图所属题目
@@ -326,6 +367,8 @@ export function ReviewPage({
   useEffect(() => {
     setPageIdx(0);
     setZoom(100);
+    setRefDiagramZoom(100);
+    setStudentDiagramZoom(100);
     setL3Idx(0);
     setRefQuestionId(null);
     if (currentSub && currentSub.pages.length === 0) {
@@ -334,6 +377,31 @@ export function ReviewPage({
       setCenterView('image');
     }
   }, [currentSub?.id]);
+
+  // 静默预加载当前答卷的下一页与下一位学生首页预览图，消除翻页/切人短暂白屏
+  useEffect(() => {
+    const urls: string[] = [];
+    const nextPageUrl = currentSub?.pages[pageIdx + 1]?.preview_url;
+    if (nextPageUrl) urls.push(nextPageUrl);
+    const nextSubFirstUrl = reviewQueue[safeIdx + 1]?.pages[0]?.preview_url;
+    if (nextSubFirstUrl) urls.push(nextSubFirstUrl);
+    for (const u of urls) {
+      const img = new Image();
+      img.src = u;
+    }
+  }, [currentSub, pageIdx, reviewQueue, safeIdx]);
+
+  // 查找下一份未终审答卷索引（从当前索引之后循环查找）
+  const nextPendingIdx = useMemo(() => {
+    if (reviewQueue.length === 0) return -1;
+    for (let offset = 1; offset <= reviewQueue.length; offset++) {
+      const idx = (safeIdx + offset) % reviewQueue.length;
+      if (reviewQueue[idx].review_status !== 'teacher_confirmed') {
+        return idx;
+      }
+    }
+    return -1;
+  }, [reviewQueue, safeIdx]);
 
   const l3Grades = useMemo(
     () =>
@@ -409,6 +477,14 @@ export function ReviewPage({
         return;
       }
       if (e.key === 'Enter') {
+        // 有弹窗、抽屉或气泡确认打开时，不拦截 Enter 误触发终审确认
+        if (
+          document.querySelector(
+            '.ant-modal-wrap:not([style*="display: none"]), .ant-drawer-open, .ant-popover:not(.ant-popover-hidden)',
+          )
+        ) {
+          return;
+        }
         e.preventDefault();
         void onConfirmCurrent();
       }
@@ -450,10 +526,13 @@ export function ReviewPage({
       .reduce((acc, g) => acc + (scoreEdits[g.question_id] ?? g.final_score ?? 0), 0)
       .toFixed(1),
   );
-  const totalMaxScore =
-    detail.total_score > 0
-      ? detail.total_score
-      : currentSub.question_grades.reduce((acc, g) => acc + g.max_score, 0);
+  const effectiveTotalScore = (() => {
+    const qSum = detail.questions.reduce((acc, q) => acc + q.max_score, 0);
+    if (qSum > 0) return qSum;
+    if (detail.total_score > 0) return detail.total_score;
+    return currentSub.question_grades.reduce((acc, g) => acc + g.max_score, 0);
+  })();
+  const totalMaxScore = effectiveTotalScore;
   const totalLevel = classifyScoreLevel(currentTotal, totalMaxScore);
   const totalStyle = SCORE_LEVEL_STYLE[totalLevel];
 
@@ -469,6 +548,15 @@ export function ReviewPage({
             </strong>{' '}
             份
           </span>
+
+          {nextPendingIdx >= 0 && nextPendingIdx !== safeIdx && (
+            <GlassButton
+              size="sm"
+              onClick={() => onSelectReviewIdx(nextPendingIdx)}
+            >
+              跳到下一份待复核 →
+            </GlassButton>
+          )}
 
           {currentSub.question_grades.length < detail.questions.length && (
             <span
@@ -568,10 +656,13 @@ export function ReviewPage({
                 filteredQueue.map(({ item: s, originalIdx }) => {
                   const selected = originalIdx === safeIdx;
                   const confirmed = s.review_status === 'teacher_confirmed';
+                  const pendingOcr = s.review_status === 'pending_ocr';
+                  const ocrFailed = s.review_status === 'ocr_failed';
+                  const ungraded = pendingOcr || ocrFailed;
                   const displayScore = confirmed ? (s.final_total ?? s.ai_draft_total) : s.ai_draft_total;
                   const queueMaxScore =
-                    detail.total_score > 0
-                      ? detail.total_score
+                    effectiveTotalScore > 0
+                      ? effectiveTotalScore
                       : s.question_grades.reduce((acc, g) => acc + g.max_score, 0);
                   const queueLevel = classifyScoreLevel(displayScore, queueMaxScore);
                   const queueScoreStyle = SCORE_LEVEL_STYLE[queueLevel];
@@ -590,18 +681,30 @@ export function ReviewPage({
                       <div className="w-full">
                         <div className="flex items-center justify-between gap-2 text-sm font-semibold text-slate-900">
                           <span className="truncate">{s.student_name}</span>
-                          <span
-                            data-score-level={queueLevel}
-                            className={`shrink-0 rounded-md border px-1.5 py-0.5 text-xs font-semibold ${queueScoreStyle.boxClass}`}
-                          >
-                            {displayScore} 分
-                          </span>
+                          {ungraded ? (
+                            <span className="shrink-0 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-xs font-medium text-slate-500">
+                              --
+                            </span>
+                          ) : (
+                            <span
+                              data-score-level={queueLevel}
+                              className={`shrink-0 rounded-md border px-1.5 py-0.5 text-xs font-semibold ${queueScoreStyle.boxClass}`}
+                            >
+                              {displayScore} 分
+                            </span>
+                          )}
                         </div>
                         <div className="mt-1 flex items-center justify-between gap-2 text-xs text-slate-600">
                           <span className="truncate">{s.student_no}</span>
-                          <Tag color={confirmed ? 'success' : 'warning'} className="!mr-0">
-                            {confirmed ? '已确认' : '待复核'}
-                          </Tag>
+                          {confirmed ? (
+                            <Tag color="success" className="!mr-0">已确认</Tag>
+                          ) : ocrFailed ? (
+                            <Tag color="error" className="!mr-0">OCR 失败</Tag>
+                          ) : pendingOcr ? (
+                            <Tag color="default" className="!mr-0">待初评</Tag>
+                          ) : (
+                            <Tag color="warning" className="!mr-0">待复核</Tag>
+                          )}
                         </div>
                       </div>
                     </Button>
@@ -898,7 +1001,11 @@ export function ReviewPage({
                         rowKey="step"
                         size="small"
                         pagination={false}
-                        columns={stepDiffColumns}
+                        columns={getStepDiffColumns(
+                          typeof g.verifier_diff_json.plugin_id === 'string'
+                            ? g.verifier_diff_json.plugin_id
+                            : undefined,
+                        )}
                         dataSource={g.verifier_diff_json.step_diffs}
                         className="min-w-[420px] font-mono text-xs"
                         rowClassName={(st) => (st.status === 'independent_error' ? 'bg-rose-50/70' : '')}
@@ -978,13 +1085,45 @@ export function ReviewPage({
             styles={{ body: { padding: 0, display: 'flex', flexDirection: 'column', minHeight: 0 } }}
             className="!flex !min-h-0 !flex-col overflow-hidden"
             title={`标准参考图${activeL3Grade ? ` · ${activeL3Grade.question_no}` : ''}`}
+            extra={
+              activeL3Grade?.reference_image_url ? (
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="small"
+                    onClick={() => setRefDiagramZoom((z) => Math.max(50, z - 25))}
+                    aria-label="缩小参考图"
+                  >
+                    -
+                  </Button>
+                  <Button size="small" onClick={() => setRefDiagramZoom(100)}>
+                    {refDiagramZoom}%
+                  </Button>
+                  <Button
+                    size="small"
+                    onClick={() => setRefDiagramZoom((z) => Math.min(300, z + 25))}
+                    aria-label="放大参考图"
+                  >
+                    +
+                  </Button>
+                  <a
+                    href={activeL3Grade.reference_image_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="ml-1 text-xs text-indigo-600 hover:underline"
+                  >
+                    原图
+                  </a>
+                </div>
+              ) : null
+            }
           >
             <div className="flex-1 overflow-auto p-4">
               {activeL3Grade?.reference_image_url ? (
                 <img
                   src={activeL3Grade.reference_image_url}
                   alt="标准参考图"
-                  className="w-full rounded-xl border border-slate-200 object-contain"
+                  style={{ width: `${refDiagramZoom}%`, maxWidth: 'none' }}
+                  className="rounded-xl border border-slate-200 object-contain"
                 />
               ) : (
                 <Empty
@@ -999,13 +1138,45 @@ export function ReviewPage({
             styles={{ body: { padding: 0, display: 'flex', flexDirection: 'column', minHeight: 0 } }}
             className="!flex !min-h-0 !flex-col overflow-hidden"
             title={`学生手绘图 · ${currentSub.student_name}`}
+            extra={
+              activeL3Grade?.cropped_diagram_url ? (
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="small"
+                    onClick={() => setStudentDiagramZoom((z) => Math.max(50, z - 25))}
+                    aria-label="缩小手绘图"
+                  >
+                    -
+                  </Button>
+                  <Button size="small" onClick={() => setStudentDiagramZoom(100)}>
+                    {studentDiagramZoom}%
+                  </Button>
+                  <Button
+                    size="small"
+                    onClick={() => setStudentDiagramZoom((z) => Math.min(300, z + 25))}
+                    aria-label="放大手绘图"
+                  >
+                    +
+                  </Button>
+                  <a
+                    href={activeL3Grade.cropped_diagram_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="ml-1 text-xs text-indigo-600 hover:underline"
+                  >
+                    原图
+                  </a>
+                </div>
+              ) : null
+            }
           >
             <div className="flex-1 overflow-auto p-4">
               {activeL3Grade?.cropped_diagram_url ? (
                 <img
                   src={activeL3Grade.cropped_diagram_url}
                   alt="学生手绘图"
-                  className="w-full rounded-xl border border-slate-200 object-contain"
+                  style={{ width: `${studentDiagramZoom}%`, maxWidth: 'none' }}
+                  className="rounded-xl border border-slate-200 object-contain"
                 />
               ) : (
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 font-mono text-sm text-slate-700">

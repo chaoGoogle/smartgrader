@@ -673,27 +673,34 @@ func reconcileOutcomeScorePoints(q *model.AssignmentQuestion, out *gradeOutcome)
 	if math.Abs(curSum-out.Score) >= 0.05 {
 		if out.Score > curSum {
 			need := round1Service(out.Score - curSum)
-			for _, targetStatus := range []string{ScorePointPartial, ScorePointMiss, ScorePointManual} {
-				for i := range points {
-					if need <= 0 {
-						break
-					}
-					if points[i].Status != targetStatus {
-						continue
-					}
-					capLeft := round1Service(points[i].Points - points[i].EarnedPoints)
-					if capLeft <= 0 {
-						continue
-					}
-					add := math.Min(need, capLeft)
-					points[i].EarnedPoints = round1Service(points[i].EarnedPoints + add)
-					need = round1Service(need - add)
-					if points[i].EarnedPoints >= points[i].Points-1e-6 && points[i].Points > 0 {
-						points[i].Status = ScorePointHit
-					} else if points[i].EarnedPoints > 0 {
-						points[i].Status = ScorePointPartial
-					}
+			// 仅允许向已有 partial 采分点补充差额，严禁篡改 miss / manual 采分点状态或凭空翻绿。
+			for i := range points {
+				if need <= 0 {
+					break
 				}
+				if points[i].Status != ScorePointPartial {
+					continue
+				}
+				capLeft := round1Service(points[i].Points - points[i].EarnedPoints)
+				if capLeft <= 0 {
+					continue
+				}
+				add := math.Min(need, capLeft)
+				points[i].EarnedPoints = round1Service(points[i].EarnedPoints + add)
+				need = round1Service(need - add)
+				if points[i].EarnedPoints >= points[i].Points-1e-6 && points[i].Points > 0 {
+					points[i].Status = ScorePointHit
+				}
+			}
+			// 若仍存在未归属正差额，追加独立的待核对提示项，保持证据链真实可信
+			if need >= 0.05 {
+				points = append(points, ScorePoint{
+					Label:        "未归属分差（待人工核对）",
+					Points:       need,
+					EarnedPoints: need,
+					Status:       ScorePointManual,
+					Note:         "模型总分高于已命中采分点之和，未向未命中/人工项凭空补分，请人工核对",
+				})
 			}
 		} else {
 			// out.Score < curSum: 按比例调减并由尾部吸收舍入误差

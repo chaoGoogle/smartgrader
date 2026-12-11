@@ -35,12 +35,21 @@ export function LogDrawer({ open, onClose, isAdmin }: LogDrawerProps): React.Rea
   const [copied, setCopied] = useState(false);
   const lastIdRef = useRef<number>(0);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef<boolean>(true);
 
   const loadLogs = useCallback(async (incremental: boolean) => {
     try {
       if (!incremental) setLoading(true);
       const res = await fetchSystemLogs(incremental ? lastIdRef.current : 0, '', 400);
       setErrorMsg(null);
+      // 后端重启后自增 ID 重置为小于 lastIdRef：自动归零并重新全量拉取，避免日志永久停更
+      if (incremental && res.last_id < lastIdRef.current) {
+        lastIdRef.current = 0;
+        const fresh = await fetchSystemLogs(0, '', 400);
+        lastIdRef.current = fresh.last_id;
+        setEntries(fresh.entries ?? []);
+        return;
+      }
       if (res.last_id > lastIdRef.current) {
         lastIdRef.current = res.last_id;
       }
@@ -91,7 +100,8 @@ export function LogDrawer({ open, onClose, isAdmin }: LogDrawerProps): React.Rea
   }, [entries, levelFilter, keyword]);
 
   useEffect(() => {
-    if (open && autoRefresh && listRef.current) {
+    // 仅当滚动条处于底部附近时才自动跟随滚底，避免打断向上翻查历史报错堆栈
+    if (open && autoRefresh && isNearBottomRef.current && listRef.current) {
       listRef.current.scrollTop = listRef.current.scrollHeight;
     }
   }, [filtered.length, open, autoRefresh]);
@@ -203,6 +213,10 @@ export function LogDrawer({ open, onClose, isAdmin }: LogDrawerProps): React.Rea
       <div
         ref={listRef}
         data-testid="system-log-list"
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
+        }}
         className="flex-1 space-y-2 overflow-y-auto rounded-2xl border border-slate-200 bg-slate-50 p-3 font-mono text-xs"
       >
         {filtered.length === 0 ? (

@@ -199,10 +199,37 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 				DeductedPoints:  w,
 				Note:            fmt.Sprintf("第 %d 步缺失", stepIdx),
 			})
+			// 同步推进连带基准，避免缺失单步后后续所有步骤连带基准永久停滞错位
+			coP, coQ, coYExtra = coNextP, coNextQ, coNextExtra
 		} else {
-			stuP, err := NormalizeBits(stu.AfterStepP)
-			if err != nil {
-				return nil, err
+			stuP, pErr := NormalizeBits(stu.AfterStepP)
+			var stuQRaw string
+			var qErr error
+			hasStuQ := stu.AfterStepQ != nil && strings.TrimSpace(*stu.AfterStepQ) != ""
+			if hasStuQ {
+				stuQRaw, qErr = NormalizeBits(*stu.AfterStepQ)
+			}
+			if pErr != nil || qErr != nil {
+				independentErrors++
+				stepDiffs = append(stepDiffs, BoothStepDiff{
+					Step:            stepIdx,
+					JudgePair:       pair,
+					Operation:       op,
+					IsFinalStep:     isFinal,
+					ExpectedP:       stdNextP,
+					ExpectedQ:       stdNextQ,
+					StudentP:        strings.TrimSpace(stu.AfterStepP),
+					StudentQ:        stuQRaw,
+					Status:          StatusOCRUncertain,
+					MismatchIndices: []int{},
+					WeightPoints:    w,
+					EarnedPoints:    0.0,
+					DeductedPoints:  w,
+					Note:            fmt.Sprintf("第 %d 步存在非二进制 OCR 噪声字符，待人工核对", stepIdx),
+				})
+				coP, coQ, coYExtra = coNextP, coNextQ, coNextExtra
+				stdP, stdQ, stdYExtra = stdNextP, stdNextQ, stdNextExtra
+				continue
 			}
 			diffStd, err := DiffBits(stdNextP, stuP)
 			if err != nil {
@@ -211,15 +238,6 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 			diffCo, err := DiffBits(coNextP, stuP)
 			if err != nil {
 				return nil, err
-			}
-
-			var stuQRaw string
-			hasStuQ := stu.AfterStepQ != nil && strings.TrimSpace(*stu.AfterStepQ) != ""
-			if hasStuQ {
-				stuQRaw, err = NormalizeBits(*stu.AfterStepQ)
-				if err != nil {
-					return nil, err
-				}
 			}
 			qStdOK := !hasStuQ || stuQRaw == stdNextQ
 			qCoOK := !hasStuQ || stuQRaw == coNextQ

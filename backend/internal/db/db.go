@@ -23,13 +23,36 @@ func Open(databaseURL string) (*sql.DB, error) {
 		}
 	}
 
-	conn, err := sql.Open("sqlite", dsn)
+	openDSN := dsn
+	isMemory := dsn == ":memory:" || strings.HasPrefix(dsn, "file::memory:")
+	if !isMemory {
+		// 通过 DSN _pragma 参数确保连接池中的每一个连接都自动启用 foreign_keys=ON / WAL / busy_timeout=15000 / temp_store / cache_size
+		sep := "?"
+		if strings.Contains(openDSN, "?") {
+			sep = "&"
+		}
+		openDSN = openDSN + sep +
+			"_pragma=journal_mode(WAL)" +
+			"&_pragma=synchronous(NORMAL)" +
+			"&_pragma=foreign_keys(1)" +
+			"&_pragma=busy_timeout(15000)" +
+			"&_pragma=temp_store(MEMORY)" +
+			"&_pragma=cache_size(-32000)"
+	}
+
+	conn, err := sql.Open("sqlite", openDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %q: %w", dsn, err)
 	}
 
-	// SQLite write-safety: serialize writers through a single pooled connection.
-	conn.SetMaxOpenConns(1)
+	// SQLite WAL 模式支持多读单写并发：文件库放开读并发连接池（配合 15s busy_timeout），
+	// :memory: 库保持单连接以共享同一内存数据库实例。
+	if isMemory {
+		conn.SetMaxOpenConns(1)
+	} else {
+		conn.SetMaxOpenConns(4)
+		conn.SetMaxIdleConns(4)
+	}
 
 	if err := conn.Ping(); err != nil {
 		_ = conn.Close()
@@ -40,7 +63,9 @@ func Open(databaseURL string) (*sql.DB, error) {
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA synchronous=NORMAL;",
 		"PRAGMA foreign_keys=ON;",
-		"PRAGMA busy_timeout=5000;",
+		"PRAGMA busy_timeout=15000;",
+		"PRAGMA temp_store=MEMORY;",
+		"PRAGMA cache_size=-32000;",
 	}
 	for _, p := range pragmas {
 		if _, err := conn.Exec(p); err != nil {
@@ -159,6 +184,7 @@ func Migrate(conn *sql.DB) error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS ix_submissions_assignment_id ON submissions (assignment_id);`,
 		`CREATE INDEX IF NOT EXISTS ix_submissions_review_status ON submissions (review_status);`,
+		`CREATE INDEX IF NOT EXISTS ix_submissions_asg_queue ON submissions (assignment_id, review_status, priority_score DESC, id ASC);`,
 
 		`CREATE TABLE IF NOT EXISTS submission_question_grades (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,

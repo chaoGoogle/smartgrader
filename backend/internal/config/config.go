@@ -65,9 +65,10 @@ type Config struct {
 func Load() *Config {
 	_ = godotenv.Load()
 
+	storageDir := getEnvString("SMARTGRADER_STORAGE_DIR", defaultStorageDir)
 	secret := strings.TrimSpace(os.Getenv("JWT_SECRET_KEY"))
 	if secret == "" {
-		secret = generateRandomHex(32)
+		secret = loadOrPersistLocalJWTSecret(storageDir)
 	}
 
 	expireMin := getEnvInt("JWT_EXPIRE_MINUTES", defaultJWTExpireMinutes)
@@ -109,7 +110,7 @@ func Load() *Config {
 		Host:               host,
 		Port:               port,
 		DatabaseURL:        getEnvString("SMARTGRADER_DATABASE_URL", defaultDatabaseURL),
-		StorageDir:         getEnvString("SMARTGRADER_STORAGE_DIR", defaultStorageDir),
+		StorageDir:         storageDir,
 		JWTSecretKey:       secret,
 		JWTExpireMinutes:   expireMin,
 		CookieSecure:       getEnvBool("COOKIE_SECURE", false),
@@ -187,6 +188,25 @@ func (c *Config) EnsureDirectories() (string, error) {
 		return "", err
 	}
 	return absStorage, nil
+}
+
+func loadOrPersistLocalJWTSecret(storageDir string) string {
+	// 将本地自动生成的密钥持久化到 data/.jwt_secret（权限 0600），重启服务保持登录态不失效
+	absStorage, err := filepath.Abs(storageDir)
+	if err == nil {
+		secretPath := filepath.Join(filepath.Dir(absStorage), ".jwt_secret")
+		if raw, err := os.ReadFile(secretPath); err == nil {
+			if existing := strings.TrimSpace(string(raw)); len(existing) >= 32 {
+				return existing
+			}
+		}
+		generated := generateRandomHex(32)
+		if os.MkdirAll(filepath.Dir(secretPath), 0o755) == nil {
+			_ = os.WriteFile(secretPath, []byte(generated), 0o600)
+		}
+		return generated
+	}
+	return generateRandomHex(32)
 }
 
 func generateRandomHex(numBytes int) string {

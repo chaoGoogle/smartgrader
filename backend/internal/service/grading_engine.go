@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"smartgrader/backend/internal/applog"
 	"smartgrader/backend/internal/config"
 	"smartgrader/backend/internal/model"
 	"smartgrader/backend/internal/verifiers"
@@ -377,7 +378,11 @@ func applyLLMRefinement(ctx context.Context, q *model.AssignmentQuestion, qText 
 	}
 
 	fullScore := q != nil && q.MaxScore > 0 && base.Score >= round1Service(q.MaxScore)
-	if fullScore && len(alignedMissed) == 0 {
+	if res.Uncertain {
+		base.NeedsAttention = true
+		base.AttentionReason = "LLM 语义复核不确定，待教师人工核验"
+		base.Diff["llm_uncertain"] = true
+	} else if fullScore && len(alignedMissed) == 0 {
 		base.NeedsAttention = false
 		base.AttentionReason = ""
 	} else if len(alignedMissed) > 0 || (q != nil && q.MaxScore > 0 && base.Score < round1Service(q.MaxScore)) {
@@ -567,13 +572,63 @@ var (
 	reL2Step     = regexp.MustCompile(`第\s*(\d+)\s*轮[^+\n]*(\+X|\+0)[^\d\n]*([01]+)?[^01\n]*右移[^\d\n]*([01]+)\s*\|\s*([01]+)`)
 	reL2Sign     = regexp.MustCompile(`(?m)符号位[^\n]*[=：:]\s*([01])\s*(?:$|[；;（(\n])`)
 	reL2Prod     = regexp.MustCompile(`X\s*[·*]\s*Y\s*=\s*([+-]?0\.[01]+)`)
-	reBoothLine  = regexp.MustCompile(`(?i)^\s*(?:第\s*(\d+)\s*[步轮]|(?:step|步)\s*(\d+)|(\d+)\s*[.、:：)])`)
+	reBoothLine  = regexp.MustCompile(`(?i)^\s*(?:第\s*(\d+|[一二三四五六七八九十]+)\s*[步轮]|(?:step|步)\s*(\d+)|[（(]\s*(\d+)\s*[）)]|(\d+)\s*[.、:：)）])`)
 	reBinPair    = regexp.MustCompile(`([01]{2,})\s*\|\s*([01]{2,})`)
 	reBinSingle  = regexp.MustCompile(`([01]{3,})`)
 	reDivQBit    = regexp.MustCompile(`(?i)(?:商位|商|q)\s*[=：:]?\s*([01])`)
 	reDivRem     = regexp.MustCompile(`(?i)(?:余数|余|r)\s*[=：:]?\s*([01]{2,})`)
 	reDivFinalQ  = regexp.MustCompile(`(?i)(?:X\s*/\s*Y|最终商|商|Q)\s*[=：:]\s*([+-]?0\.[01]+)`)
 )
+
+func parseL2StepNumber(line string, m []int) int {
+	for _, idx := range []int{2, 4, 6, 8} {
+		if idx+1 < len(m) && m[idx] != -1 {
+			raw := strings.TrimSpace(line[m[idx]:m[idx+1]])
+			if n, err := strconv.Atoi(raw); err == nil {
+				return n
+			}
+			if n := chineseNumToInt(raw); n > 0 {
+				return n
+			}
+		}
+	}
+	return -1
+}
+
+func chineseNumToInt(s string) int {
+	digits := map[rune]int{'一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+	rs := []rune(strings.TrimSpace(s))
+	if len(rs) == 0 {
+		return -1
+	}
+	if len(rs) == 1 {
+		if rs[0] == '十' {
+			return 10
+		}
+		if v, ok := digits[rs[0]]; ok {
+			return v
+		}
+		return -1
+	}
+	if len(rs) == 2 && rs[0] == '十' {
+		if v, ok := digits[rs[1]]; ok {
+			return 10 + v
+		}
+	}
+	if len(rs) == 2 && rs[1] == '十' {
+		if v, ok := digits[rs[0]]; ok {
+			return v * 10
+		}
+	}
+	if len(rs) == 3 && rs[1] == '十' {
+		a, ok1 := digits[rs[0]]
+		b, ok2 := digits[rs[2]]
+		if ok1 && ok2 {
+			return a*10 + b
+		}
+	}
+	return -1
+}
 
 func parseBoothSteps(text string) []map[string]any {
 	steps := make([]map[string]any, 0)
@@ -588,18 +643,11 @@ func parseBoothSteps(text string) []map[string]any {
 		}
 		// 排除小数点开头（如 1.5）
 		end := m[1]
-		if m[6] != -1 && end < len(line) && line[end] >= '0' && line[end] <= '9' {
+		if m[8] != -1 && end < len(line) && line[end] >= '0' && line[end] <= '9' {
 			continue
 		}
-		stepStr := ""
-		for _, idx := range []int{2, 4, 6} {
-			if m[idx] != -1 {
-				stepStr = line[m[idx]:m[idx+1]]
-				break
-			}
-		}
-		stepNum, err := strconv.Atoi(stepStr)
-		if err != nil || stepNum <= 0 {
+		stepNum := parseL2StepNumber(line, m)
+		if stepNum <= 0 {
 			continue
 		}
 		rest := line[end:]
@@ -633,18 +681,11 @@ func parseRestoringDiv(text string) ([]map[string]any, string) {
 			continue
 		}
 		end := m[1]
-		if m[6] != -1 && end < len(line) && line[end] >= '0' && line[end] <= '9' {
+		if m[8] != -1 && end < len(line) && line[end] >= '0' && line[end] <= '9' {
 			continue
 		}
-		stepStr := ""
-		for _, idx := range []int{2, 4, 6} {
-			if m[idx] != -1 {
-				stepStr = line[m[idx]:m[idx+1]]
-				break
-			}
-		}
-		stepNum, err := strconv.Atoi(stepStr)
-		if err != nil || stepNum < 0 {
+		stepNum := parseL2StepNumber(line, m)
+		if stepNum < 0 {
 			continue
 		}
 		rest := line[end:]
@@ -1213,10 +1254,39 @@ func GradeAssignmentWithLockHeld(
 		sem := make(chan struct{}, concurrency)
 		var wg sync.WaitGroup
 		for _, sub := range pendingSubs {
+			if ctx.Err() != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = ctx.Err()
+				}
+				mu.Unlock()
+				break
+			}
 			wg.Add(1)
 			go func(s model.Submission, assets []*model.ImageAsset) {
 				defer wg.Done()
-				sem <- struct{}{}
+				defer func() {
+					if r := recover(); r != nil {
+						panicErr := fmt.Errorf("批改协程内部异常: %v", r)
+						applog.Error("grading", fmt.Sprintf("批改学生 %s(%s) 时捕获 panic", s.StudentName, s.StudentNo), fmt.Sprintf("%v", r))
+						mu.Lock()
+						if firstErr == nil {
+							firstErr = panicErr
+						}
+						mu.Unlock()
+						AdvanceGradeProgress(assignmentID, true)
+					}
+				}()
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = ctx.Err()
+					}
+					mu.Unlock()
+					return
+				}
 				defer func() { <-sem }()
 				if ctx.Err() != nil {
 					return
@@ -1231,6 +1301,9 @@ func GradeAssignmentWithLockHeld(
 					}
 					mu.Unlock()
 					AdvanceGradeProgress(assignmentID, true)
+					return
+				}
+				if ctx.Err() != nil {
 					return
 				}
 				SetGradeCurrent(assignmentID, s.StudentName, "AI 判分中")

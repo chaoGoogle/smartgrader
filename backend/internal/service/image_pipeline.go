@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
@@ -313,8 +314,23 @@ func copyPixel(dst *image.RGBA, dx, dy int, src *image.RGBA, sx, sy int) {
 	dst.Pix[di+3] = src.Pix[si+3]
 }
 
+// flattenOnWhite 将可能含透明通道的图像（PNG/WebP/GIF）合成到纯白底色上，
+// 防止转码 JPEG 时透明背景变纯黑导致手写黑字无法识别。
+func flattenOnWhite(src image.Image) image.Image {
+	b := src.Bounds()
+	dst := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	draw.Draw(dst, dst.Bounds(), &image.Uniform{C: color.White}, image.Point{}, draw.Src)
+	draw.Draw(dst, dst.Bounds(), src, b.Min, draw.Over)
+	return dst
+}
+
 // resizeLongEdge scales src proportionally so its longest edge is <= maxEdge (never upscales).
+// highQuality=true uses CatmullRom to preserve thin handwritten strokes for archive/ocr/preview.
 func resizeLongEdge(src image.Image, maxEdge int) image.Image {
+	return resizeLongEdgeWithScaler(src, maxEdge, draw.CatmullRom)
+}
+
+func resizeLongEdgeWithScaler(src image.Image, maxEdge int, scaler draw.Interpolator) image.Image {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	longEdge := w
@@ -334,7 +350,7 @@ func resizeLongEdge(src image.Image, maxEdge int) image.Image {
 		nh = 1
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
-	draw.BiLinear.Scale(dst, dst.Bounds(), src, b, draw.Over, nil)
+	scaler.Scale(dst, dst.Bounds(), src, b, draw.Over, nil)
 	return dst
 }
 
@@ -387,7 +403,7 @@ func saveJPEGAtomic(img image.Image, quality int, destPath string) (int64, error
 	if err != nil {
 		return 0, fmt.Errorf("create temp jpeg: %w", err)
 	}
-	encErr := jpeg.Encode(f, img, &jpeg.Options{Quality: quality})
+	encErr := jpeg.Encode(f, flattenOnWhite(img), &jpeg.Options{Quality: quality})
 	closeErr := f.Close()
 	if encErr != nil {
 		_ = os.Remove(tmpPath)
@@ -418,7 +434,7 @@ func PrepareVisionJPEG(rawBytes []byte, maxSide int, quality int) ([]byte, int, 
 	img = TransposeEXIF(img, orient)
 	img = resizeLongEdge(img, maxSide)
 	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
+	if err := jpeg.Encode(&buf, flattenOnWhite(img), &jpeg.Options{Quality: quality}); err != nil {
 		return nil, 0, 0, err
 	}
 	b := img.Bounds()
@@ -527,7 +543,9 @@ func IngestImageWithOptions(
 	previewPath := relDir + "/preview.jpg"
 	thumbPath := relDir + "/thumb.jpg"
 
-	archiveImg := resizeLongEdge(normalized, opts.ArchiveMaxEdge)
+	// 各档位均直接从 normalized 原图单次缩放生成（避免 4 级链式重采样叠加模糊），
+	// archive/ocr/preview 采用 CatmullRom 保留手写细笔画，thumb 采用 BiLinear。
+	archiveImg := resizeLongEdgeWithScaler(normalized, opts.ArchiveMaxEdge, draw.CatmullRom)
 	archiveSize, err := saveJPEGAtomic(archiveImg, archiveJPEGQuality, archiveAbs)
 	if err != nil {
 		return nil, false, fmt.Errorf("保存 archive 图失败：%w", err)
@@ -535,17 +553,17 @@ func IngestImageWithOptions(
 	ab := archiveImg.Bounds()
 	width, height := ab.Dx(), ab.Dy()
 
-	ocrImg := resizeLongEdge(archiveImg, opts.OCRMaxEdge)
+	ocrImg := resizeLongEdgeWithScaler(normalized, opts.OCRMaxEdge, draw.CatmullRom)
 	if _, err := saveJPEGAtomic(ocrImg, ocrJPEGQuality, ocrAbs); err != nil {
 		return nil, false, fmt.Errorf("保存 ocr 图失败：%w", err)
 	}
 
-	previewImg := resizeLongEdge(ocrImg, opts.PreviewMaxEdge)
+	previewImg := resizeLongEdgeWithScaler(normalized, opts.PreviewMaxEdge, draw.CatmullRom)
 	if _, err := saveJPEGAtomic(previewImg, previewJPEGQuality, previewAbs); err != nil {
 		return nil, false, fmt.Errorf("保存 preview 图失败：%w", err)
 	}
 
-	thumbImg := resizeLongEdge(previewImg, opts.ThumbMaxEdge)
+	thumbImg := resizeLongEdgeWithScaler(normalized, opts.ThumbMaxEdge, draw.BiLinear)
 	if _, err := saveJPEGAtomic(thumbImg, thumbJPEGQuality, thumbAbs); err != nil {
 		return nil, false, fmt.Errorf("保存 thumb 图失败：%w", err)
 	}
@@ -577,8 +595,8 @@ func IngestImageWithOptions(
 	if safeName == "" || safeName == "." || safeName == string(filepath.Separator) {
 		safeName = "upload.jpg"
 	}
-	if len(safeName) > 255 {
-		safeName = safeName[:255]
+	if r := []rune(safeName); len(r) > 120 {
+		safeName = string(r[:120])
 	}
 
 	owners := make([]int64, 0, 1)

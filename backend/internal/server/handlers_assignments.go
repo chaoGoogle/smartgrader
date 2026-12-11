@@ -415,6 +415,10 @@ func (s *Server) handleDeleteAssignment(w http.ResponseWriter, r *http.Request) 
 		writeError(w, status, msg)
 		return
 	}
+	if service.IsGrading(assignmentID) {
+		writeError(w, http.StatusConflict, "该任务正在批量批改/复测中，请等待完成后再删除")
+		return
+	}
 
 	// 收集关联图片资产 ID 与裁切图路径，删除任务后回收孤儿磁盘文件
 	var candidateAssetIDs []int64
@@ -736,6 +740,10 @@ func (s *Server) handleDeleteQuestion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, msg)
 		return
 	}
+	if service.IsGrading(assignmentID) {
+		writeError(w, http.StatusConflict, "该任务正在批量批改/复测中，请等待完成后再删除题目")
+		return
+	}
 
 	tx, err := s.db.BeginTx(r.Context(), nil)
 	if err != nil {
@@ -790,15 +798,44 @@ func (s *Server) handleDeleteQuestion(w http.ResponseWriter, r *http.Request) {
 		draftSum = round1(draftSum)
 		finalSum = round1(finalSum)
 
+		// 同步重算 priority_score 与 priority_tags_json，避免删除题目后复核队列残留过期标签
+		priorityScore := 0.0
+		priorityTags := make([]string, 0, 4)
+		if pRows, pErr := tx.Query(
+			`SELECT g.needs_attention, g.attention_reason, q.capability_tier
+			   FROM submission_question_grades g
+			   JOIN assignment_questions q ON q.id = g.question_id
+			  WHERE g.submission_id = ?
+			  ORDER BY q.order_index ASC, q.id ASC`,
+			sr.id,
+		); pErr == nil {
+			for pRows.Next() {
+				var na int
+				var reason, tier string
+				if pRows.Scan(&na, &reason, &tier) == nil && na != 0 {
+					if tier == model.TierL2BinaryVertical {
+						priorityScore += 30.0
+					} else {
+						priorityScore += 20.0
+					}
+					if reason != "" && len(priorityTags) < 4 {
+						priorityTags = append(priorityTags, reason)
+					}
+				}
+			}
+			_ = pRows.Close()
+		}
+		tagsJSON, _ := json.Marshal(priorityTags)
+
 		if sr.status == model.StatusTeacherConfirmed || sr.hasFinal {
 			_, err = tx.Exec(
-				`UPDATE submissions SET ai_draft_total = ?, final_total = ? WHERE id = ?`,
-				draftSum, finalSum, sr.id,
+				`UPDATE submissions SET ai_draft_total = ?, final_total = ?, priority_score = ?, priority_tags_json = ? WHERE id = ?`,
+				draftSum, finalSum, priorityScore, string(tagsJSON), sr.id,
 			)
 		} else {
 			_, err = tx.Exec(
-				`UPDATE submissions SET ai_draft_total = ? WHERE id = ?`,
-				draftSum, sr.id,
+				`UPDATE submissions SET ai_draft_total = ?, priority_score = ?, priority_tags_json = ? WHERE id = ?`,
+				draftSum, priorityScore, string(tagsJSON), sr.id,
 			)
 		}
 		if err != nil {

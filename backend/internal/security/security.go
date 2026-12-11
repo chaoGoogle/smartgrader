@@ -150,12 +150,6 @@ func IsValidImageMagic(head []byte) bool {
 	if bytes.HasPrefix(head, []byte("GIF87a")) || bytes.HasPrefix(head, []byte("GIF89a")) {
 		return true
 	}
-	if bytes.HasPrefix(head, []byte{'I', 'I', '*', 0x00}) || bytes.HasPrefix(head, []byte{'M', 'M', 0x00, '*'}) {
-		return true
-	}
-	if bytes.Equal(head[4:8], []byte("ftyp")) {
-		return true
-	}
 	return false
 }
 

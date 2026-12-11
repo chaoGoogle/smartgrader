@@ -5,6 +5,7 @@ import {
   Empty,
   Input,
   InputNumber,
+  Modal,
   Popconfirm,
   Progress,
   Select,
@@ -53,6 +54,40 @@ function isVerifierCompatible(tier: string, plugin: string | null): boolean {
     return plugin === 'sign_mag_mul' || plugin === 'booth_mul' || plugin === 'restoring_div';
   }
   return false;
+}
+
+const VERIFIER_OPTIONS_BY_TIER: Record<string, Array<{ value: string; label: string }>> = {
+  L1_DIAGRAM_CALC: [
+    { value: '', label: '不使用验算器（仅语义判分）' },
+    { value: 'cache_direct_map', label: 'Cache 直接映射地址与容量验算器 (cache_direct_map)' },
+  ],
+  L2_BINARY_VERTICAL: [
+    { value: '', label: '不使用验算器（仅语义判分）' },
+    { value: 'sign_mag_mul', label: '原码一位乘逐位验算器 (sign_mag_mul)' },
+    { value: 'booth_mul', label: '补码一位乘 Booth 算法验算器 (booth_mul)' },
+    { value: 'restoring_div', label: '原码恢复余数 / 加减交替除验算器 (restoring_div)' },
+  ],
+};
+
+function defaultVerifierParams(plugin: string | null): Record<string, unknown> {
+  switch (plugin) {
+    case 'cache_direct_map':
+      return {
+        main_mem_addr_bits: 32,
+        words_per_block: 8,
+        word_size_bits: 32,
+        cache_data_words: 4096,
+        write_back: true,
+      };
+    case 'sign_mag_mul':
+      return { x: '-0.1101', y: '0.1011', guard_bits: 2 };
+    case 'booth_mul':
+      return { x: '-0.1101', y: '0.1011' };
+    case 'restoring_div':
+      return { x: '-0.1011', y: '0.1101', mode: 'non_restoring' };
+    default:
+      return {};
+  }
 }
 
 interface RubricPageProps {
@@ -307,10 +342,23 @@ export function RubricPage({
         checklist_items_json: form.checklist_items_json,
       });
       if (res && formContextRef.current === startContext) {
-        setForm((prev) =>
-          prev ? { ...prev, checklist_items_json: res.checklist_items } : prev,
-        );
-        setAnalyzeNote(res.note);
+        const applyAnalyzed = () => {
+          setForm((prev) =>
+            prev ? { ...prev, checklist_items_json: res.checklist_items } : prev,
+          );
+          setAnalyzeNote(res.degraded ? `⚠️ 降级兜底结果：${res.note}` : res.note);
+        };
+        if (res.degraded && form.checklist_items_json.length > 0) {
+          Modal.confirm({
+            title: 'AI 分析已降级为兜底清单，是否覆盖当前采分点？',
+            content: `${res.note || '当前 AI 模型未能返回有效结构化清单，系统生成了兜底采分项。'}覆盖将替换已有的 ${form.checklist_items_json.length} 个采分点。`,
+            okText: '仍要覆盖',
+            cancelText: '保留现有清单',
+            onOk: applyAnalyzed,
+          });
+        } else {
+          applyAnalyzed();
+        }
       }
     } finally {
       setAnalyzing(false);
@@ -515,6 +563,21 @@ export function RubricPage({
           </GlassButton>
         }
       >
+        {detail.questions.length > 0 && (
+          <div
+            className={`mb-2.5 flex items-center justify-between rounded-xl border px-2.5 py-1.5 text-xs ${
+              Math.abs(questionsMaxScoreSum - detail.total_score) > 0.01
+                ? 'border-amber-200 bg-amber-50/80 text-amber-800'
+                : 'border-emerald-200 bg-emerald-50/70 text-emerald-800'
+            }`}
+          >
+            <span>配分校验</span>
+            <span className="font-semibold">
+              {questionsMaxScoreSum} / {detail.total_score} 分
+              {Math.abs(questionsMaxScoreSum - detail.total_score) > 0.01 ? '（不一致）' : ' ✓'}
+            </span>
+          </div>
+        )}
         {detail.questions.length === 0 ? (
           <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无题目，请点击上方「+ 新增题目」" />
         ) : (
@@ -551,15 +614,24 @@ export function RubricPage({
                     </div>
                   </Button>
                   <div className="flex justify-end border-t border-slate-100 px-3 py-1.5">
-                    <Button
-                      type="text"
-                      size="small"
-                      danger
+                    <Popconfirm
+                      title={`确认删除题目「${q.question_no} · ${q.title}」？`}
+                      description="删除后将同步清除所有学生在该题的批改记录并重算总分，操作不可恢复。"
+                      okText="确认删除"
+                      cancelText="取消"
+                      okButtonProps={{ danger: true }}
                       disabled={switchingLocked}
-                      onClick={() => void onDeleteQuestion(q.id, q.title)}
+                      onConfirm={() => void onDeleteQuestion(q.id, q.title)}
                     >
-                      删除题目
-                    </Button>
+                      <Button
+                        type="text"
+                        size="small"
+                        danger
+                        disabled={switchingLocked}
+                      >
+                        删除题目
+                      </Button>
+                    </Popconfirm>
                   </div>
                 </div>
               );
@@ -725,6 +797,222 @@ export function RubricPage({
                 />
               </div>
             </div>
+
+            {/* 程序验算器配置（L1_DIAGRAM_CALC / L2_BINARY_VERTICAL 专属） */}
+            {(form.capability_tier === 'L1_DIAGRAM_CALC' ||
+              form.capability_tier === 'L2_BINARY_VERTICAL') && (
+              <div className="rounded-xl border border-indigo-100 bg-indigo-50/40 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900">程序验算器插件配置</h3>
+                    <p className="text-xs text-slate-600">
+                      启用确定性代码验算器后，系统会自动校验关键字段或逐位竖式步骤并给出精准扣分依据。
+                    </p>
+                  </div>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700">验算器类型</label>
+                  <Select
+                    className="w-full"
+                    value={form.verifier_plugin ?? ''}
+                    onChange={(val: string) => {
+                      const nextPlugin = val || null;
+                      setForm({
+                        ...form,
+                        verifier_plugin: nextPlugin,
+                        verifier_params_json:
+                          nextPlugin === form.verifier_plugin
+                            ? form.verifier_params_json
+                            : defaultVerifierParams(nextPlugin),
+                      });
+                    }}
+                    options={VERIFIER_OPTIONS_BY_TIER[form.capability_tier] || []}
+                  />
+                </div>
+
+                {form.verifier_plugin === 'cache_direct_map' && (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">主存地址位数</label>
+                      <InputNumber
+                        className="w-full"
+                        min={4}
+                        max={63}
+                        value={Number(
+                          form.verifier_params_json.main_mem_addr_bits ??
+                            form.verifier_params_json.main_memory_addr_bits ??
+                            32,
+                        )}
+                        onChange={(v) =>
+                          setForm({
+                            ...form,
+                            verifier_params_json: {
+                              ...form.verifier_params_json,
+                              main_mem_addr_bits: v ?? 32,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">每块字数</label>
+                      <InputNumber
+                        className="w-full"
+                        min={1}
+                        value={Number(form.verifier_params_json.words_per_block ?? 8)}
+                        onChange={(v) =>
+                          setForm({
+                            ...form,
+                            verifier_params_json: {
+                              ...form.verifier_params_json,
+                              words_per_block: v ?? 8,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">字长 (bits)</label>
+                      <InputNumber
+                        className="w-full"
+                        min={8}
+                        value={Number(form.verifier_params_json.word_size_bits ?? 32)}
+                        onChange={(v) =>
+                          setForm({
+                            ...form,
+                            verifier_params_json: {
+                              ...form.verifier_params_json,
+                              word_size_bits: v ?? 32,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">Cache 数据区总字数</label>
+                      <InputNumber
+                        className="w-full"
+                        min={1}
+                        value={Number(form.verifier_params_json.cache_data_words ?? 4096)}
+                        onChange={(v) =>
+                          setForm({
+                            ...form,
+                            verifier_params_json: {
+                              ...form.verifier_params_json,
+                              cache_data_words: v ?? 4096,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="flex flex-col justify-between">
+                      <label className="mb-1 block text-xs font-medium text-slate-700">写回策略（含脏位）</label>
+                      <div className="flex h-8 items-center">
+                        <Switch
+                          size="sm"
+                          label=""
+                          checked={Boolean(form.verifier_params_json.write_back ?? true)}
+                          onChange={(checked) =>
+                            setForm({
+                              ...form,
+                              verifier_params_json: {
+                                ...form.verifier_params_json,
+                                write_back: checked,
+                              },
+                            })
+                          }
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {(form.verifier_plugin === 'sign_mag_mul' ||
+                  form.verifier_plugin === 'booth_mul' ||
+                  form.verifier_plugin === 'restoring_div') && (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">
+                        {form.verifier_plugin === 'restoring_div' ? '被除数 X（二进制小数）' : '被乘数 X（二进制小数）'}
+                      </label>
+                      <Input
+                        value={String(form.verifier_params_json.x ?? '')}
+                        placeholder="如 -0.1101"
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            verifier_params_json: {
+                              ...form.verifier_params_json,
+                              x: e.target.value,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">
+                        {form.verifier_plugin === 'restoring_div' ? '除数 Y（二进制小数）' : '乘数 Y（二进制小数）'}
+                      </label>
+                      <Input
+                        value={String(form.verifier_params_json.y ?? '')}
+                        placeholder="如 0.1011"
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            verifier_params_json: {
+                              ...form.verifier_params_json,
+                              y: e.target.value,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                    {form.verifier_plugin === 'sign_mag_mul' && (
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-700">保护位 / 符号位数</label>
+                        <InputNumber
+                          className="w-full"
+                          min={1}
+                          max={3}
+                          value={Number(form.verifier_params_json.guard_bits ?? 2)}
+                          onChange={(v) =>
+                            setForm({
+                              ...form,
+                              verifier_params_json: {
+                                ...form.verifier_params_json,
+                                guard_bits: v ?? 2,
+                              },
+                            })
+                          }
+                        />
+                      </div>
+                    )}
+                    {form.verifier_plugin === 'restoring_div' && (
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-700">除法模式</label>
+                        <Select
+                          className="w-full"
+                          value={String(form.verifier_params_json.mode ?? 'non_restoring')}
+                          onChange={(v: string) =>
+                            setForm({
+                              ...form,
+                              verifier_params_json: {
+                                ...form.verifier_params_json,
+                                mode: v,
+                              },
+                            })
+                          }
+                          options={[
+                            { value: 'non_restoring', label: '加减交替法 (non_restoring)' },
+                            { value: 'restoring', label: '恢复余数法 (restoring)' },
+                          ]}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* 自定义评分说明 */}
             <div>

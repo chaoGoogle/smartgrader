@@ -30,10 +30,12 @@ test('上传瘦身:重复选同一文件 → 瘦身日志 + SHA-256 秒传 + 绑
   await expect(logName.first()).toBeVisible();
   await expect(page.getByText(/MB → \d+KB \(image\/webp/)).toBeVisible();
 
-  // 第二次选同一文件:重新填写后触发 change → 两条日志 + 去重复用标记
+  // 第二次选同一文件:重新填写后触发 change → 弹出覆盖/追加确认框 → 选择覆盖重传 → 两条日志 + 去重复用标记
   await page.getByLabel('学号').fill('202614');
   await page.getByLabel('姓名').fill('李思远');
   await fileInput.setInputFiles(FIXTURE);
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await page.getByRole('button', { name: /覆盖重交/ }).click();
   await expect(logName).toHaveCount(2);
   await expect(page.getByText(/已去重复用/).first()).toBeVisible();
 

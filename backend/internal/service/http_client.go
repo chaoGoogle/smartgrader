@@ -86,21 +86,17 @@ func dialContextIPv4First(dialer *net.Dialer) func(ctx context.Context, network,
 	}
 }
 
-// NewOutboundHTTPClient constructs an *http.Client suitable for calling local LM Studio /
-// Ollama / LAN servers as well as remote cloud LLM APIs.
-func NewOutboundHTTPClient(timeout time.Duration) *http.Client {
-	if timeout <= 0 {
-		timeout = 60 * time.Second
-	}
+var sharedOutboundTransport = func() *http.Transport {
 	dialer := &net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
-	transport := &http.Transport{
+	return &http.Transport{
 		Proxy:                 proxyFuncBypassLocal,
 		DialContext:           dialContextIPv4First(dialer),
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          32,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
@@ -108,10 +104,27 @@ func NewOutboundHTTPClient(timeout time.Duration) *http.Client {
 			MinVersion: tls.VersionTLS12,
 		},
 	}
+}()
+
+// NewOutboundHTTPClient constructs an *http.Client reusing the package-level shared Transport
+// (preserving TCP/Keep-Alive pools) and allowing safe same-host 307/308 redirects (up to 3 hops).
+func NewOutboundHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
+		Transport: sharedOutboundTransport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) == 0 || len(via) > 3 {
+				return http.ErrUseLastResponse
+			}
+			prev := via[len(via)-1]
+			if req.Response != nil && (req.Response.StatusCode == http.StatusTemporaryRedirect || req.Response.StatusCode == http.StatusPermanentRedirect) {
+				if strings.EqualFold(req.URL.Host, prev.URL.Host) {
+					return nil
+				}
+			}
 			return http.ErrUseLastResponse
 		},
 	}

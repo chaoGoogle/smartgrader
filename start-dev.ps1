@@ -3,13 +3,15 @@
 #   后端 Go(:8000) + 前端 vite(:5173)，各自独立窗口
 #
 # 用法：
-#   .\start-dev.ps1              启动（自动编译 Go 后端、补齐 node_modules / .env；已占端口跳过）
+#   .\start-dev.ps1              启动（自动增量编译 Go 后端、补齐 node_modules / .env；已占端口跳过）
 #   .\start-dev.ps1 -Stop        停止前后端
 #   .\start-dev.ps1 -NoBrowser   启动后不自动打开浏览器
+#   .\start-dev.ps1 -NoBuild     跳过 Go 后端重新编译（仅在已存在二进制时生效）
 # =============================================================================
 param(
     [switch]$Stop,
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+    [switch]$NoBuild
 )
 
 $ErrorActionPreference = "Stop"
@@ -58,8 +60,8 @@ if (-not (Test-Path (Join-Path $Backend ".env"))) {
     Copy-Item (Join-Path $Root ".env.example") (Join-Path $Backend ".env")
     Write-Host "[bootstrap] 已生成 backend/.env（实接本地 LM Studio 可在前端引擎设置页或 .env 修改）"
 }
-if (-not (Test-Path $BackendBin)) {
-    Write-Host "[bootstrap] 编译 Go 后端 smartgrader-server.exe ..."
+if (-not $NoBuild -or -not (Test-Path $BackendBin)) {
+    Write-Host "[bootstrap] 增量编译 Go 后端 smartgrader-server.exe ..."
     Push-Location $Backend
     $env:CGO_ENABLED = "0"
     go build -o $BackendBin ./cmd/server

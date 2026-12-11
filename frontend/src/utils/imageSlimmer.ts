@@ -59,28 +59,39 @@ export async function readExifOrientation(file: File): Promise<number> {
     if (buf.byteLength < 4 || view.getUint16(0) !== 0xffd8) return 1; // 无 SOI 标记 → 非 JPEG
     let pos = 2;
     while (pos + 4 <= buf.byteLength) {
+      if (view.getUint8(pos) !== 0xff) break;
       const marker = view.getUint16(pos);
+      if (marker === 0xffda || marker === 0xffd9) break; // SOS / EOI
+      const segLen = view.getUint16(pos + 2);
+      if (segLen < 2 || pos + 2 + segLen > buf.byteLength) break; // 防止畸形段长度引发死循环
       if (marker === 0xffe1) {
-        // APP1 段：跳过 "Exif\0\0" 前缀（FF E1 2B + 6B）定位 TIFF 头（II/MM）
-        const tiff = pos + 10;
-        if (tiff + 8 > buf.byteLength) return 1;
-        const little = view.getUint16(tiff) === 0x4949; // II=小端；MM=大端
-        if (view.getUint16(tiff + 2, little) !== 0x002a) return 1; // TIFF magic 42
-        const ifd0 = tiff + view.getUint32(tiff + 4, little);
-        if (ifd0 + 2 > buf.byteLength) return 1;
-        const count = view.getUint16(ifd0, little);
-        for (let i = 0; i < count; i += 1) {
-          const entry = ifd0 + 2 + i * 12;
-          if (entry + 12 > buf.byteLength) break;
-          if (view.getUint16(entry, little) === 0x0112) {
-            const orientation = view.getUint16(entry + 8, little);
-            return orientation >= 1 && orientation <= 8 ? orientation : 1;
+        // 校验 "Exif\0\0" 魔数（排除 Adobe XMP 等非 EXIF APP1 段）
+        if (
+          pos + 10 <= buf.byteLength &&
+          view.getUint32(pos + 4) === 0x45786966 &&
+          view.getUint16(pos + 8) === 0x0000
+        ) {
+          const tiff = pos + 10;
+          if (tiff + 8 > buf.byteLength) return 1;
+          const byteOrder = view.getUint16(tiff);
+          if (byteOrder !== 0x4949 && byteOrder !== 0x4d4d) return 1;
+          const little = byteOrder === 0x4949;
+          if (view.getUint16(tiff + 2, little) !== 0x002a) return 1;
+          const ifd0 = tiff + view.getUint32(tiff + 4, little);
+          if (ifd0 + 2 > buf.byteLength) return 1;
+          const count = view.getUint16(ifd0, little);
+          for (let i = 0; i < count; i += 1) {
+            const entry = ifd0 + 2 + i * 12;
+            if (entry + 12 > buf.byteLength) break;
+            if (view.getUint16(entry, little) === 0x0112) {
+              const orientation = view.getUint16(entry + 8, little);
+              return orientation >= 1 && orientation <= 8 ? orientation : 1;
+            }
           }
+          return 1;
         }
-        return 1;
       }
-      if (marker === 0xffda) break; // SOS：像素数据起始，之后不再有元数据段
-      pos += 2 + view.getUint16(pos + 2); // 跳段：长度字段含自身 2 字节
+      pos += 2 + segLen;
     }
     return 1;
   } catch {
@@ -123,13 +134,10 @@ export async function slimImageBeforeUpload(
 
   const canvas = document.createElement('canvas');
   try {
-    // EXIF 方向：createImageBitmap 路径已按 from-image 旋正；回退路径手动解析并旋正，不依赖浏览器 drawImage 的 EXIF 行为
-    const orientation = bitmap ? 1 : await readExifOrientation(file);
-    const srcW = bitmap ? bitmap.width : fallbackImg!.naturalWidth;
-    const srcH = bitmap ? bitmap.height : fallbackImg!.naturalHeight;
-    const swapDims = orientation >= 5; // 方向 5–8 按宽高互换后的尺寸显示
-    const rawW = swapDims ? srcH : srcW;
-    const rawH = swapDims ? srcW : srcH;
+    // 现代浏览器的 createImageBitmap(from-image) 与 HTMLImageElement.drawImage 均已自动按 EXIF 旋正，
+    // 不再对 HTMLImageElement 二次施加 EXIF 旋转，避免手机竖拍照片倒置/横置毁 OCR。
+    const rawW = bitmap ? bitmap.width : fallbackImg!.naturalWidth;
+    const rawH = bitmap ? bitmap.height : fallbackImg!.naturalHeight;
     const longEdge = Math.max(rawW, rawH);
     const resized = longEdge > maxLongEdge;
     const scale = resized ? maxLongEdge / longEdge : 1;
@@ -141,26 +149,13 @@ export async function slimImageBeforeUpload(
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('无法创建 Canvas 2D 上下文');
 
-    if (!canUseWebp) {
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, targetW, targetH);
-    }
+    // 无论导出 WebP 还是 JPEG，均统一铺纯白底色，避免透明 PNG 传到后端转 JPEG 变纯黑背景导致 OCR 失效
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, targetW, targetH);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     const source: CanvasImageSource = bitmap ?? fallbackImg!;
-    // 先把源图坐标缩放到画布尺寸，再施加方向变换，使任意 EXIF 方向都精确铺满画布
-    ctx.scale(targetW / rawW, targetH / rawH);
-    switch (orientation) {
-      case 2: ctx.transform(-1, 0, 0, 1, srcW, 0); break; // 水平镜像
-      case 3: ctx.transform(-1, 0, 0, -1, srcW, srcH); break; // 旋转 180°
-      case 4: ctx.transform(1, 0, 0, -1, 0, srcH); break; // 垂直镜像
-      case 5: ctx.transform(0, 1, 1, 0, 0, 0); break; // 转置（90° 顺旋 + 水平镜像）
-      case 6: ctx.transform(0, 1, -1, 0, srcH, 0); break; // 顺时针旋转 90°
-      case 7: ctx.transform(0, -1, -1, 0, srcH, srcW); break; // 横转置（90° 逆旋 + 水平镜像）
-      case 8: ctx.transform(0, -1, 1, 0, 0, srcW); break; // 逆时针旋转 90°
-      default: break; // 1 = 正常方向
-    }
-    ctx.drawImage(source, 0, 0);
+    ctx.drawImage(source, 0, 0, targetW, targetH);
 
     const mimeType: 'image/webp' | 'image/jpeg' = canUseWebp ? 'image/webp' : 'image/jpeg';
     const quality = canUseWebp ? DEFAULT_WEBP_QUALITY : DEFAULT_JPEG_QUALITY;

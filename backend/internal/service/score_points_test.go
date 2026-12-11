@@ -346,18 +346,21 @@ func TestReconcileOutcomeScorePointsInvariants(t *testing.T) {
 	annotateScorePoints(q, &up, "指令长度")
 	reconcileOutcomeScorePoints(q, &up)
 	sumUp := 0.0
-	hasPartial := false
+	hasUnattributed := false
 	for _, sp := range up.Diff["score_points"].([]ScorePoint) {
 		if sp.EarnedPoints < 0 || sp.EarnedPoints > sp.Points {
 			t.Fatalf("out of bounds earned_points: %+v", sp)
 		}
-		if sp.Status == ScorePointPartial {
-			hasPartial = true
+		if sp.Label == "控制器" && sp.Status != ScorePointMiss {
+			t.Fatalf("miss point must NOT be mutated to %s: %+v", sp.Status, sp)
+		}
+		if sp.Status == ScorePointManual && sp.Label == "未归属分差（待人工核对）" {
+			hasUnattributed = true
 		}
 		sumUp += sp.EarnedPoints
 	}
-	if math.Abs(round1Service(sumUp)-8.5) > 1e-6 || !hasPartial {
-		t.Fatalf("sum(earned_points)=%v hasPartial=%v, want 8.5 & partial", sumUp, hasPartial)
+	if math.Abs(round1Service(sumUp)-8.5) > 1e-6 || !hasUnattributed {
+		t.Fatalf("sum(earned_points)=%v hasUnattributed=%v, want 8.5 & unattributed manual item", sumUp, hasUnattributed)
 	}
 }
 

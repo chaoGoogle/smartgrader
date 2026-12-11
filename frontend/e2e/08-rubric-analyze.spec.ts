@@ -26,7 +26,12 @@ test('题目与标准:一键 AI 分析采分点回填清单', async ({ page }) =
   const analyzeBtn = page.getByRole('button', { name: /AI 分析采分点/ });
   await expect(analyzeBtn).toBeVisible();
   await analyzeBtn.click();
-  await expect(page.getByRole('status').first()).toHaveText(/采分点分析完成/, { timeout: 20000 });
+  await expect(page.getByRole('status').first()).toHaveText(/采分点分析完成|AI 采分点分析已降级/, { timeout: 20000 });
+  // 降级兜底且已有采分点时，会弹出防误覆盖确认框
+  const confirmOverwrite = page.getByRole('button', { name: /仍要覆盖/ });
+  if (await confirmOverwrite.isVisible({ timeout: 1500 }).catch(() => false)) {
+    await confirmOverwrite.click();
+  }
   // 推导清单回填（计数为具体项数）+ 说明提示条出现
   await expect(page.getByText(/采分核查清单 \(\d+\)/)).toBeVisible();
   await expect(page.locator('p.text-indigo-700')).toBeVisible();

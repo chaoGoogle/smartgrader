@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Alert, Card, Input, InputNumber, Select, Tag } from 'antd';
+import { Alert, AutoComplete, Card, Input, InputNumber, Tag } from 'antd';
 import type { ConnectionProbe, ProbeOverridePayload, RuntimeSettings, TeacherProfile } from '../api/client';
 import { GlassButton } from '../components/liquid-glass';
 import { Switch } from '../components/liquid-glass/controls/Switch';
@@ -195,6 +195,23 @@ export function SettingsPage({
                 OCR 直连下方大模型的多模态端点与 Key；此处提示词覆盖内置转写系统提示词。
               </p>
             </div>
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+              <div className="min-w-0">
+                <div className="text-sm font-medium text-slate-800">上传前图片视觉无损瘦身</div>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  开启后在浏览器端自动铺白底并等比压缩超大图（≤2560px），显著加快上传速度。
+                </p>
+              </div>
+              <Switch
+                size="sm"
+                label=""
+                disabled={disabled}
+                checked={runtimeSettings.image_lossless_slim_enabled}
+                onChange={(checked) =>
+                  onChangeSettings({ ...runtimeSettings, image_lossless_slim_enabled: checked })
+                }
+              />
+            </div>
           </div>
         </Card>
 
@@ -236,37 +253,28 @@ export function SettingsPage({
               <label htmlFor="llm-model-name" className="mb-1 block text-sm font-medium text-slate-700">
                 模型名称
               </label>
-              {modelOptions.length > 0 ? (
-                <Select
-                  id="llm-model-name"
-                  disabled={disabled}
-                  className="w-full font-mono"
-                  value={runtimeSettings.llm_model_name}
-                  onChange={(v: string) =>
-                    onChangeSettings({ ...runtimeSettings, llm_model_name: v })
-                  }
-                  options={Array.from(
-                    new Set([runtimeSettings.llm_model_name, ...modelOptions]),
-                  )
-                    .filter((m) => m.trim() !== '')
-                    .map((m) => ({ value: m, label: m }))}
-                />
-              ) : (
-                <Input
-                  id="llm-model-name"
-                  disabled={disabled}
-                  value={runtimeSettings.llm_model_name}
-                  onChange={(e) =>
-                    onChangeSettings({ ...runtimeSettings, llm_model_name: e.target.value })
-                  }
-                  placeholder="例如：gpt-4o-mini / qwen-plus"
-                  className="font-mono"
-                />
-              )}
+              <AutoComplete
+                id="llm-model-name"
+                disabled={disabled}
+                className="w-full font-mono"
+                value={runtimeSettings.llm_model_name}
+                onChange={(v: string) =>
+                  onChangeSettings({ ...runtimeSettings, llm_model_name: v })
+                }
+                options={Array.from(
+                  new Set([runtimeSettings.llm_model_name, ...modelOptions]),
+                )
+                  .filter((m) => m.trim() !== '')
+                  .map((m) => ({ value: m, label: m }))}
+                placeholder="例如：qwen2.5-vl-7b / gpt-4o-mini（留空自动选用首个已加载模型，支持自由输入）"
+                filterOption={(inputValue, option) =>
+                  (option?.value ?? '').toLowerCase().includes(inputValue.toLowerCase())
+                }
+              />
               <p className="mt-1 text-xs text-slate-600">
                 {modelOptions.length > 0
-                  ? `已从服务读取到 ${modelOptions.length} 个模型，可直接下拉选择`
-                  : '点击上方「测试大模型连通性」后可下拉选择服务已加载的模型'}
+                  ? `已从服务读取到 ${modelOptions.length} 个模型，可下拉选择或直接手动输入自定义模型名`
+                  : '点击上方「测试大模型连通性」后可下拉补全，也可直接输入自定义模型名'}
               </p>
             </div>
 
@@ -375,6 +383,23 @@ export function SettingsPage({
               </p>
             </div>
 
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+              <div className="min-w-0">
+                <div className="text-sm font-medium text-slate-800">上传前图片视觉无损瘦身</div>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  开启后在浏览器端自动铺白底并等比压缩超大图（≤2560px），显著加快上传速度。
+                </p>
+              </div>
+              <Switch
+                size="sm"
+                label=""
+                disabled={disabled}
+                checked={runtimeSettings.image_lossless_slim_enabled}
+                onChange={(checked) =>
+                  onChangeSettings({ ...runtimeSettings, image_lossless_slim_enabled: checked })
+                }
+              />
+            </div>
           </div>
         </Card>
       </div>

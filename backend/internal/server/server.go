@@ -16,10 +16,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
 
+	"smartgrader/backend/internal/applog"
 	"smartgrader/backend/internal/auth"
 	"smartgrader/backend/internal/config"
 	"smartgrader/backend/internal/model"
@@ -157,7 +159,72 @@ func (s *Server) buildHandler() http.Handler {
 	// Fallback: static SPA or 404 for unknown /api/ paths
 	mux.HandleFunc("/", s.handleSPAFallback)
 
-	return s.securityAndCORSMiddleware(mux)
+	return s.recoverMiddleware(s.securityAndCORSMiddleware(s.gzipAPIMiddleware(mux)))
+}
+
+// recoverMiddleware 捕获任意 HTTP 处理器中的未预期 panic，记录堆栈到 applog 并返回 JSON 500。
+func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				stack := string(debug.Stack())
+				applog.Error(
+					"server",
+					fmt.Sprintf("HTTP 请求处理发生未捕获异常 (%s %s): %v", r.Method, r.URL.Path, rec),
+					stack,
+				)
+				writeError(w, http.StatusInternalServerError, "服务器内部异常，请稍后重试或查看运行日志")
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// gzipResponseWriter buffers JSON responses > 1KB and compresses them with gzip when the client accepts it.
+type gzipBufferWriter struct {
+	http.ResponseWriter
+	status int
+	buf    bytes.Buffer
+}
+
+func (g *gzipBufferWriter) WriteHeader(code int) {
+	g.status = code
+}
+
+func (g *gzipBufferWriter) Write(p []byte) (int, error) {
+	return g.buf.Write(p)
+}
+
+func (s *Server) gzipAPIMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 仅对接受 gzip 的 /api/ 请求且非图片/导出二进制路由启用响应压缩
+		if !strings.HasPrefix(r.URL.Path, "/api/") ||
+			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") ||
+			strings.HasPrefix(r.URL.Path, "/api/images/") ||
+			strings.HasSuffix(r.URL.Path, "/cropped-diagram") ||
+			strings.HasSuffix(r.URL.Path, "/export") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gw := &gzipBufferWriter{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(gw, r)
+		raw := gw.buf.Bytes()
+		ct := w.Header().Get("Content-Type")
+		if len(raw) >= 1024 && strings.Contains(ct, "application/json") {
+			var compressed bytes.Buffer
+			zw := gzip.NewWriter(&compressed)
+			if _, err := zw.Write(raw); err == nil && zw.Close() == nil {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Add("Vary", "Accept-Encoding")
+				w.Header().Del("Content-Length")
+				w.WriteHeader(gw.status)
+				_, _ = w.Write(compressed.Bytes())
+				return
+			}
+		}
+		w.WriteHeader(gw.status)
+		_, _ = w.Write(raw)
+	})
 }
 
 func (s *Server) securityAndCORSMiddleware(next http.Handler) http.Handler {
@@ -213,6 +280,7 @@ func serveEmbeddedGzipFile(w http.ResponseWriter, r *http.Request, efs fs.FS, lo
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Vary", "Accept-Encoding")
+	setStaticCacheControl(w, logicalName)
 	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 		w.Header().Set("Content-Encoding", "gzip")
 		w.WriteHeader(http.StatusOK)
@@ -229,6 +297,14 @@ func serveEmbeddedGzipFile(w http.ResponseWriter, r *http.Request, efs fs.FS, lo
 	return true
 }
 
+func setStaticCacheControl(w http.ResponseWriter, logicalName string) {
+	if strings.HasPrefix(logicalName, "assets/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else if logicalName == "index.html" || strings.HasSuffix(logicalName, ".html") {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
+}
+
 func (s *Server) handleSPAFallback(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api" {
 		writeError(w, http.StatusNotFound, "接口不存在")
@@ -239,6 +315,7 @@ func (s *Server) handleSPAFallback(w http.ResponseWriter, r *http.Request) {
 		cleaned := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(r.URL.Path)), "/")
 		if cleaned != "" && cleaned != "." && !strings.HasPrefix(cleaned, "..") {
 			if info, err := fs.Stat(efs, cleaned); err == nil && !info.IsDir() {
+				setStaticCacheControl(w, cleaned)
 				http.FileServer(http.FS(efs)).ServeHTTP(w, r)
 				return
 			}
@@ -251,6 +328,7 @@ func (s *Server) handleSPAFallback(w http.ResponseWriter, r *http.Request) {
 		}
 		if data, err := fs.ReadFile(efs, "index.html"); err == nil {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			setStaticCacheControl(w, "index.html")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(data)
 			return
@@ -266,6 +344,7 @@ func (s *Server) handleSPAFallback(w http.ResponseWriter, r *http.Request) {
 	if cleaned != "." && cleaned != "" && !strings.HasPrefix(cleaned, "..") {
 		candidate := filepath.Join(s.spaDir, cleaned)
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			setStaticCacheControl(w, filepath.ToSlash(cleaned))
 			http.ServeFile(w, r, candidate)
 			return
 		}
@@ -273,6 +352,7 @@ func (s *Server) handleSPAFallback(w http.ResponseWriter, r *http.Request) {
 
 	indexPath := filepath.Join(s.spaDir, "index.html")
 	if _, err := os.Stat(indexPath); err == nil {
+		setStaticCacheControl(w, "index.html")
 		http.ServeFile(w, r, indexPath)
 		return
 	}
