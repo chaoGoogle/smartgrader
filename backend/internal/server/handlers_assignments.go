@@ -60,30 +60,87 @@ type AssignmentDetail struct {
 
 func (s *Server) handleListAssignments(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
+	// 批量聚合查询消除 N+1：3 次固定 SQL 完成全部任务摘要组装
 	rows, err := s.db.Query(
-		`SELECT id FROM assignments WHERE owner_id = ? ORDER BY id DESC`,
+		`SELECT id, title, course_name, total_score, roster_json
+		   FROM assignments
+		  WHERE owner_id = ?
+		  ORDER BY id DESC`,
 		user.ID,
 	)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "查询作业任务列表失败")
 		return
 	}
-	var ids []int64
+	list := make([]AssignmentSummary, 0)
+	idxByID := make(map[int64]int)
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err == nil {
-			ids = append(ids, id)
+		var sum AssignmentSummary
+		var rosterRaw string
+		if err := rows.Scan(&sum.ID, &sum.Title, &sum.CourseName, &sum.TotalScore, &rosterRaw); err != nil {
+			continue
 		}
+		var roster []model.RosterEntry
+		_ = json.Unmarshal([]byte(rosterRaw), &roster)
+		if roster == nil {
+			roster = []model.RosterEntry{}
+		}
+		sum.RosterCount = len(roster)
+		sum.RosterJSON = roster
+		idxByID[sum.ID] = len(list)
+		list = append(list, sum)
 	}
 	_ = rows.Close()
 
-	list := make([]AssignmentSummary, 0, len(ids))
-	for _, id := range ids {
-		sum, err := s.buildAssignmentSummary(id)
-		if err == nil && sum != nil {
-			list = append(list, *sum)
+	if len(list) > 0 {
+		if qRows, err := s.db.Query(
+			`SELECT q.assignment_id, COUNT(1)
+			   FROM assignment_questions q
+			   JOIN assignments a ON a.id = q.assignment_id
+			  WHERE a.owner_id = ?
+			  GROUP BY q.assignment_id`,
+			user.ID,
+		); err == nil {
+			for qRows.Next() {
+				var aid int64
+				var cnt int
+				if qRows.Scan(&aid, &cnt) == nil {
+					if idx, ok := idxByID[aid]; ok {
+						list[idx].QuestionCount = cnt
+					}
+				}
+			}
+			_ = qRows.Close()
+		}
+
+		if sRows, err := s.db.Query(
+			`SELECT sub.assignment_id,
+			        COUNT(1),
+			        COALESCE(SUM(CASE WHEN sub.review_status IN ('ai_draft', 'teacher_confirmed') THEN 1 ELSE 0 END), 0),
+			        COALESCE(SUM(CASE WHEN sub.review_status = 'teacher_confirmed' THEN 1 ELSE 0 END), 0)
+			   FROM submissions sub
+			   JOIN assignments a ON a.id = sub.assignment_id
+			  WHERE a.owner_id = ?
+			  GROUP BY sub.assignment_id`,
+			user.ID,
+		); err == nil {
+			for sRows.Next() {
+				var aid int64
+				var submitted, graded, confirmed int
+				if sRows.Scan(&aid, &submitted, &graded, &confirmed) == nil {
+					if idx, ok := idxByID[aid]; ok {
+						list[idx].SubmittedCount = submitted
+						list[idx].GradedCount = graded
+						list[idx].ConfirmedCount = confirmed
+						list[idx].PendingReviewCount = submitted - confirmed
+						list[idx].CanPublishOfficial = submitted > 0 && (submitted-confirmed) == 0
+					}
+				}
+			}
+			_ = sRows.Close()
 		}
 	}
+
 	writeJSON(w, http.StatusOK, list)
 }
 
@@ -248,6 +305,10 @@ func (s *Server) handleImportRoster(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "读取名单文件失败")
 		return
 	}
+	if int64(len(rawBytes)) > s.cfg.MaxUploadBytes() {
+		writeError(w, http.StatusRequestEntityTooLarge, "名单文件体积超出上传上限")
+		return
+	}
 	entries, err := service.ParseRosterFile(header.Filename, rawBytes)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -309,7 +370,8 @@ func (s *Server) handleAnalyzeRubric(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "标准参考图文件路径为空")
 			return
 		}
-		safePath, err := security.AssertSafeStoragePath(path, s.storageDir)
+		resolvedPath := service.ResolveStoragePath(s.storageDir, path)
+		safePath, err := security.AssertSafeStoragePath(resolvedPath, s.storageDir)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "无效的标准参考图资产路径")
 			return
@@ -354,10 +416,51 @@ func (s *Server) handleDeleteAssignment(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// 收集关联图片资产 ID 与裁切图路径，删除任务后回收孤儿磁盘文件
+	var candidateAssetIDs []int64
+	var candidateCropPaths []string
+	if qRows, qErr := s.db.Query(`SELECT reference_image_id FROM assignment_questions WHERE assignment_id = ? AND reference_image_id IS NOT NULL`, assignmentID); qErr == nil {
+		for qRows.Next() {
+			var aid int64
+			if qRows.Scan(&aid) == nil && aid > 0 {
+				candidateAssetIDs = append(candidateAssetIDs, aid)
+			}
+		}
+		_ = qRows.Close()
+	}
+	if sRows, sErr := s.db.Query(`SELECT page_image_ids_json FROM submissions WHERE assignment_id = ?`, assignmentID); sErr == nil {
+		for sRows.Next() {
+			var raw string
+			if sRows.Scan(&raw) == nil {
+				var pids []int64
+				if json.Unmarshal([]byte(raw), &pids) == nil {
+					candidateAssetIDs = append(candidateAssetIDs, pids...)
+				}
+			}
+		}
+		_ = sRows.Close()
+	}
+	if cRows, cErr := s.db.Query(
+		`SELECT g.cropped_diagram_path
+		   FROM submission_question_grades g
+		   JOIN submissions sub ON sub.id = g.submission_id
+		  WHERE sub.assignment_id = ? AND g.cropped_diagram_path IS NOT NULL AND g.cropped_diagram_path != ''`,
+		assignmentID,
+	); cErr == nil {
+		for cRows.Next() {
+			var cp string
+			if cRows.Scan(&cp) == nil && cp != "" {
+				candidateCropPaths = append(candidateCropPaths, cp)
+			}
+		}
+		_ = cRows.Close()
+	}
+
 	if _, err := s.db.Exec(`DELETE FROM assignments WHERE id = ?`, assignmentID); err != nil {
 		writeError(w, http.StatusInternalServerError, "删除作业任务失败")
 		return
 	}
+	service.CleanupOrphanImages(s.db, s.storageDir, candidateAssetIDs, candidateCropPaths)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"deleted_id": assignmentID,

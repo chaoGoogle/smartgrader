@@ -3,6 +3,7 @@ package service
 import (
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"smartgrader/backend/internal/model"
@@ -15,21 +16,81 @@ type markerHit struct {
 
 // questionTextSlice 是单题的 OCR 文本切片。
 // Matched 表示是否按题号在整页文本中定位到作答区域；
-// 未定位到时会退回“按版面块顺序分配”，但绝不与其他题共用同一段文本。
+// 未定位到时会退回“按版面块/空行段落顺序分配”，但绝不与其他题共用同一段文本。
 type questionTextSlice struct {
 	Text    string
 	BBox    []float64
 	Matched bool
 }
 
-var reQuestionNoDigits = regexp.MustCompile(`\d+`)
+var (
+	reQuestionSubNo     = regexp.MustCompile(`\d+(?:[.\-．]\d+)+`)
+	reQuestionNoDigits  = regexp.MustCompile(`\d+`)
+	reBlankLineSplit    = regexp.MustCompile(`\r?\n[ \t]*\r?\n+`)
+	reSubListStart      = regexp.MustCompile(`(?m)^\s*(?:[#>*_~` + "`" + `]+\s*)*0*1\s*[.、．)）]`)
+	mdLinePrefixPattern = `(?:[ \t]*(?:#{1,6}[ \t]+|>[ \t]*|\*{1,2}|_{1,2})[ \t]*)*`
+)
+
+// extractQuestionNumberKey 提取题号主键：
+// 若题号为多级子题号（如 "3.1"、"2-1"、"第3.2题"），返回规范化子题号与 isSub=true，避免 3.1/3.2 碰撞；
+// 否则返回主数字字符串与 isSub=false。
+func extractQuestionNumberKey(questionNo string) (string, bool) {
+	trimmed := strings.TrimSpace(questionNo)
+	if trimmed == "" {
+		return "", false
+	}
+	if sub := reQuestionSubNo.FindString(trimmed); sub != "" {
+		return sub, true
+	}
+	if num := reQuestionNoDigits.FindString(trimmed); num != "" {
+		return num, false
+	}
+	return "", false
+}
+
+var zhDigits = []string{"", "一", "二", "三", "四", "五", "六", "七", "八", "九"}
+
+// intToChineseNum 将 1..99 转为中文数字（一、二、…、十、十一、…、二十）。
+func intToChineseNum(n int) string {
+	if n <= 0 || n >= 100 {
+		return ""
+	}
+	if n < 10 {
+		return zhDigits[n]
+	}
+	tens := n / 10
+	ones := n % 10
+	if tens == 1 {
+		if ones == 0 {
+			return "十"
+		}
+		return "十" + zhDigits[ones]
+	}
+	if ones == 0 {
+		return zhDigits[tens] + "十"
+	}
+	return zhDigits[tens] + "十" + zhDigits[ones]
+}
+
+// subNoRegexPattern 将多级子题号（如 "3.1" 或 "2-1"）转为匹配 `.` / `．` / `-` 分隔符的正则片段。
+func subNoRegexPattern(subKey string) string {
+	parts := regexp.MustCompile(`[.\-．]`).Split(subKey, -1)
+	escaped := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p != "" {
+			escaped = append(escaped, `0*`+regexp.QuoteMeta(p))
+		}
+	}
+	return strings.Join(escaped, `\s*[.\-．]\s*`)
+}
 
 // splitQuestionTexts 按题号把整页 OCR 文本切成逐题区域。
 // 规则：
 //  1. 单题任务直接用整页文本；
-//  2. 多题任务优先按「第 N 题 / N. / N、」锚点切段，锚点之间即为该题作答区域；
-//  3. 找不到锚点时按版面块顺序分配（块数不足的题给空文本并标记未匹配）；
-//  4. 任何情况下都不会把同一段文本同时分配给两道题，避免上一题内容污染下一题判分。
+//  2. 多题任务优先按强锚点（「第 N 题」「第 一 题」「QN」「【N】」「（一）」「一、」）切段；
+//  3. 未命中强锚点的题目再按弱锚点（「N.」「N、」「(N)」「（N）」「3.1.」等，支持行首 Markdown 标题/加粗前缀）切段；
+//  4. 零锚点且为单块多题时，尝试按空行段落拆分后再顺序分配，避免整页塌缩给第 1 题；
+//  5. 任何情况下都不会把同一段文本同时分配给两道题，避免上一题内容污染下一题判分。
 func splitQuestionTexts(
 	questions []model.AssignmentQuestion,
 	blocks []ParsingBlock,
@@ -52,7 +113,7 @@ func splitQuestionTexts(
 		return []questionTextSlice{{Text: fullText, BBox: bbox, Matched: true}}
 	}
 
-	// Pass 1: 优先匹配显式强锚点「第 N 题」「QN」。
+	// Pass 1: 优先匹配显式强锚点「第 N 题」「QN」「一、」「（一）」「【N】」等。
 	strongHits := make([]markerHit, 0, len(questions))
 	hasStrong := make([]bool, len(questions))
 	for i := range questions {
@@ -63,8 +124,8 @@ func splitQuestionTexts(
 	}
 	sort.SliceStable(strongHits, func(a, b int) bool { return strongHits[a].start < strongHits[b].start })
 
-	// Pass 2: 未命中强锚点的题目再尝试弱锚点「N.」「N、」，但禁止把强锚点题干内的
-	// 子列表「1. ... 2. ...」或小数「3.17」「3.13」误判为题号。
+	// Pass 2: 未命中强锚点的题目再尝试弱锚点「N.」「N、」「(N)」「（N）」「3.1」等，
+	// 但禁止把强锚点题干内的子列表「1. ... 2. ...」或小数「3.17」「3.13」误判为题号。
 	hits := make([]markerHit, 0, len(questions))
 	hits = append(hits, strongHits...)
 	for i := range questions {
@@ -128,77 +189,175 @@ func splitQuestionTexts(
 		return out
 	}
 
-	// 零锚点：按版面块顺序分配，不做整页复用，且跳过携带其他题显式锚点的块。
-	assignUnclaimedBlocks(questions, blocks, map[int]bool{}, out)
+	// 零锚点：若仅有 0 或 1 个大块（如 VLM 整页单块），先按空行段落拆成多个虚拟块，
+	// 避免整页文本塌缩给第 1 题而其余题全为空。
+	effectiveBlocks := blocks
+	if len(effectiveBlocks) <= 1 {
+		paras := splitNonEmptyParagraphs(fullText)
+		if len(paras) >= 2 {
+			var baseBBox []float64
+			if len(blocks) > 0 {
+				baseBBox = blocks[0].BlockBBox
+			}
+			effectiveBlocks = make([]ParsingBlock, 0, len(paras))
+			for idx, p := range paras {
+				order := idx
+				effectiveBlocks = append(effectiveBlocks, ParsingBlock{
+					BlockLabel:   "text",
+					BlockContent: p,
+					BlockBBox:    baseBBox,
+					BlockID:      idx,
+					BlockOrder:   &order,
+				})
+			}
+		}
+	}
+
+	assignUnclaimedBlocks(questions, effectiveBlocks, map[int]bool{}, out)
 	return out
 }
 
-var reSubListStart = regexp.MustCompile(`(?m)^\s*0*1\s*[.、．)）]`)
+func splitNonEmptyParagraphs(text string) []string {
+	raw := reBlankLineSplit.Split(strings.TrimSpace(text), -1)
+	out := make([]string, 0, len(raw))
+	for _, p := range raw {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
 
-// findStrongQuestionMarker 匹配显式题号锚点「第 N 题」「QN」（优先于数字列表 N.）。
+// findStrongQuestionMarker 匹配显式题号锚点（支持行首 Markdown 标题/加粗/引用修饰、中文数字、方括号及多级子题号）。
 func findStrongQuestionMarker(text, questionNo string) (int, int, bool) {
 	trimmed := strings.TrimSpace(questionNo)
 	if trimmed == "" {
 		return 0, 0, false
 	}
-	num := reQuestionNoDigits.FindString(trimmed)
-	if num == "" {
-		re := regexp.MustCompile(`(?m)` + regexp.QuoteMeta(trimmed))
+	key, isSub := extractQuestionNumberKey(trimmed)
+	if key == "" {
+		re := regexp.MustCompile(`(?m)` + mdLinePrefixPattern + regexp.QuoteMeta(trimmed))
 		if loc := re.FindStringIndex(text); loc != nil {
 			return loc[0], loc[1], true
 		}
 		return 0, 0, false
 	}
 
-	// 1. 「第 N 题」
-	reZh := regexp.MustCompile(`(?m)第\s*0*` + num + `\s*题(?:\s*[：:])?`)
+	if isSub {
+		subPat := subNoRegexPattern(key)
+		// 1. 「第 3.1 题」 / 「### **第3.1题**」
+		reZhSub := regexp.MustCompile(`(?m)` + mdLinePrefixPattern + `第\s*` + subPat + `\s*题(?:\s*[：:])?(?:\*{1,2}|_{1,2})?`)
+		if loc := reZhSub.FindStringIndex(text); loc != nil {
+			return loc[0], loc[1], true
+		}
+		// 2. 「Q3.1」 / 「【3.1】」
+		reQSub := regexp.MustCompile(`(?im)^` + mdLinePrefixPattern + `(?:Q\s*` + subPat + `|【\s*` + subPat + `\s*】)(?:\*{1,2}|_{1,2})?(?:\s*[：:、.．)）])?`)
+		if loc := reQSub.FindStringIndex(text); loc != nil {
+			return loc[0], loc[1], true
+		}
+		return 0, 0, false
+	}
+
+	// 单级数字题号
+	nInt, _ := strconv.Atoi(key)
+	zhNum := intToChineseNum(nInt)
+
+	// 1. 「第 N 题」或「第 一 题」（允许前面有 ### / ** / >，后面有 ** / ： / :）
+	zhAlt := `0*` + key
+	if zhNum != "" {
+		zhAlt = `(?:0*` + key + `|` + regexp.QuoteMeta(zhNum) + `)`
+	}
+	reZh := regexp.MustCompile(`(?m)` + mdLinePrefixPattern + `第\s*` + zhAlt + `\s*题(?:\*{1,2}|_{1,2})?(?:\s*[：:])?(?:\*{1,2}|_{1,2})?`)
 	if loc := reZh.FindStringIndex(text); loc != nil {
 		return loc[0], loc[1], true
 	}
 
-	// 2. 「QN」（例如 Q1: / Q1. / Q1 简答，排除 Q10、Q1.5）
-	reQ := regexp.MustCompile(`(?im)^\s*Q\s*0*` + num + `\b`)
+	// 2. 「QN」（例如 ### Q1: / **Q1.** / Q1 简答，排除 Q10、Q1.5）
+	reQ := regexp.MustCompile(`(?im)^` + mdLinePrefixPattern + `Q\s*0*` + key + `\b`)
 	for _, loc := range reQ.FindAllStringIndex(text, -1) {
 		end := loc[1]
 		if end < len(text) && text[end] >= '0' && text[end] <= '9' {
 			continue
 		}
-		// 消费紧随其后的标点分隔符（但不消费小数点后的数字）。
+		// 排除 Q3.1 / Q3-1 等子题号
+		if end < len(text) && (text[end] == '.' || text[end] == '-') && end+1 < len(text) && text[end+1] >= '0' && text[end+1] <= '9' {
+			continue
+		}
 		rest := text[end:]
-		if m := regexp.MustCompile(`^\s*([：:、)）]|[.．])`).FindStringSubmatchIndex(rest); m != nil {
+		if m := regexp.MustCompile(`^(?:\*{1,2}|_{1,2})?\s*([：:、)）]|[.．])(?:\*{1,2}|_{1,2})?`).FindStringSubmatchIndex(rest); m != nil {
 			sep := rest[m[2]:m[3]]
 			afterSep := end + m[1]
 			if (sep == "." || sep == "．") && afterSep < len(text) && text[afterSep] >= '0' && text[afterSep] <= '9' {
 				continue
 			}
 			end = afterSep
+		} else if m := regexp.MustCompile(`^(?:\*{1,2}|_{1,2})`).FindStringIndex(rest); m != nil {
+			end += m[1]
 		}
 		return loc[0], end, true
 	}
+
+	// 3. 「【N】」「【一】」「一、」「（一）」「(一)」等行首显式题号（支持 Markdown 前缀）
+	bracketAlt := `【\s*0*` + key + `\s*】`
+	if zhNum != "" {
+		escZh := regexp.QuoteMeta(zhNum)
+		bracketAlt = `(?:【\s*(?:0*` + key + `|` + escZh + `)\s*】|[（(]\s*` + escZh + `\s*[）)]|` + escZh + `\s*[、.．])`
+	}
+	reExplicit := regexp.MustCompile(`(?m)^` + mdLinePrefixPattern + bracketAlt + `(?:\*{1,2}|_{1,2})?(?:\s*[：:、.．])?`)
+	if loc := reExplicit.FindStringIndex(text); loc != nil {
+		return loc[0], loc[1], true
+	}
+
 	return 0, 0, false
 }
 
-// findWeakQuestionMarkers 匹配行首「N.」「N、」列表式题号，自动排除「3.17」「3.13」等小数/章节号。
+// findWeakQuestionMarkers 匹配行首「N.」「N、」「(N)」「（N）」「**N.**」「### N.」及子题号「3.1.」「2-1、」等，
+// 自动排除「3.17」「3.13」等小数/章节号。
 func findWeakQuestionMarkers(text, questionNo string) [][2]int {
 	trimmed := strings.TrimSpace(questionNo)
 	if trimmed == "" {
 		return nil
 	}
-	num := reQuestionNoDigits.FindString(trimmed)
-	if num == "" {
+	key, isSub := extractQuestionNumberKey(trimmed)
+	if key == "" {
 		return nil
 	}
-	re := regexp.MustCompile(`(?m)^\s*0*` + num + `\s*([.、．)）])`)
+
+	if isSub {
+		subPat := subNoRegexPattern(key)
+		re := regexp.MustCompile(`(?m)^` + mdLinePrefixPattern + `(?:[（(]\s*` + subPat + `\s*[）)]|` + subPat + `\s*[.、．)）:：]?)` + `(?:\*{1,2}|_{1,2})?`)
+		matches := re.FindAllStringIndex(text, -1)
+		if len(matches) == 0 {
+			return nil
+		}
+		out := make([][2]int, 0, len(matches))
+		for _, m := range matches {
+			end := m[1]
+			// 避免 "3.1" 误匹配 "3.10" 或 "3.1.2"
+			if end < len(text) && ((text[end] >= '0' && text[end] <= '9') || text[end] == '.' || text[end] == '-') {
+				continue
+			}
+			out = append(out, [2]int{m[0], end})
+		}
+		return out
+	}
+
+	// 单级数字弱锚点：
+	// A) 括号题号：(1) / （1） / **（1）**
+	// B) 标点列表题号：1. / 1、 / 1) / 1） / **1.** / ### 1.
+	re := regexp.MustCompile(`(?m)^` + mdLinePrefixPattern + `(?:[（(]\s*0*` + key + `\s*[）)](?:\*{1,2}|_{1,2})?(?:\s*[：:、.．])?|0*` + key + `(?:\*{1,2}|_{1,2})?\s*([.、．)）:：])(?:\*{1,2}|_{1,2})?)`)
 	matches := re.FindAllStringSubmatchIndex(text, -1)
 	if len(matches) == 0 {
 		return nil
 	}
 	out := make([][2]int, 0, len(matches))
 	for _, m := range matches {
-		sep := text[m[2]:m[3]]
 		end := m[1]
-		if (sep == "." || sep == "．") && end < len(text) && text[end] >= '0' && text[end] <= '9' {
-			continue
+		if m[2] != -1 && m[3] != -1 {
+			sep := text[m[2]:m[3]]
+			if (sep == "." || sep == "．") && end < len(text) && text[end] >= '0' && text[end] <= '9' {
+				continue
+			}
 		}
 		out = append(out, [2]int{m[0], end})
 	}
@@ -210,7 +369,6 @@ func shouldIgnoreWeakMarker(fullText string, pos int, strongHits []markerHit) bo
 	if len(strongHits) == 0 {
 		return false
 	}
-	// 找到包含 pos 的最近前置强锚点
 	ownerIdx := -1
 	for i, sh := range strongHits {
 		if sh.start <= pos {
@@ -222,11 +380,8 @@ func shouldIgnoreWeakMarker(fullText string, pos int, strongHits []markerHit) bo
 	if ownerIdx < 0 {
 		return false
 	}
-	// 页面已使用 >=2 个显式「第 N 题 / QN」强锚点时，不以行首 "2." 强行切分强锚点内部。
-	if len(strongHits) >= 2 {
-		return true
-	}
-	// 仅 1 个强锚点时，若该强锚点正文在 pos 之前已出现 "1. ..." 子列表起始项，则视为子列表。
+	// 若强锚点正文在 pos 之前已出现 "1. ..." 子列表起始项，则 pos 属于该题内部子列表；
+	// 否则允许同一页中混用「第1题 / （二） / (4)」风格。
 	segBetween := fullText[strongHits[ownerIdx].end:pos]
 	return reSubListStart.MatchString(segBetween)
 }
@@ -296,7 +451,6 @@ func assignUnclaimedBlocks(
 		if assigned {
 			continue
 		}
-		// 没有可分配文本：留空并标记未匹配，由判分环节转人工，而不是把整页文本塞进来。
 		out[i] = questionTextSlice{Text: ""}
 	}
 }

@@ -318,8 +318,9 @@ export function ReviewPage({
   const safeIdx = reviewQueue[reviewIdx] ? reviewIdx : 0;
   const currentSub = reviewQueue[safeIdx] ?? null;
   const isPendingOcr = currentSub?.review_status === 'pending_ocr';
+  const isOcrFailed = currentSub?.review_status === 'ocr_failed';
   const canConfirm =
-    Boolean(currentSub) && !isPendingOcr && (currentSub?.question_grades.length ?? 0) > 0;
+    Boolean(currentSub) && !isPendingOcr && !isOcrFailed && (currentSub?.question_grades.length ?? 0) > 0;
 
   // 切换学生时重置页码、缩放和 L3 题索引
   useEffect(() => {
@@ -532,7 +533,7 @@ export function ReviewPage({
                 title={
                   !aiAvailable
                     ? aiUnavailableReason
-                    : '按最新题目要求（标准答案 / 采分清单 / 自定义提示词）重判全班所有提交（含已确认）'
+                    : '按最新题目要求（标准答案 / 采分清单 / 自定义提示词）重判未终审提交（默认保护已人工终审成绩，复用 OCR 缓存）'
                 }
               >
                 一键 AI 复测（全班）
@@ -926,6 +927,11 @@ export function ReviewPage({
             {/* 粘性底部确认栏 */}
             <div className="flex shrink-0 flex-col gap-1.5 border-t border-slate-200 bg-white px-4 py-3">
               {isPendingOcr && <p className="text-xs text-amber-900">请先在收图页执行批量初评后再终审</p>}
+              {isOcrFailed && (
+                <p className="text-xs font-medium text-rose-700">
+                  OCR 识别失败（未写入假成绩），请检查本地视觉模型服务后点击下方「AI 复测本份」重试 OCR
+                </p>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-sm text-slate-700">
                   终审总分：

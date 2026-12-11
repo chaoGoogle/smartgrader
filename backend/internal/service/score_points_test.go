@@ -231,8 +231,9 @@ func TestRegradeSubmissionSingleCopy(t *testing.T) {
 
 	cfg := config.Load()
 	cfg.StorageDir = storageDir
-	// 不可达端点强制罐头转写，复测结果不依赖本机 LM Studio。
+	// 不可达端点 + 显式开启测试用 AllowMockOCR，复测结果不依赖本机 LM Studio。
 	cfg.LLMAPIBaseURL = "http://127.0.0.1:59999/v1"
+	cfg.AllowMockOCR = true
 
 	// 先批量初评建立基线
 	if _, err := GradeAssignmentConcurrently(ctx, conn, cfg, storageDir, assignmentID, nil, nil, nil); err != nil {

@@ -23,23 +23,104 @@ import (
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 
+	"smartgrader/backend/internal/config"
 	"smartgrader/backend/internal/model"
 	"smartgrader/backend/internal/security"
 )
 
 const (
-	maxImagePixels = 40_000_000
+	defaultMaxImagePixels = 40_000_000
 
-	archiveMaxEdge = 2560
-	ocrMaxEdge     = 2048
-	previewMaxEdge = 1280
-	thumbMaxEdge   = 320
+	defaultArchiveMaxEdge = 2560
+	defaultOCRMaxEdge     = 2048
+	defaultPreviewMaxEdge = 1280
+	defaultThumbMaxEdge   = 320
 
 	archiveJPEGQuality = 90
 	ocrJPEGQuality     = 90
 	previewJPEGQuality = 88
 	thumbJPEGQuality   = 88
 )
+
+// ImageIngestOptions controls image pixel limits and derived edge sizes during IngestImage.
+type ImageIngestOptions struct {
+	MaxImagePixels int
+	ArchiveMaxEdge int
+	OCRMaxEdge     int
+	PreviewMaxEdge int
+	ThumbMaxEdge   int
+}
+
+// ImageIngestOptionsFromConfig builds ImageIngestOptions from runtime Config with safe defaults.
+func ImageIngestOptionsFromConfig(cfg *config.Config) ImageIngestOptions {
+	opts := ImageIngestOptions{
+		MaxImagePixels: defaultMaxImagePixels,
+		ArchiveMaxEdge: defaultArchiveMaxEdge,
+		OCRMaxEdge:     defaultOCRMaxEdge,
+		PreviewMaxEdge: defaultPreviewMaxEdge,
+		ThumbMaxEdge:   defaultThumbMaxEdge,
+	}
+	if cfg == nil {
+		return opts
+	}
+	if cfg.MaxImagePixels > 0 {
+		opts.MaxImagePixels = cfg.MaxImagePixels
+	}
+	if cfg.ImageArchiveMaxEdge > 0 {
+		opts.ArchiveMaxEdge = cfg.ImageArchiveMaxEdge
+	}
+	if cfg.ImageOCRMaxEdge > 0 {
+		opts.OCRMaxEdge = cfg.ImageOCRMaxEdge
+	}
+	if cfg.ImagePreviewMaxEdge > 0 {
+		opts.PreviewMaxEdge = cfg.ImagePreviewMaxEdge
+	}
+	if cfg.ImageThumbMaxEdge > 0 {
+		opts.ThumbMaxEdge = cfg.ImageThumbMaxEdge
+	}
+	return opts
+}
+
+// ResolveStoragePath resolves a stored asset/crop path (relative to storageDir, or legacy absolute path)
+// into a concrete filesystem path.
+func ResolveStoragePath(storageDir, storedPath string) string {
+	p := strings.TrimSpace(storedPath)
+	if p == "" {
+		return ""
+	}
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	if strings.TrimSpace(storageDir) == "" {
+		storageDir = "./data/storage"
+	}
+	absStorage, err := filepath.Abs(storageDir)
+	if err != nil {
+		return filepath.Join(storageDir, filepath.FromSlash(p))
+	}
+	return filepath.Join(absStorage, filepath.FromSlash(p))
+}
+
+// NormalizeStorageRelPath converts an absolute or relative path inside storageDir into a
+// portable slash-separated relative path for database persistence.
+func NormalizeStorageRelPath(storageDir, targetPath string) string {
+	p := strings.TrimSpace(targetPath)
+	if p == "" {
+		return ""
+	}
+	if !filepath.IsAbs(p) {
+		return filepath.ToSlash(filepath.Clean(p))
+	}
+	absStorage, err := filepath.Abs(storageDir)
+	if err != nil {
+		return filepath.ToSlash(filepath.Clean(p))
+	}
+	rel, err := filepath.Rel(absStorage, p)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return filepath.ToSlash(filepath.Clean(p))
+	}
+	return filepath.ToSlash(rel)
+}
 
 // ComputeSHA256 returns the lowercase hex SHA-256 digest of rawBytes.
 func ComputeSHA256(rawBytes []byte) string {
@@ -345,7 +426,7 @@ func PrepareVisionJPEG(rawBytes []byte, maxSide int, quality int) ([]byte, int, 
 }
 
 // IngestImage validates, deduplicates (by SHA-256), EXIF-transposes, encodes 4 JPEG variants
-// (archive/ocr/preview/thumb), and persists an ImageAsset record.
+// (archive/ocr/preview/thumb), and persists an ImageAsset record with portable relative paths.
 func IngestImage(
 	conn *sql.DB,
 	ownerID int64,
@@ -354,6 +435,36 @@ func IngestImage(
 	originalFilename string,
 	maxUploadBytes int64,
 ) (*model.ImageAsset, bool, error) {
+	return IngestImageWithOptions(conn, ownerID, storageDir, rawBytes, originalFilename, maxUploadBytes, ImageIngestOptionsFromConfig(nil))
+}
+
+// IngestImageWithOptions validates, deduplicates, EXIF-transposes, encodes 4 JPEG variants
+// using the supplied ImageIngestOptions, and stores portable paths relative to storageDir.
+func IngestImageWithOptions(
+	conn *sql.DB,
+	ownerID int64,
+	storageDir string,
+	rawBytes []byte,
+	originalFilename string,
+	maxUploadBytes int64,
+	opts ImageIngestOptions,
+) (*model.ImageAsset, bool, error) {
+	if opts.MaxImagePixels <= 0 {
+		opts.MaxImagePixels = defaultMaxImagePixels
+	}
+	if opts.ArchiveMaxEdge <= 0 {
+		opts.ArchiveMaxEdge = defaultArchiveMaxEdge
+	}
+	if opts.OCRMaxEdge <= 0 {
+		opts.OCRMaxEdge = defaultOCRMaxEdge
+	}
+	if opts.PreviewMaxEdge <= 0 {
+		opts.PreviewMaxEdge = defaultPreviewMaxEdge
+	}
+	if opts.ThumbMaxEdge <= 0 {
+		opts.ThumbMaxEdge = defaultThumbMaxEdge
+	}
+
 	if len(rawBytes) == 0 {
 		return nil, false, errors.New("上传图片内容为空")
 	}
@@ -368,8 +479,8 @@ func IngestImage(
 	if err != nil {
 		return nil, false, fmt.Errorf("图片文件已损坏或无法解析尺寸：%w", err)
 	}
-	if cfgImg.Width <= 0 || cfgImg.Height <= 0 || int64(cfgImg.Width)*int64(cfgImg.Height) > maxImagePixels {
-		return nil, false, fmt.Errorf("图像总像素 %dx%d 超出安全上限 %d", cfgImg.Width, cfgImg.Height, maxImagePixels)
+	if cfgImg.Width <= 0 || cfgImg.Height <= 0 || int64(cfgImg.Width)*int64(cfgImg.Height) > int64(opts.MaxImagePixels) {
+		return nil, false, fmt.Errorf("图像总像素 %dx%d 超出安全上限 %d", cfgImg.Width, cfgImg.Height, opts.MaxImagePixels)
 	}
 
 	sha := ComputeSHA256(rawBytes)
@@ -381,7 +492,7 @@ func IngestImage(
 	}
 	if existing != nil {
 		if existing.PreviewPath != "" {
-			if _, statErr := os.Stat(existing.PreviewPath); statErr == nil {
+			if _, statErr := os.Stat(ResolveStoragePath(storageDir, existing.PreviewPath)); statErr == nil {
 				if ownerID > 0 {
 					if err := grantImageAssetOwner(conn, existing, ownerID); err != nil {
 						return nil, false, err
@@ -404,32 +515,38 @@ func IngestImage(
 	if err != nil {
 		return nil, false, fmt.Errorf("解析存储目录失败：%w", err)
 	}
+	relDir := filepath.ToSlash(filepath.Join("assets", sha[:2], sha))
 	assetDir := filepath.Join(absStorage, "assets", sha[:2], sha)
-	archivePath := filepath.Join(assetDir, "archive.jpg")
-	ocrPath := filepath.Join(assetDir, "ocr.jpg")
-	previewPath := filepath.Join(assetDir, "preview.jpg")
-	thumbPath := filepath.Join(assetDir, "thumb.jpg")
+	archiveAbs := filepath.Join(assetDir, "archive.jpg")
+	ocrAbs := filepath.Join(assetDir, "ocr.jpg")
+	previewAbs := filepath.Join(assetDir, "preview.jpg")
+	thumbAbs := filepath.Join(assetDir, "thumb.jpg")
 
-	archiveImg := resizeLongEdge(normalized, archiveMaxEdge)
-	archiveSize, err := saveJPEGAtomic(archiveImg, archiveJPEGQuality, archivePath)
+	archivePath := relDir + "/archive.jpg"
+	ocrPath := relDir + "/ocr.jpg"
+	previewPath := relDir + "/preview.jpg"
+	thumbPath := relDir + "/thumb.jpg"
+
+	archiveImg := resizeLongEdge(normalized, opts.ArchiveMaxEdge)
+	archiveSize, err := saveJPEGAtomic(archiveImg, archiveJPEGQuality, archiveAbs)
 	if err != nil {
 		return nil, false, fmt.Errorf("保存 archive 图失败：%w", err)
 	}
 	ab := archiveImg.Bounds()
 	width, height := ab.Dx(), ab.Dy()
 
-	ocrImg := resizeLongEdge(archiveImg, ocrMaxEdge)
-	if _, err := saveJPEGAtomic(ocrImg, ocrJPEGQuality, ocrPath); err != nil {
+	ocrImg := resizeLongEdge(archiveImg, opts.OCRMaxEdge)
+	if _, err := saveJPEGAtomic(ocrImg, ocrJPEGQuality, ocrAbs); err != nil {
 		return nil, false, fmt.Errorf("保存 ocr 图失败：%w", err)
 	}
 
-	previewImg := resizeLongEdge(ocrImg, previewMaxEdge)
-	if _, err := saveJPEGAtomic(previewImg, previewJPEGQuality, previewPath); err != nil {
+	previewImg := resizeLongEdge(ocrImg, opts.PreviewMaxEdge)
+	if _, err := saveJPEGAtomic(previewImg, previewJPEGQuality, previewAbs); err != nil {
 		return nil, false, fmt.Errorf("保存 preview 图失败：%w", err)
 	}
 
-	thumbImg := resizeLongEdge(previewImg, thumbMaxEdge)
-	if _, err := saveJPEGAtomic(thumbImg, thumbJPEGQuality, thumbPath); err != nil {
+	thumbImg := resizeLongEdge(previewImg, opts.ThumbMaxEdge)
+	if _, err := saveJPEGAtomic(thumbImg, thumbJPEGQuality, thumbAbs); err != nil {
 		return nil, false, fmt.Errorf("保存 thumb 图失败：%w", err)
 	}
 
@@ -664,4 +781,103 @@ func cropDiagramROIWithDims(archivePath string, bbox []float64, sourceWidth, sou
 		return "", fmt.Errorf("保存裁切 ROI 图失败：%w", err)
 	}
 	return outPath, nil
+}
+
+// CleanupOrphanImages deletes unreferenced image_assets rows (and their on-disk directories)
+// as well as orphaned cropped diagram files under storageDir/crops/.
+func CleanupOrphanImages(conn *sql.DB, storageDir string, candidateAssetIDs []int64, candidateCropPaths []string) int {
+	if conn == nil {
+		return 0
+	}
+	// 1. Collect all still-referenced image_asset IDs from assignment_questions and submissions.
+	referenced := make(map[int64]bool)
+	if qRows, err := conn.Query(`SELECT reference_image_id FROM assignment_questions WHERE reference_image_id IS NOT NULL`); err == nil {
+		for qRows.Next() {
+			var id int64
+			if qRows.Scan(&id) == nil && id > 0 {
+				referenced[id] = true
+			}
+		}
+		qRows.Close()
+	}
+	if sRows, err := conn.Query(`SELECT page_image_ids_json FROM submissions`); err == nil {
+		for sRows.Next() {
+			var raw string
+			if sRows.Scan(&raw) == nil {
+				var ids []int64
+				if json.Unmarshal([]byte(raw), &ids) == nil {
+					for _, id := range ids {
+						if id > 0 {
+							referenced[id] = true
+						}
+					}
+				}
+			}
+		}
+		sRows.Close()
+	}
+
+	removed := 0
+	seenAsset := make(map[int64]bool, len(candidateAssetIDs))
+	for _, assetID := range candidateAssetIDs {
+		if assetID <= 0 || seenAsset[assetID] || referenced[assetID] {
+			continue
+		}
+		seenAsset[assetID] = true
+		asset, err := findImageAssetByID(conn, assetID)
+		if err != nil || asset == nil {
+			continue
+		}
+		if _, err := conn.Exec(`DELETE FROM image_assets WHERE id = ?`, assetID); err != nil {
+			continue
+		}
+		removed++
+		// Remove on-disk files for this asset
+		var assetDir string
+		for _, p := range []string{asset.ArchivePath, asset.OCRPath, asset.PreviewPath, asset.ThumbPath} {
+			if p == "" {
+				continue
+			}
+			full := ResolveStoragePath(storageDir, p)
+			if full != "" {
+				_ = os.Remove(full)
+				if assetDir == "" {
+					assetDir = filepath.Dir(full)
+				}
+			}
+		}
+		if assetDir != "" {
+			_ = os.Remove(assetDir)
+		}
+	}
+
+	// 2. Clean up orphaned crop files not referenced by any submission_question_grades row.
+	if len(candidateCropPaths) > 0 {
+		refCrops := make(map[string]bool)
+		if cRows, err := conn.Query(`SELECT cropped_diagram_path FROM submission_question_grades WHERE cropped_diagram_path IS NOT NULL AND cropped_diagram_path != ''`); err == nil {
+			for cRows.Next() {
+				var p string
+				if cRows.Scan(&p) == nil && p != "" {
+					refCrops[ResolveStoragePath(storageDir, p)] = true
+				}
+			}
+			cRows.Close()
+		}
+		seenCrop := make(map[string]bool, len(candidateCropPaths))
+		for _, cp := range candidateCropPaths {
+			full := ResolveStoragePath(storageDir, cp)
+			if full == "" || seenCrop[full] || refCrops[full] {
+				continue
+			}
+			seenCrop[full] = true
+			// Only remove files inside storageDir/crops/ so we never delete an asset's preview.jpg
+			rel := NormalizeStorageRelPath(storageDir, full)
+			if strings.HasPrefix(rel, "crops/") {
+				if os.Remove(full) == nil {
+					removed++
+				}
+			}
+		}
+	}
+	return removed
 }

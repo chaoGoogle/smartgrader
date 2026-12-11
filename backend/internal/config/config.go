@@ -25,7 +25,8 @@ const (
 	// Uses 127.0.0.1 instead of localhost to avoid Windows IPv6 ::1 vs IPv4 127.0.0.1 mismatch.
 	DefaultLLMAPIBaseURL     = "http://127.0.0.1:1234/v1"
 	DefaultLLMModelName      = ""
-	DefaultLLMTimeoutSeconds = 60.0
+	DefaultLLMTimeoutSeconds = 120.0
+	DefaultLLMMaxTokens      = 2048
 )
 
 // Config holds all runtime settings for the SmartGrader backend.
@@ -46,12 +47,15 @@ type Config struct {
 	LLMAPIKey         string
 	LLMModelName      string
 	LLMTimeoutSeconds float64
+	LLMMaxTokens      int
 
 	ImageArchiveMaxEdge int
 	ImageOCRMaxEdge     int
 	ImagePreviewMaxEdge int
 	ImageThumbMaxEdge   int
-	ImageWebPQuality    int
+
+	// AllowMockOCR enables offline canned OCR fallback ONLY when explicitly set for E2E/unit tests.
+	AllowMockOCR bool
 
 	// MandatoryHumanReviewLocked is always true; human review cannot be bypassed.
 	MandatoryHumanReviewLocked bool
@@ -94,6 +98,13 @@ func Load() *Config {
 	}
 	defaultCORS := "http://localhost:5173,http://127.0.0.1:5173,http://localhost:" + port + ",http://127.0.0.1:" + port
 
+	maxTokens := getEnvInt("LLM_MAX_TOKENS", DefaultLLMMaxTokens)
+	if maxTokens < 256 {
+		maxTokens = 256
+	} else if maxTokens > 32768 {
+		maxTokens = 32768
+	}
+
 	return &Config{
 		Host:               host,
 		Port:               port,
@@ -111,12 +122,13 @@ func Load() *Config {
 		LLMAPIKey:         getEnvString("LLM_API_KEY", ""),
 		LLMModelName:      getEnvString("LLM_MODEL_NAME", DefaultLLMModelName),
 		LLMTimeoutSeconds: getEnvFloat("LLM_TIMEOUT_SECONDS", DefaultLLMTimeoutSeconds),
+		LLMMaxTokens:      maxTokens,
 
 		ImageArchiveMaxEdge: getEnvInt("IMAGE_ARCHIVE_MAX_EDGE", 2560),
 		ImageOCRMaxEdge:     getEnvInt("IMAGE_OCR_MAX_EDGE", 2048),
 		ImagePreviewMaxEdge: getEnvInt("IMAGE_PREVIEW_MAX_EDGE", 1280),
 		ImageThumbMaxEdge:   getEnvInt("IMAGE_THUMB_MAX_EDGE", 320),
-		ImageWebPQuality:    getEnvInt("IMAGE_WEBP_QUALITY", 92),
+		AllowMockOCR:        getEnvBool("SMARTGRADER_ALLOW_MOCK_OCR", false),
 
 		MandatoryHumanReviewLocked: true,
 	}

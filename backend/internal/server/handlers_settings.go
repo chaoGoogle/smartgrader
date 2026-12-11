@@ -18,12 +18,14 @@ import (
 const settingsKeyEngineConfig = "engine_config"
 
 type storedEngineConfig struct {
-	OcrPrompt                 *string `json:"ocr_prompt,omitempty"`
-	AnalyzeRubricPrompt       *string `json:"analyze_rubric_prompt,omitempty"`
-	LLMAPIBaseURL             *string `json:"llm_api_base_url,omitempty"`
-	LLMAPIKey                 *string `json:"llm_api_key,omitempty"`
-	LLMModelName              *string `json:"llm_model_name,omitempty"`
-	ImageLosslessSlimEnabled  *bool   `json:"image_lossless_slim_enabled,omitempty"`
+	OcrPrompt                *string  `json:"ocr_prompt,omitempty"`
+	AnalyzeRubricPrompt      *string  `json:"analyze_rubric_prompt,omitempty"`
+	LLMAPIBaseURL            *string  `json:"llm_api_base_url,omitempty"`
+	LLMAPIKey                *string  `json:"llm_api_key,omitempty"`
+	LLMModelName             *string  `json:"llm_model_name,omitempty"`
+	LLMTimeoutSeconds        *float64 `json:"llm_timeout_seconds,omitempty"`
+	LLMMaxTokens             *int     `json:"llm_max_tokens,omitempty"`
+	ImageLosslessSlimEnabled *bool    `json:"image_lossless_slim_enabled,omitempty"`
 }
 
 func (s *Server) loadRuntimeSettings(includeSecrets bool) model.RuntimeSettings {
@@ -31,6 +33,8 @@ func (s *Server) loadRuntimeSettings(includeSecrets bool) model.RuntimeSettings 
 		LLMAPIBaseURL:              s.cfg.LLMAPIBaseURL,
 		LLMAPIKey:                  s.cfg.LLMAPIKey,
 		LLMModelName:               s.cfg.LLMModelName,
+		LLMTimeoutSeconds:          s.cfg.LLMTimeoutSeconds,
+		LLMMaxTokens:               s.cfg.LLMMaxTokens,
 		ImageLosslessSlimEnabled:   true,
 		MandatoryHumanReviewLocked: true,
 	}
@@ -54,6 +58,12 @@ func (s *Server) loadRuntimeSettings(includeSecrets bool) model.RuntimeSettings 
 			}
 			if saved.LLMModelName != nil {
 				rt.LLMModelName = *saved.LLMModelName
+			}
+			if saved.LLMTimeoutSeconds != nil && *saved.LLMTimeoutSeconds > 0 {
+				rt.LLMTimeoutSeconds = *saved.LLMTimeoutSeconds
+			}
+			if saved.LLMMaxTokens != nil && *saved.LLMMaxTokens > 0 {
+				rt.LLMMaxTokens = *saved.LLMMaxTokens
 			}
 			if saved.ImageLosslessSlimEnabled != nil {
 				rt.ImageLosslessSlimEnabled = *saved.ImageLosslessSlimEnabled
@@ -103,7 +113,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		cur.LLMAPIBaseURL = canonical
 	}
 
-	if req.LLMAPIKey != nil && !security.IsMaskedPlaceholder(*req.LLMAPIKey) {
+	if req.LLMAPIKey != nil && !strings.Contains(*req.LLMAPIKey, "****") {
 		cur.LLMAPIKey = strings.TrimSpace(*req.LLMAPIKey)
 	}
 
@@ -116,6 +126,24 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	if req.LLMModelName != nil {
 		cur.LLMModelName = strings.TrimSpace(*req.LLMModelName)
 	}
+	if req.LLMTimeoutSeconds != nil {
+		t := *req.LLMTimeoutSeconds
+		if t < 10 {
+			t = 10
+		} else if t > 600 {
+			t = 600
+		}
+		cur.LLMTimeoutSeconds = t
+	}
+	if req.LLMMaxTokens != nil {
+		mt := *req.LLMMaxTokens
+		if mt < 256 {
+			mt = 256
+		} else if mt > 32768 {
+			mt = 32768
+		}
+		cur.LLMMaxTokens = mt
+	}
 	if req.ImageLosslessSlimEnabled != nil {
 		cur.ImageLosslessSlimEnabled = *req.ImageLosslessSlimEnabled
 	}
@@ -126,6 +154,8 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		"llm_api_base_url":              cur.LLMAPIBaseURL,
 		"llm_api_key":                   cur.LLMAPIKey,
 		"llm_model_name":                cur.LLMModelName,
+		"llm_timeout_seconds":           cur.LLMTimeoutSeconds,
+		"llm_max_tokens":                cur.LLMMaxTokens,
 		"image_lossless_slim_enabled":   cur.ImageLosslessSlimEnabled,
 		"mandatory_human_review_locked": true,
 	}
@@ -167,7 +197,7 @@ func (s *Server) applyProbeOverrides(r *http.Request, base model.RuntimeSettings
 	if req.LLMAPIBaseURL != nil && strings.TrimSpace(*req.LLMAPIBaseURL) != "" {
 		base.LLMAPIBaseURL = strings.TrimSpace(*req.LLMAPIBaseURL)
 	}
-	if req.LLMAPIKey != nil && !security.IsMaskedPlaceholder(*req.LLMAPIKey) {
+	if req.LLMAPIKey != nil && !strings.Contains(*req.LLMAPIKey, "****") {
 		base.LLMAPIKey = strings.TrimSpace(*req.LLMAPIKey)
 	}
 	if req.LLMModelName != nil {

@@ -174,7 +174,7 @@ export interface SubmissionDetail {
   assignment_id: number;
   student_no: string;
   student_name: string;
-  review_status: 'pending_ocr' | 'ai_draft' | 'teacher_confirmed';
+  review_status: 'pending_ocr' | 'ocr_failed' | 'ai_draft' | 'teacher_confirmed';
   priority_score: number;
   priority_tags: string[];
   ai_draft_total: number;
@@ -190,6 +190,8 @@ export interface RuntimeSettings {
   llm_api_base_url: string;
   llm_api_key: string;
   llm_model_name: string;
+  llm_timeout_seconds?: number;
+  llm_max_tokens?: number;
   image_lossless_slim_enabled: boolean;
   mandatory_human_review_locked: boolean;
   verifier_plugins: Array<{ plugin_id: string; name: string; enabled: boolean }>;
@@ -371,9 +373,11 @@ export interface GradeProgress {
   running: boolean;
   total: number;
   processed: number;
+  succeeded?: number;
   failed: number;
   current_student: string;
   current_question: string;
+  last_error?: string;
 }
 
 export function fetchGradeProgress(
@@ -406,8 +410,10 @@ export function deleteSubmission(submissionId: number): Promise<void> {
   return requestJson(`/api/submissions/${submissionId}`, { method: 'DELETE' });
 }
 
-/** 触发整班作业初评。 */
-export function triggerGrading(assignmentId: number): Promise<{ processed_count: number; summary: AssignmentSummary }> {
+/** 触发整班作业初评（后台异步执行，返回 202 Accepted 与初始进度）。 */
+export function triggerGrading(
+  assignmentId: number,
+): Promise<{ accepted?: boolean; processed_count?: number; progress?: GradeProgress; summary?: AssignmentSummary }> {
   return requestJson(`/api/assignments/${assignmentId}/grade`, { method: 'POST' });
 }
 
@@ -564,23 +570,45 @@ export interface SystemLogsResponse {
 }
 
 /** 测试 OCR 服务接口连通性。 */
-/** 逐题作答页绑定改判：用指定页图重新 OCR 并重判单题分数。 */
-export function regradeGrade(submissionId: number, gradeId: number, pageIndex: number): Promise<SubmissionDetail> {
+/** 逐题作答页绑定改判：用指定页图重判单题分数（默认复用 OCR 缓存，传 force_ocr 可强制重跑 OCR）。 */
+export function regradeGrade(
+  submissionId: number,
+  gradeId: number,
+  pageIndex: number,
+  forceOcr = false,
+): Promise<SubmissionDetail> {
   return requestJson(`/api/submissions/${submissionId}/grades/${gradeId}/regrade`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ page_index: pageIndex }),
+    body: JSON.stringify({ page_index: pageIndex, force_ocr: forceOcr }),
   });
 }
 
-/** 一键 AI 复测：按最新题目要求重判整任务全部提交。 */
-export function regradeAllAssignment(assignmentId: number): Promise<{ regraded_count: number; summary: AssignmentSummary }> {
-  return requestJson(`/api/assignments/${assignmentId}/regrade`, { method: 'POST' });
+/** 一键 AI 复测（全班）：默认仅重判未终审提交并复用 OCR 缓存，后台异步返回 202 Accepted。 */
+export function regradeAllAssignment(
+  assignmentId: number,
+  opts?: { include_confirmed?: boolean; force_ocr?: boolean },
+): Promise<{ accepted?: boolean; regraded_count?: number; progress?: GradeProgress; summary?: AssignmentSummary }> {
+  return requestJson(`/api/assignments/${assignmentId}/regrade`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      include_confirmed: opts?.include_confirmed ?? false,
+      force_ocr: opts?.force_ocr ?? false,
+    }),
+  });
 }
 
-/** 一键 AI 复测（单份）：按最新题目要求重新 OCR 并重判该份全部题目。 */
-export function regradeSubmission(submissionId: number): Promise<SubmissionDetail> {
-  return requestJson(`/api/submissions/${submissionId}/regrade`, { method: 'POST' });
+/** 一键 AI 复测（单份）：按最新题目要求重判该份全部题目（支持 force_ocr 强制重跑 OCR）。 */
+export function regradeSubmission(
+  submissionId: number,
+  opts?: { force_ocr?: boolean },
+): Promise<SubmissionDetail> {
+  return requestJson(`/api/submissions/${submissionId}/regrade`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ force_ocr: opts?.force_ocr ?? false }),
+  });
 }
 
 /**

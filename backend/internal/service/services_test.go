@@ -98,7 +98,10 @@ func TestIngestImageAndDedupAndValidation(t *testing.T) {
 		t.Fatalf("unexpected dims: %dx%d", asset1.Width, asset1.Height)
 	}
 	for _, p := range []string{asset1.ArchivePath, asset1.OCRPath, asset1.PreviewPath, asset1.ThumbPath} {
-		if _, err := os.Stat(p); err != nil {
+		if filepath.IsAbs(p) {
+			t.Fatalf("expected portable relative path in DB, got %s", p)
+		}
+		if _, err := os.Stat(ResolveStoragePath(storageDir, p)); err != nil {
 			t.Fatalf("expected variant file %s to exist: %v", p, err)
 		}
 	}
@@ -142,8 +145,9 @@ func TestIngestImageAndDedupAndValidation(t *testing.T) {
 	}
 
 	// 6. CropDiagramROI (explicit bbox and empty bbox fallback)
+	archiveAbs := ResolveStoragePath(storageDir, asset1.ArchivePath)
 	cropOut := filepath.Join(storageDir, "crops", "test_crop.jpg")
-	gotPath, err := CropDiagramROI(asset1.ArchivePath, []float64{50, 50, 200, 150}, cropOut)
+	gotPath, err := CropDiagramROI(archiveAbs, []float64{50, 50, 200, 150}, cropOut)
 	if err != nil || gotPath != cropOut {
 		t.Fatalf("CropDiagramROI failed: path=%s err=%v", gotPath, err)
 	}
@@ -152,7 +156,7 @@ func TestIngestImageAndDedupAndValidation(t *testing.T) {
 	}
 
 	fallbackCrop := filepath.Join(storageDir, "crops", "fallback.jpg")
-	if _, err := CropDiagramROI(asset1.ArchivePath, nil, fallbackCrop); err != nil {
+	if _, err := CropDiagramROI(archiveAbs, nil, fallbackCrop); err != nil {
 		t.Fatalf("CropDiagramROI fallback failed: %v", err)
 	}
 }
@@ -408,8 +412,9 @@ func TestGradeAssignmentConcurrentlyAndExcelExport(t *testing.T) {
 
 	cfg := config.Load()
 	cfg.StorageDir = storageDir
-	// 不可达端点强制罐头转写，判分结果不依赖本机 LM Studio。
+	// 不可达端点 + 显式开启测试用 AllowMockOCR，判分结果不依赖本机 LM Studio。
 	cfg.LLMAPIBaseURL = "http://127.0.0.1:59999/v1"
+	cfg.AllowMockOCR = true
 
 	graded, err := GradeAssignmentConcurrently(ctx, conn, cfg, storageDir, assignmentID, nil, nil, nil)
 	if err != nil {
@@ -591,11 +596,11 @@ func TestMilestone2GradingPipelineFixesAndMultiPage(t *testing.T) {
 			{ID: "k2", Label: "[目视核线] 控制线", Desc: "连接 M 与 S0~S3", Points: 5, Mode: "human_visual"},
 		},
 	}
-	l3Empty := gradeL3CircuitDrawing(qL3Custom, "", nil, nil, 0, 0, "", 1)
+	l3Empty := gradeL3CircuitDrawing(ctx, nil, nil, qL3Custom, "", nil, nil, 0, 0, "", 1)
 	if l3Empty.Score != 0 {
 		t.Fatalf("L3 with empty OCR must score 0, got %v", l3Empty.Score)
 	}
-	l3Hit := gradeL3CircuitDrawing(qL3Custom, "画出 74181 ALU 芯片与进位连接", nil, nil, 0, 0, "", 1)
+	l3Hit := gradeL3CircuitDrawing(ctx, nil, nil, qL3Custom, "画出 74181 ALU 芯片与进位连接", nil, nil, 0, 0, "", 1)
 	if l3Hit.Score != 5.0 {
 		t.Fatalf("L3 custom ai_precheck expected score 5.0, got %v", l3Hit.Score)
 	}

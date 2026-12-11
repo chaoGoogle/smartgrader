@@ -89,6 +89,15 @@ export async function seedShellSubmissions(
   }
   const gradeRes = await page.request.post(`/api/assignments/${aid}/grade`);
   expect(gradeRes.ok()).toBeTruthy();
+  // 异步 202 Accepted：轮询 /grade-progress 直到后台批改完成
+  for (let i = 0; i < 60; i++) {
+    const pRes = await page.request.get(`/api/assignments/${aid}/grade-progress`);
+    if (pRes.ok()) {
+      const p = (await pRes.json()) as { running?: boolean };
+      if (!p.running) break;
+    }
+    await page.waitForTimeout(150);
+  }
   await page.reload();
   await expect(page.locator('aside')).toBeVisible();
   return aid;

@@ -179,6 +179,17 @@ func Migrate(conn *sql.DB) error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS ix_submission_question_grades_submission_id ON submission_question_grades (submission_id);`,
 		`CREATE INDEX IF NOT EXISTS ix_submission_question_grades_question_id ON submission_question_grades (question_id);`,
+
+		`CREATE TABLE IF NOT EXISTS ocr_cache (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			image_asset_id INTEGER NOT NULL REFERENCES image_assets(id) ON DELETE CASCADE,
+			model_name TEXT NOT NULL DEFAULT '',
+			ocr_prompt_hash TEXT NOT NULL DEFAULT '',
+			response_json TEXT NOT NULL,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			CONSTRAINT uq_ocr_cache_key UNIQUE (image_asset_id, model_name, ocr_prompt_hash)
+		);`,
+		`CREATE INDEX IF NOT EXISTS ix_ocr_cache_asset_id ON ocr_cache (image_asset_id);`,
 	}
 
 	for _, stmt := range stmts {

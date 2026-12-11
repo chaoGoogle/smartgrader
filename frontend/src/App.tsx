@@ -454,7 +454,14 @@ export default function App(): React.ReactElement {
     }
     setBusy(true);
     try {
-      const res = await regradeAllAssignment(activeId);
+      let count = 0;
+      await runAsyncGradeJob(activeId, async () => {
+        const res = await regradeAllAssignment(activeId, { include_confirmed: false, force_ocr: false });
+        if (typeof res?.regraded_count === 'number') count = res.regraded_count;
+        return Boolean(res?.accepted);
+      }, (final) => {
+        if (final && typeof final.succeeded === 'number') count = final.succeeded;
+      });
       const controller = new AbortController();
       inflightAbortRef.current?.abort();
       inflightAbortRef.current = controller;
@@ -468,7 +475,7 @@ export default function App(): React.ReactElement {
       setReviewQueue(q.items);
       setAnalytics(a);
       setAssignments(list);
-      notify(`AI 复测完成 ${res.regraded_count} 份`, 'success');
+      notify(`AI 复测完成 ${count} 份（已终审成绩已自动保护）`, 'success');
     } catch {
       notify('失败', 'error');
     } finally {
@@ -508,7 +515,7 @@ export default function App(): React.ReactElement {
     }
   };
 
-  // 一键 AI 复测（单份）：按最新题目要求重判当前学生的全部题目
+  // 一键 AI 复测（单份）：按最新题目要求重判当前学生的全部题目（OCR 失败的答卷自动强制重跑 OCR）
   const handleRegradeCurrent = async (): Promise<void> => {
     if (!activeId || !currentSub) return;
     if (!aiAvailable) {
@@ -517,7 +524,9 @@ export default function App(): React.ReactElement {
     }
     setBusy(true);
     try {
-      await regradeSubmission(currentSub.id);
+      await regradeSubmission(currentSub.id, {
+        force_ocr: currentSub.review_status === 'ocr_failed',
+      });
       const controller = new AbortController();
       inflightAbortRef.current?.abort();
       inflightAbortRef.current = controller;
@@ -602,30 +611,70 @@ export default function App(): React.ReactElement {
   };
 
   // 批量初评：边跑边轮询后端进度，前端展示进度条（含当前学生/题目）
-  const runGradingWithProgress = useCallback(async (aid: number) => {
-    setGradingProgress({
-      assignment_id: aid,
-      running: true,
-      total: 0,
-      processed: 0,
-      failed: 0,
-      current_student: '',
-      current_question: '',
-    });
-    const timer = window.setInterval(() => {
-      void fetchGradeProgress(aid)
-        .then((p) => setGradingProgress(p))
-        .catch(() => undefined);
-    }, 700);
-    try {
-      await triggerGrading(aid);
-    } finally {
-      window.clearInterval(timer);
-      const final = await fetchGradeProgress(aid).catch(() => null);
-      if (final) setGradingProgress(final);
-      window.setTimeout(() => setGradingProgress(null), 1200);
-    }
-  }, []);
+  const runAsyncGradeJob = useCallback(
+    async (
+      aid: number,
+      trigger: () => Promise<boolean>,
+      onFinish?: (final: GradeProgress | null) => void,
+    ) => {
+      setGradingProgress({
+        assignment_id: aid,
+        running: true,
+        total: 0,
+        processed: 0,
+        failed: 0,
+        current_student: '',
+        current_question: '',
+      });
+      let finalProgress: GradeProgress | null = null;
+      const timer = window.setInterval(() => {
+        void fetchGradeProgress(aid)
+          .then((p) => {
+            finalProgress = p;
+            setGradingProgress(p);
+          })
+          .catch(() => undefined);
+      }, 600);
+      try {
+        const isAsync = await trigger();
+        if (isAsync) {
+          // 轮询直到后台批量批改/复测任务完成（running === false）
+          for (;;) {
+            await new Promise((r) => window.setTimeout(r, 400));
+            const p = await fetchGradeProgress(aid).catch(() => null);
+            if (p) {
+              finalProgress = p;
+              setGradingProgress(p);
+              if (!p.running) break;
+            }
+          }
+          if (finalProgress?.last_error && (finalProgress.succeeded ?? 0) === 0) {
+            throw new Error(finalProgress.last_error);
+          }
+        }
+      } finally {
+        window.clearInterval(timer);
+        const latest = await fetchGradeProgress(aid).catch(() => finalProgress);
+        if (latest) {
+          finalProgress = latest;
+          setGradingProgress(latest);
+        }
+        onFinish?.(finalProgress);
+        window.setTimeout(() => setGradingProgress(null), 1200);
+      }
+    },
+    [],
+  );
+
+  const runGradingWithProgress = useCallback(
+    async (aid: number) => {
+      await runAsyncGradeJob(aid, async () => {
+        const res = await triggerGrading(aid);
+        return Boolean(res?.accepted);
+      });
+    },
+    [runAsyncGradeJob],
+  );
 
   // 单张瘦身上传（单学生 / 批量上传共用）：按全局整数序号推进度并产出瘦身日志条目。
   const uploadFilesWithProgress = async (
@@ -826,6 +875,7 @@ export default function App(): React.ReactElement {
       !currentSub ||
       !activeId ||
       currentSub.review_status === 'pending_ocr' ||
+      currentSub.review_status === 'ocr_failed' ||
       currentSub.question_grades.length === 0
     ) {
       return;
@@ -867,7 +917,7 @@ export default function App(): React.ReactElement {
     }
   }, [activeId, checklistEdits, currentSub, scoreEdits, teacherComment]);
 
-  const handleSaveSettings = async (newLlmKey: string): Promise<boolean> => {
+  const handleSaveSettings = async (newLlmKey: string, clearLlmKey = false): Promise<boolean> => {
     if (!runtimeSettings) return false;
     setBusy(true);
     try {
@@ -875,10 +925,16 @@ export default function App(): React.ReactElement {
         ocr_prompt: runtimeSettings.ocr_prompt,
         analyze_rubric_prompt: runtimeSettings.analyze_rubric_prompt ?? '',
         llm_api_base_url: runtimeSettings.llm_api_base_url,
-        llm_api_key: newLlmKey.trim() ? newLlmKey : '',
         llm_model_name: runtimeSettings.llm_model_name,
+        llm_timeout_seconds: runtimeSettings.llm_timeout_seconds ?? 120,
+        llm_max_tokens: runtimeSettings.llm_max_tokens ?? 2048,
         image_lossless_slim_enabled: runtimeSettings.image_lossless_slim_enabled,
       };
+      if (clearLlmKey) {
+        payload.llm_api_key = '';
+      } else if (newLlmKey.trim()) {
+        payload.llm_api_key = newLlmKey.trim();
+      }
       const saved = await saveSettings(payload);
       setRuntimeSettings(saved);
       notify('成功', 'success');

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -110,7 +111,10 @@ func (s *Server) handleUploadImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	asset, dedup, err := service.IngestImage(s.db, user.ID, s.storageDir, rawBytes, header.Filename, s.cfg.MaxUploadBytes())
+	asset, dedup, err := service.IngestImageWithOptions(
+		s.db, user.ID, s.storageDir, rawBytes, header.Filename, s.cfg.MaxUploadBytes(),
+		service.ImageIngestOptionsFromConfig(s.cfg),
+	)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -185,7 +189,8 @@ func (s *Server) handleServeImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	safePath, err := security.AssertSafeStoragePath(targetPath, s.storageDir)
+	resolvedPath := service.ResolveStoragePath(s.storageDir, targetPath)
+	safePath, err := security.AssertSafeStoragePath(resolvedPath, s.storageDir)
 	if err != nil {
 		writeError(w, http.StatusForbidden, err.Error())
 		return
@@ -246,7 +251,8 @@ func (s *Server) handleServeCroppedDiagram(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	safePath, err := security.AssertSafeStoragePath(croppedPath.String, s.storageDir)
+	resolvedCrop := service.ResolveStoragePath(s.storageDir, croppedPath.String)
+	safePath, err := security.AssertSafeStoragePath(resolvedCrop, s.storageDir)
 	if err != nil {
 		writeError(w, http.StatusForbidden, err.Error())
 		return
@@ -328,6 +334,8 @@ func (s *Server) handleUpsertSubmission(w http.ResponseWriter, r *http.Request) 
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var oldAssetIDs []int64
+	var oldCropPaths []string
 	var subID int64
 	err = tx.QueryRow(
 		`SELECT id FROM submissions WHERE assignment_id = ? AND student_no = ?`,
@@ -352,6 +360,19 @@ func (s *Server) handleUpsertSubmission(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, "查询已有提交失败")
 		return
 	} else {
+		var oldPagesRaw string
+		if tx.QueryRow(`SELECT page_image_ids_json FROM submissions WHERE id = ?`, subID).Scan(&oldPagesRaw) == nil {
+			_ = json.Unmarshal([]byte(oldPagesRaw), &oldAssetIDs)
+		}
+		if cRows, cErr := tx.Query(`SELECT cropped_diagram_path FROM submission_question_grades WHERE submission_id = ? AND cropped_diagram_path IS NOT NULL AND cropped_diagram_path != ''`, subID); cErr == nil {
+			for cRows.Next() {
+				var cp string
+				if cRows.Scan(&cp) == nil && cp != "" {
+					oldCropPaths = append(oldCropPaths, cp)
+				}
+			}
+			_ = cRows.Close()
+		}
 		_, err := tx.Exec(
 			`UPDATE submissions
 			    SET student_name = ?, page_image_ids_json = ?,
@@ -373,6 +394,9 @@ func (s *Server) handleUpsertSubmission(w http.ResponseWriter, r *http.Request) 
 	if err := tx.Commit(); err != nil {
 		writeError(w, http.StatusInternalServerError, "提交事务失败")
 		return
+	}
+	if len(oldAssetIDs) > 0 || len(oldCropPaths) > 0 {
+		service.CleanupOrphanImages(s.db, s.storageDir, oldAssetIDs, oldCropPaths)
 	}
 
 	detail, err := s.buildSubmissionDetail(subID)
@@ -396,10 +420,27 @@ func (s *Server) handleDeleteSubmission(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	var candidateAssetIDs []int64
+	var candidateCropPaths []string
+	var pagesRaw string
+	if s.db.QueryRow(`SELECT page_image_ids_json FROM submissions WHERE id = ?`, subID).Scan(&pagesRaw) == nil {
+		_ = json.Unmarshal([]byte(pagesRaw), &candidateAssetIDs)
+	}
+	if cRows, cErr := s.db.Query(`SELECT cropped_diagram_path FROM submission_question_grades WHERE submission_id = ? AND cropped_diagram_path IS NOT NULL AND cropped_diagram_path != ''`, subID); cErr == nil {
+		for cRows.Next() {
+			var cp string
+			if cRows.Scan(&cp) == nil && cp != "" {
+				candidateCropPaths = append(candidateCropPaths, cp)
+			}
+		}
+		_ = cRows.Close()
+	}
+
 	if _, err := s.db.Exec(`DELETE FROM submissions WHERE id = ?`, subID); err != nil {
 		writeError(w, http.StatusInternalServerError, "删除学生提交失败")
 		return
 	}
+	service.CleanupOrphanImages(s.db, s.storageDir, candidateAssetIDs, candidateCropPaths)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"deleted_id": subID,
@@ -417,34 +458,57 @@ func (s *Server) handleGradeAssignment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, msg)
 		return
 	}
-	if service.IsGrading(assignmentID) {
+	// 原子检查并占位进度锁，消除 TOCTOU 竞态
+	if !service.TryStartGradeProgress(assignmentID, 0) {
 		writeError(w, http.StatusConflict, "该任务正在批量初评中，请稍候查看进度")
 		return
 	}
 
 	rt := s.loadRuntimeSettings(true)
-	processed, err := service.GradeAssignmentConcurrently(
-		r.Context(), s.db, s.cfg, s.storageDir, assignmentID, &rt, nil, nil,
-	)
-	if err != nil {
-		var ocrErr *service.OCRError
-		if errors.As(err, &ocrErr) && ocrErr.HTTPStatus >= 400 && ocrErr.HTTPStatus < 600 {
-			writeError(w, ocrErr.HTTPStatus, ocrErr.Message)
+	if r.URL.Query().Get("sync") == "true" {
+		processed, err := service.GradeAssignmentWithLockHeld(
+			r.Context(), s.db, s.cfg, s.storageDir, assignmentID, &rt, nil, nil,
+		)
+		if err != nil {
+			var ocrErr *service.OCRError
+			if errors.As(err, &ocrErr) && ocrErr.HTTPStatus >= 400 && ocrErr.HTTPStatus < 600 {
+				writeError(w, ocrErr.HTTPStatus, ocrErr.Message)
+				return
+			}
+			writeError(w, http.StatusBadGateway, err.Error())
 			return
 		}
-		writeError(w, http.StatusBadGateway, err.Error())
+		sum, err := s.buildAssignmentSummary(assignmentID)
+		if err != nil || sum == nil {
+			writeError(w, http.StatusInternalServerError, "读取作业摘要失败")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"processed_count": processed,
+			"summary":         sum,
+		})
 		return
 	}
 
-	sum, err := s.buildAssignmentSummary(assignmentID)
-	if err != nil || sum == nil {
-		writeError(w, http.StatusInternalServerError, "读取作业摘要失败")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"processed_count": processed,
-		"summary":         sum,
+	// 默认后台异步执行，立即返回 202 Accepted，前端通过 /grade-progress 轮询实时进度与结果
+	go func(rtCopy model.RuntimeSettings) {
+		if _, err := service.GradeAssignmentWithLockHeld(
+			context.Background(), s.db, s.cfg, s.storageDir, assignmentID, &rtCopy, nil, nil,
+		); err != nil {
+			service.SetGradeError(assignmentID, err.Error())
+		}
+	}(rt)
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"accepted":      true,
+		"assignment_id": assignmentID,
+		"progress":      service.GetGradeProgress(assignmentID),
 	})
+}
+
+type regradeAllRequest struct {
+	IncludeConfirmed bool `json:"include_confirmed"`
+	ForceOCR         bool `json:"force_ocr"`
 }
 
 type regradeAllResponse struct {
@@ -463,31 +527,65 @@ func (s *Server) handleRegradeAll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, msg)
 		return
 	}
-	if service.IsGrading(assignmentID) {
-		writeError(w, http.StatusConflict, "该任务正在批量初评中，请稍候查看进度")
+
+	var req regradeAllRequest
+	if r.Body != nil {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if err := json.Unmarshal(raw, &req); err != nil {
+				writeError(w, http.StatusBadRequest, "请求参数解析失败")
+				return
+			}
+		}
+	}
+
+	// 原子占位进度锁，防止全班复测与初评并发冲突
+	if !service.TryStartGradeProgress(assignmentID, 0) {
+		writeError(w, http.StatusConflict, "该任务正在批量初评或复测中，请稍候查看进度")
 		return
 	}
 
+	opts := service.RegradeOptions{
+		IncludeConfirmed: req.IncludeConfirmed,
+		ForceOCR:         req.ForceOCR,
+	}
 	rt := s.loadRuntimeSettings(true)
-	regraded, err := service.RegradeAllAssignments(
-		r.Context(), s.db, s.cfg, s.storageDir, assignmentID, &rt,
-	)
-	if err != nil {
-		var ocrErr *service.OCRError
-		if errors.As(err, &ocrErr) && ocrErr.HTTPStatus >= 400 && ocrErr.HTTPStatus < 600 {
-			writeError(w, ocrErr.HTTPStatus, ocrErr.Message)
+
+	if r.URL.Query().Get("sync") == "true" {
+		regraded, err := service.RegradeAllAssignmentsWithLockHeld(
+			r.Context(), s.db, s.cfg, s.storageDir, assignmentID, &rt, opts,
+		)
+		if err != nil {
+			var ocrErr *service.OCRError
+			if errors.As(err, &ocrErr) && ocrErr.HTTPStatus >= 400 && ocrErr.HTTPStatus < 600 {
+				writeError(w, ocrErr.HTTPStatus, ocrErr.Message)
+				return
+			}
+			writeError(w, http.StatusBadGateway, err.Error())
 			return
 		}
-		writeError(w, http.StatusBadGateway, err.Error())
+		sum, err := s.buildAssignmentSummary(assignmentID)
+		if err != nil || sum == nil {
+			writeError(w, http.StatusInternalServerError, "读取作业摘要失败")
+			return
+		}
+		writeJSON(w, http.StatusOK, regradeAllResponse{RegradedCount: regraded, Summary: sum})
 		return
 	}
 
-	sum, err := s.buildAssignmentSummary(assignmentID)
-	if err != nil || sum == nil {
-		writeError(w, http.StatusInternalServerError, "读取作业摘要失败")
-		return
-	}
-	writeJSON(w, http.StatusOK, regradeAllResponse{RegradedCount: regraded, Summary: sum})
+	go func(rtCopy model.RuntimeSettings, o service.RegradeOptions) {
+		if _, err := service.RegradeAllAssignmentsWithLockHeld(
+			context.Background(), s.db, s.cfg, s.storageDir, assignmentID, &rtCopy, o,
+		); err != nil {
+			service.SetGradeError(assignmentID, err.Error())
+		}
+	}(rt, opts)
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"accepted":      true,
+		"assignment_id": assignmentID,
+		"progress":      service.GetGradeProgress(assignmentID),
+	})
 }
 
 func (s *Server) handleGradeProgress(w http.ResponseWriter, r *http.Request) {
@@ -522,8 +620,25 @@ func (s *Server) handleReviewQueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rows, err := s.db.Query(
-		`SELECT id FROM submissions
+	items, err := s.listSubmissionDetailsByAssignment(assignmentID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询复核队列失败")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"summary": sum,
+		"items":   items,
+	})
+}
+
+// listSubmissionDetailsByAssignment 使用 2 条批量 SQL 预加载整任务的全部提交及分题明细，彻底消除 N+1 查询。
+func (s *Server) listSubmissionDetailsByAssignment(assignmentID int64) ([]SubmissionDetail, error) {
+	subRows, err := s.db.Query(
+		`SELECT id, assignment_id, student_no, student_name, page_image_ids_json,
+		        review_status, priority_score, priority_tags_json, ai_draft_total,
+		        final_total, teacher_comment
+		   FROM submissions
 		  WHERE assignment_id = ?
 		  ORDER BY CASE WHEN review_status = 'teacher_confirmed' THEN 1 ELSE 0 END ASC,
 		           priority_score DESC,
@@ -531,30 +646,122 @@ func (s *Server) handleReviewQueue(w http.ResponseWriter, r *http.Request) {
 		assignmentID,
 	)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "查询复核队列失败")
-		return
+		return nil, err
 	}
-	var subIDs []int64
-	for rows.Next() {
-		var id int64
-		if rows.Scan(&id) == nil {
-			subIDs = append(subIDs, id)
+	items := make([]SubmissionDetail, 0)
+	idxBySubID := make(map[int64]int)
+	for subRows.Next() {
+		var d SubmissionDetail
+		var pagesRaw, tagsRaw string
+		var finalTotal sql.NullFloat64
+		if scanErr := subRows.Scan(
+			&d.ID, &d.AssignmentID, &d.StudentNo, &d.StudentName, &pagesRaw,
+			&d.ReviewStatus, &d.PriorityScore, &tagsRaw, &d.AIDraftTotal,
+			&finalTotal, &d.TeacherComment,
+		); scanErr != nil {
+			_ = subRows.Close()
+			return nil, scanErr
 		}
-	}
-	_ = rows.Close()
-
-	items := make([]SubmissionDetail, 0, len(subIDs))
-	for _, id := range subIDs {
-		d, err := s.buildSubmissionDetail(id)
-		if err == nil && d != nil {
-			items = append(items, *d)
+		d.AIDraftTotal = round1(d.AIDraftTotal)
+		if finalTotal.Valid {
+			v := round1(finalTotal.Float64)
+			d.FinalTotal = &v
 		}
+		var pageIDs []int64
+		_ = json.Unmarshal([]byte(pagesRaw), &pageIDs)
+		d.Pages = make([]PageRef, 0, len(pageIDs))
+		for _, pid := range pageIDs {
+			d.Pages = append(d.Pages, PageRef{
+				AssetID:    pid,
+				PreviewURL: fmt.Sprintf("/api/images/%d/preview", pid),
+				ArchiveURL: fmt.Sprintf("/api/images/%d/archive", pid),
+				ThumbURL:   fmt.Sprintf("/api/images/%d/thumb", pid),
+			})
+		}
+		d.PriorityTags = []string{}
+		_ = json.Unmarshal([]byte(tagsRaw), &d.PriorityTags)
+		d.QuestionGrades = make([]SubmissionQuestionGradeItem, 0)
+		idxBySubID[d.ID] = len(items)
+		items = append(items, d)
+	}
+	if err := subRows.Err(); err != nil {
+		_ = subRows.Close()
+		return nil, err
+	}
+	_ = subRows.Close()
+
+	if len(items) == 0 {
+		return items, nil
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"summary": sum,
-		"items":   items,
-	})
+	gRows, err := s.db.Query(
+		`SELECT g.submission_id, g.id, g.question_id, q.question_no, q.title, q.capability_tier,
+		        q.max_score, q.reference_image_id, g.extracted_content_json,
+		        g.verifier_diff_json, g.checklist_state_json, g.cropped_diagram_path,
+		        g.ai_draft_score, g.final_score, g.needs_attention,
+		        g.attention_reason, g.feedback, g.teacher_adjusted, g.question_page_index
+		   FROM submission_question_grades g
+		   JOIN submissions sub ON sub.id = g.submission_id
+		   JOIN assignment_questions q ON q.id = g.question_id
+		  WHERE sub.assignment_id = ?
+		  ORDER BY q.order_index ASC, q.id ASC`,
+		assignmentID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer gRows.Close()
+
+	for gRows.Next() {
+		var subID int64
+		var g SubmissionQuestionGradeItem
+		var refID sql.NullInt64
+		var extractedRaw, diffRaw, checklistRaw string
+		var croppedPath sql.NullString
+		var finalScore sql.NullFloat64
+		var needsAttnInt, adjustedInt int
+		var pageIdx sql.NullInt64
+		if scanErr := gRows.Scan(
+			&subID, &g.ID, &g.QuestionID, &g.QuestionNo, &g.QuestionTitle, &g.CapabilityTier,
+			&g.MaxScore, &refID, &extractedRaw, &diffRaw, &checklistRaw, &croppedPath,
+			&g.AIDraftScore, &finalScore, &needsAttnInt,
+			&g.AttentionReason, &g.Feedback, &adjustedInt, &pageIdx,
+		); scanErr != nil {
+			return nil, scanErr
+		}
+		idx, ok := idxBySubID[subID]
+		if !ok {
+			continue
+		}
+		if refID.Valid {
+			u := fmt.Sprintf("/api/images/%d/preview", refID.Int64)
+			g.ReferenceImageURL = &u
+		}
+		g.ExtractedContentJSON = map[string]any{}
+		_ = json.Unmarshal([]byte(extractedRaw), &g.ExtractedContentJSON)
+		g.VerifierDiffJSON = map[string]any{}
+		_ = json.Unmarshal([]byte(diffRaw), &g.VerifierDiffJSON)
+		g.ChecklistStateJSON = []model.ChecklistItem{}
+		_ = json.Unmarshal([]byte(checklistRaw), &g.ChecklistStateJSON)
+		if croppedPath.Valid && strings.TrimSpace(croppedPath.String) != "" {
+			u := fmt.Sprintf("/api/grades/%d/cropped-diagram", g.ID)
+			g.CroppedDiagramURL = &u
+		}
+		g.AIDraftScore = round1(g.AIDraftScore)
+		if finalScore.Valid {
+			g.FinalScore = round1(finalScore.Float64)
+		} else {
+			g.FinalScore = g.AIDraftScore
+		}
+		g.NeedsAttention = needsAttnInt != 0
+		g.TeacherAdjusted = adjustedInt != 0
+		if pageIdx.Valid {
+			v := int(pageIdx.Int64)
+			g.QuestionPageIndex = &v
+		}
+		items[idx].QuestionGrades = append(items[idx].QuestionGrades, g)
+	}
+	return items, gRows.Err()
 }
 
 type confirmQuestionScore struct {
@@ -747,7 +954,8 @@ func (s *Server) handleConfirmSubmission(w http.ResponseWriter, r *http.Request)
 }
 
 type regradeGradeRequest struct {
-	PageIndex int `json:"page_index"`
+	PageIndex int  `json:"page_index"`
+	ForceOCR  bool `json:"force_ocr"`
 }
 
 func (s *Server) handleRegradeGrade(w http.ResponseWriter, r *http.Request) {
@@ -793,7 +1001,7 @@ func (s *Server) handleRegradeGrade(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rt := s.loadRuntimeSettings(true)
-	if err := service.RegradeGradePage(r.Context(), s.db, s.cfg, s.storageDir, sub, gid, req.PageIndex, &rt); err != nil {
+	if err := service.RegradeGradePageWithOptions(r.Context(), s.db, s.cfg, s.storageDir, sub, gid, req.PageIndex, &rt, req.ForceOCR); err != nil {
 		writeError(w, http.StatusInternalServerError, "改判失败："+err.Error())
 		return
 	}
@@ -822,8 +1030,17 @@ func (s *Server) handleRegradeSubmission(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusConflict, "该任务正在批量初评中，请稍候查看进度")
 		return
 	}
+	var req struct {
+		ForceOCR bool `json:"force_ocr"`
+	}
+	if r.Body != nil {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			_ = json.Unmarshal(raw, &req)
+		}
+	}
 	rt := s.loadRuntimeSettings(true)
-	if err := service.RegradeSubmission(r.Context(), s.db, s.cfg, s.storageDir, subID, &rt); err != nil {
+	if err := service.RegradeSubmissionWithOptions(r.Context(), s.db, s.cfg, s.storageDir, subID, &rt, req.ForceOCR); err != nil {
 		var ocrErr *service.OCRError
 		if errors.As(err, &ocrErr) && ocrErr.HTTPStatus >= 400 && ocrErr.HTTPStatus < 600 {
 			writeError(w, ocrErr.HTTPStatus, ocrErr.Message)

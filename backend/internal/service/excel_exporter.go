@@ -3,9 +3,11 @@ package service
 import (
 	"bytes"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/xuri/excelize/v2"
 
@@ -20,12 +22,12 @@ var ErrReviewGateLocked = errors.New("存在未完成人工终审确认的答卷
 // When official is true, every submission must be in status teacher_confirmed (and at least 1 submission must exist),
 // otherwise ErrReviewGateLocked is returned.
 func ExportAssignmentExcel(conn *sql.DB, assignmentID int64, official bool) ([]byte, string, error) {
-	var title, courseName string
+	var title, courseName, rosterRaw string
 	var totalScore float64
 	err := conn.QueryRow(
-		`SELECT title, course_name, total_score FROM assignments WHERE id = ?`,
+		`SELECT title, course_name, total_score, roster_json FROM assignments WHERE id = ?`,
 		assignmentID,
-	).Scan(&title, &courseName, &totalScore)
+	).Scan(&title, &courseName, &totalScore, &rosterRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, "", fmt.Errorf("作业任务 %d 不存在", assignmentID)
 	}
@@ -41,6 +43,20 @@ func ExportAssignmentExcel(conn *sql.DB, assignmentID int64, official bool) ([]b
 	subs, err := loadAllSubmissions(conn, assignmentID)
 	if err != nil {
 		return nil, "", err
+	}
+
+	var roster []model.RosterEntry
+	_ = json.Unmarshal([]byte(rosterRaw), &roster)
+	submittedNo := make(map[string]bool, len(subs))
+	for _, s := range subs {
+		submittedNo[strings.TrimSpace(s.StudentNo)] = true
+	}
+	missingRoster := make([]model.RosterEntry, 0)
+	for _, r := range roster {
+		sno := strings.TrimSpace(r.StudentNo)
+		if sno != "" && !submittedNo[sno] {
+			missingRoster = append(missingRoster, r)
+		}
 	}
 
 	unconfirmed := 0
@@ -93,7 +109,11 @@ func ExportAssignmentExcel(conn *sql.DB, assignmentID int64, official bool) ([]b
 	if !official {
 		titlePrefix = "【草案预览 - 尚未完成全量人工终审】"
 	}
-	banner := security.SanitizeExcelCell(fmt.Sprintf("%s %s（%s）", titlePrefix, title, courseName))
+	missingNote := ""
+	if len(missingRoster) > 0 {
+		missingNote = fmt.Sprintf("（实交 %d / 应交 %d，缺交 %d 人）", len(subs), len(subs)+len(missingRoster), len(missingRoster))
+	}
+	banner := security.SanitizeExcelCell(fmt.Sprintf("%s %s（%s）%s", titlePrefix, title, courseName, missingNote))
 	_ = f.SetCellValue(summarySheet, "A1", banner)
 
 	headers := make([]string, 0, len(questions)+6)
@@ -148,11 +168,62 @@ func ExportAssignmentExcel(conn *sql.DB, assignmentID int64, official bool) ([]b
 			setSummaryCell("待终审")
 		}
 		statusLabel := "待人工复核(草案)"
-		if sub.ReviewStatus == model.StatusTeacherConfirmed {
+		switch sub.ReviewStatus {
+		case model.StatusTeacherConfirmed:
 			statusLabel = "已人工终审"
+		case model.StatusPendingOCR:
+			statusLabel = "待批改(未OCR)"
+		case model.StatusOCRFailed:
+			statusLabel = "OCR识别失败"
 		}
 		setSummaryCell(statusLabel)
 		setSummaryCell(security.SanitizeExcelCell(sub.TeacherComment))
+	}
+
+	// 追加缺交学生行，避免大班漏交在成绩总表中隐形
+	for mIdx, mr := range missingRoster {
+		rowNum := 4 + len(subs) + mIdx
+		col := 1
+		setMissingCell := func(val any) {
+			cell, _ := excelize.CoordinatesToCellName(col, rowNum)
+			_ = f.SetCellValue(summarySheet, cell, val)
+			col++
+		}
+		setMissingCell(security.SanitizeExcelCell(mr.StudentNo))
+		setMissingCell(security.SanitizeExcelCell(mr.StudentName))
+		for range questions {
+			setMissingCell("缺交")
+		}
+		setMissingCell("缺交")
+		setMissingCell("缺交")
+		setMissingCell("未提交(缺交)")
+		setMissingCell(security.SanitizeExcelCell(mr.Note))
+	}
+
+	// 若存在缺交学生，额外生成独立的「缺交名单」Sheet 便于教师快速催交核对
+	if len(missingRoster) > 0 {
+		const missingSheet = "缺交名单"
+		if _, err := f.NewSheet(missingSheet); err == nil {
+			missingHeaders := []string{"学号", "姓名", "状态", "备注"}
+			for colIdx, h := range missingHeaders {
+				cell, _ := excelize.CoordinatesToCellName(colIdx+1, 1)
+				_ = f.SetCellValue(missingSheet, cell, security.SanitizeExcelCell(h))
+				_ = f.SetCellStyle(missingSheet, cell, cell, headerStyle)
+			}
+			for mIdx, mr := range missingRoster {
+				rowNum := 2 + mIdx
+				vals := []any{
+					security.SanitizeExcelCell(mr.StudentNo),
+					security.SanitizeExcelCell(mr.StudentName),
+					"未提交(缺交)",
+					security.SanitizeExcelCell(mr.Note),
+				}
+				for cIdx, v := range vals {
+					cell, _ := excelize.CoordinatesToCellName(cIdx+1, rowNum)
+					_ = f.SetCellValue(missingSheet, cell, v)
+				}
+			}
+		}
 	}
 
 	// Sheet 2: 分题明细

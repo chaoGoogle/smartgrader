@@ -23,6 +23,7 @@ func ValidCapabilityTier(s string) bool {
 // ReviewStatus constants enforcing mandatory human review before official publication.
 const (
 	StatusPendingOCR       = "pending_ocr"
+	StatusOCRFailed        = "ocr_failed"
 	StatusAIDraft          = "ai_draft"
 	StatusTeacherConfirmed = "teacher_confirmed"
 )
@@ -30,7 +31,7 @@ const (
 // ValidReviewStatus reports whether s is a valid submission review status.
 func ValidReviewStatus(s string) bool {
 	switch s {
-	case StatusPendingOCR, StatusAIDraft, StatusTeacherConfirmed:
+	case StatusPendingOCR, StatusOCRFailed, StatusAIDraft, StatusTeacherConfirmed:
 		return true
 	default:
 		return false
@@ -170,6 +171,8 @@ type RuntimeSettings struct {
 	LLMAPIBaseURL              string               `json:"llm_api_base_url"`
 	LLMAPIKey                  string               `json:"llm_api_key"`
 	LLMModelName               string               `json:"llm_model_name"`
+	LLMTimeoutSeconds          float64              `json:"llm_timeout_seconds"`
+	LLMMaxTokens               int                  `json:"llm_max_tokens"`
 	ImageLosslessSlimEnabled   bool                 `json:"image_lossless_slim_enabled"`
 	MandatoryHumanReviewLocked bool                 `json:"mandatory_human_review_locked"`
 	VerifierPlugins            []VerifierPluginMeta `json:"verifier_plugins"`

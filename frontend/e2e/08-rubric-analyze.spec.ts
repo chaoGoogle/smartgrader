@@ -9,6 +9,14 @@ import { createDemoAssignment, registerAndEnter } from './helpers';
  * 只断言清单已回填（计数非空）与说明提示条（indigo 段落）出现。
  */
 test('题目与标准:一键 AI 分析采分点回填清单', async ({ page }) => {
+  // 离线 E2E 后端无真实 LM Studio：放行连通性状态以测试「AI 分析采分点」按钮及降级兜底完整链路
+  await page.route('**/api/settings/ai-status', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ ok: true, endpoint: 'http://127.0.0.1:65535/v1/models', detail: 'e2e' }),
+    });
+  });
   await page.goto('/');
   await registerAndEnter(page, 'rubric');
   await createDemoAssignment(page);

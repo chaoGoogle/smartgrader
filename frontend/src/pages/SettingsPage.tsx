@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Alert, Card, Input, Select, Tag } from 'antd';
+import { Alert, Card, Input, InputNumber, Select, Tag } from 'antd';
 import type { ConnectionProbe, ProbeOverridePayload, RuntimeSettings, TeacherProfile } from '../api/client';
 import { GlassButton } from '../components/liquid-glass';
 import { Switch } from '../components/liquid-glass/controls/Switch';
@@ -9,7 +9,7 @@ interface SettingsPageProps {
   currentUser: TeacherProfile;
   busy: boolean;
   onChangeSettings: (next: RuntimeSettings) => void;
-  onSaveSettings: (newLlmKey: string) => Promise<boolean>;
+  onSaveSettings: (newLlmKey: string, clearLlmKey?: boolean) => Promise<boolean>;
   onTestOcr: (override?: ProbeOverridePayload) => Promise<ConnectionProbe | null>;
   onTestLlm: (override?: ProbeOverridePayload) => Promise<ConnectionProbe | null>;
   onOpenLogs?: () => void;
@@ -32,6 +32,7 @@ export function SettingsPage({
   onPreviewStartupAnim,
 }: SettingsPageProps): React.ReactElement {
   const [newLlmKey, setNewLlmKey] = useState('');
+  const [clearLlmKey, setClearLlmKey] = useState(false);
   // 连通性探测只锁当前按钮，不动全局 busy，避免整页表单禁用/恢复造成的闪烁。
   const [testing, setTesting] = useState<'ocr' | 'llm' | null>(null);
   // 探测成功后后端会返回已加载模型列表，供「模型名称」下拉选择。
@@ -91,9 +92,10 @@ export function SettingsPage({
 
   const handleSave = async () => {
     if (!isAdmin) return;
-    const ok = await onSaveSettings(newLlmKey);
+    const ok = await onSaveSettings(newLlmKey, clearLlmKey);
     if (ok) {
       setNewLlmKey('');
+      setClearLlmKey(false);
     }
   };
 
@@ -269,21 +271,89 @@ export function SettingsPage({
             </div>
 
             <div>
-              <label htmlFor="llm-api-key" className="mb-1 block text-sm font-medium text-slate-700">
-                API Key
-              </label>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label htmlFor="llm-api-key" className="block text-sm font-medium text-slate-700">
+                  API Key
+                </label>
+                {runtimeSettings.llm_api_key && !clearLlmKey && (
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => {
+                      setNewLlmKey('');
+                      setClearLlmKey(true);
+                    }}
+                    className="text-xs font-medium text-rose-600 hover:text-rose-700 disabled:opacity-50"
+                  >
+                    清空已保存 Key
+                  </button>
+                )}
+                {clearLlmKey && (
+                  <span className="text-xs font-medium text-amber-700">
+                    保存后将清空 Key（切回本地免密服务）
+                  </span>
+                )}
+              </div>
               <Input.Password
                 id="llm-api-key"
                 disabled={disabled}
                 value={newLlmKey}
-                onChange={(e) => setNewLlmKey(e.target.value)}
+                onChange={(e) => {
+                  setNewLlmKey(e.target.value);
+                  if (e.target.value.trim()) setClearLlmKey(false);
+                }}
                 placeholder={
-                  runtimeSettings.llm_api_key
-                    ? `已配置（${runtimeSettings.llm_api_key}），留空保持不变`
-                    : '请输入 API Key'
+                  clearLlmKey
+                    ? '已标记清空，点击「保存配置」生效'
+                    : runtimeSettings.llm_api_key
+                      ? `已配置（${runtimeSettings.llm_api_key}），留空保持不变`
+                      : '请输入 API Key（本地免密服务可留空）'
                 }
                 className="font-mono"
               />
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="llm-timeout-seconds" className="mb-1 block text-sm font-medium text-slate-700">
+                  请求超时（秒）
+                </label>
+                <InputNumber
+                  id="llm-timeout-seconds"
+                  disabled={disabled}
+                  min={10}
+                  max={600}
+                  step={10}
+                  className="w-full font-mono"
+                  value={runtimeSettings.llm_timeout_seconds ?? 120}
+                  onChange={(v) =>
+                    onChangeSettings({
+                      ...runtimeSettings,
+                      llm_timeout_seconds: typeof v === 'number' && Number.isFinite(v) ? v : 120,
+                    })
+                  }
+                />
+              </div>
+              <div>
+                <label htmlFor="llm-max-tokens" className="mb-1 block text-sm font-medium text-slate-700">
+                  最大生成 Token（max_tokens）
+                </label>
+                <InputNumber
+                  id="llm-max-tokens"
+                  disabled={disabled}
+                  min={256}
+                  max={32768}
+                  step={256}
+                  className="w-full font-mono"
+                  value={runtimeSettings.llm_max_tokens ?? 2048}
+                  onChange={(v) =>
+                    onChangeSettings({
+                      ...runtimeSettings,
+                      llm_max_tokens: typeof v === 'number' && Number.isFinite(v) ? v : 2048,
+                    })
+                  }
+                />
+              </div>
             </div>
 
             <div>

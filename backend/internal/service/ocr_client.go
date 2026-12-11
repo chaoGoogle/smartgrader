@@ -3,13 +3,18 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,6 +22,106 @@ import (
 	"smartgrader/backend/internal/applog"
 	"smartgrader/backend/internal/config"
 )
+
+const modelProbeCacheTTL = 30 * time.Second
+
+type modelProbeCacheEntry struct {
+	modelID   string
+	expiresAt time.Time
+}
+
+var (
+	modelProbeMu    sync.RWMutex
+	modelProbeCache = map[string]modelProbeCacheEntry{}
+	reThinkBlock    = regexp.MustCompile(`(?is)<think>.*?</think>`)
+)
+
+func getCachedModelProbe(modelsURL string) (string, bool) {
+	modelProbeMu.RLock()
+	entry, ok := modelProbeCache[modelsURL]
+	modelProbeMu.RUnlock()
+	if !ok || time.Now().After(entry.expiresAt) {
+		return "", false
+	}
+	return entry.modelID, true
+}
+
+func setCachedModelProbe(modelsURL, modelID string) {
+	if strings.TrimSpace(modelID) == "" {
+		return
+	}
+	modelProbeMu.Lock()
+	modelProbeCache[modelsURL] = modelProbeCacheEntry{
+		modelID:   modelID,
+		expiresAt: time.Now().Add(modelProbeCacheTTL),
+	}
+	modelProbeMu.Unlock()
+}
+
+// stripThinkBlocks removes reasoning <think>...</think> blocks emitted by thinking models
+// (e.g. Qwen3, DeepSeek-R1, QwQ) as well as unclosed <think> tails or orphan </think> prefixes.
+func stripThinkBlocks(text string) string {
+	s := reThinkBlock.ReplaceAllString(text, "")
+	lower := strings.ToLower(s)
+	// Handle models whose prompt template already opens <think>, so output begins with reasoning...</think>
+	if idx := strings.LastIndex(lower, "</think>"); idx != -1 {
+		s = s[idx+len("</think>"):]
+		lower = strings.ToLower(s)
+	}
+	// Handle truncated unclosed <think>... tail
+	if idx := strings.Index(lower, "<think>"); idx != -1 {
+		s = s[:idx]
+	}
+	return strings.TrimSpace(s)
+}
+
+// ComputeOCRPromptHash returns a short stable SHA-256 hex digest of the effective OCR system prompt.
+func ComputeOCRPromptHash(systemPrompt string) string {
+	effective := strings.TrimSpace(systemPrompt)
+	if effective == "" {
+		effective = OpenAIVisionSystemPrompt
+	}
+	sum := sha256.Sum256([]byte(effective))
+	return hex.EncodeToString(sum[:16])
+}
+
+// GetCachedOCR looks up a cached OCR result in ocr_cache for (imageAssetID, modelName, promptHash).
+func GetCachedOCR(conn *sql.DB, imageAssetID int64, modelName, promptHash string) (*LayoutParsingResponse, bool) {
+	if conn == nil || imageAssetID <= 0 {
+		return nil, false
+	}
+	var raw string
+	err := conn.QueryRow(
+		`SELECT response_json FROM ocr_cache WHERE image_asset_id = ? AND model_name = ? AND ocr_prompt_hash = ?`,
+		imageAssetID, strings.TrimSpace(modelName), strings.TrimSpace(promptHash),
+	).Scan(&raw)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return nil, false
+	}
+	var parsed LayoutParsingResponse
+	if json.Unmarshal([]byte(raw), &parsed) != nil || len(parsed.Pages) == 0 {
+		return nil, false
+	}
+	return &parsed, true
+}
+
+// SaveCachedOCR upserts an OCR result into ocr_cache.
+func SaveCachedOCR(conn *sql.DB, imageAssetID int64, modelName, promptHash string, resp *LayoutParsingResponse) {
+	if conn == nil || imageAssetID <= 0 || resp == nil || len(resp.Pages) == 0 {
+		return
+	}
+	encoded, err := json.Marshal(resp)
+	if err != nil {
+		return
+	}
+	_, _ = conn.Exec(
+		`INSERT INTO ocr_cache (image_asset_id, model_name, ocr_prompt_hash, response_json, created_at)
+		 VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+		 ON CONFLICT(image_asset_id, model_name, ocr_prompt_hash)
+		 DO UPDATE SET response_json = excluded.response_json, created_at = CURRENT_TIMESTAMP`,
+		imageAssetID, strings.TrimSpace(modelName), strings.TrimSpace(promptHash), string(encoded),
+	)
+}
 
 const (
 	// OpenAIVisionSystemPrompt instructs local OpenAI-compatible VLM engines to emit
@@ -51,7 +156,9 @@ type OCRConfig struct {
 	RetryBackoffBase time.Duration
 	// SystemPrompt overrides the default VLM OCR transcription system prompt (settings-configurable).
 	SystemPrompt string
-	ExtraHeaders map[string]string
+	// AllowMockFallback enables canned OCR fallback strictly for explicit test/E2E opt-in.
+	AllowMockFallback bool
+	ExtraHeaders      map[string]string
 }
 
 func (c OCRConfig) withDefaults() OCRConfig {
@@ -171,9 +278,13 @@ func (c *OCRClient) resolveModelName(ctx context.Context) string {
 	if m := strings.TrimSpace(c.Config.ModelName); m != "" {
 		return m
 	}
+	modelsURL := c.Config.ModelsURL()
+	if cached, ok := getCachedModelProbe(modelsURL); ok {
+		return cached
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, c.Config.ModelsURL(), nil)
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, modelsURL, nil)
 	if err != nil {
 		return ""
 	}
@@ -196,7 +307,8 @@ func (c *OCRClient) resolveModelName(ctx context.Context) string {
 	}
 	if json.Unmarshal(body, &mResp) == nil && len(mResp.Data) > 0 && strings.TrimSpace(mResp.Data[0].ID) != "" {
 		picked := strings.TrimSpace(mResp.Data[0].ID)
-		applog.Info("ocr", fmt.Sprintf("未指定 OCR 模型名，已自动选用本地已加载模型: %s", picked), c.Config.ModelsURL())
+		setCachedModelProbe(modelsURL, picked)
+		applog.Info("ocr", fmt.Sprintf("未指定 OCR 模型名，已自动选用本地已加载模型: %s", picked), modelsURL)
 		return picked
 	}
 	return ""
@@ -486,7 +598,7 @@ func (c *OCRClient) postOpenAIVisionOCR(ctx context.Context, rawBytes []byte) (*
 func extractOpenAIMessageText(content any) string {
 	switch v := content.(type) {
 	case string:
-		return strings.TrimSpace(v)
+		return stripThinkBlocks(v)
 	case []any:
 		parts := make([]string, 0, len(v))
 		for _, item := range v {
@@ -496,7 +608,7 @@ func extractOpenAIMessageText(content any) string {
 				}
 			}
 		}
-		return strings.TrimSpace(strings.Join(parts, "\n"))
+		return stripThinkBlocks(strings.Join(parts, "\n"))
 	default:
 		return ""
 	}

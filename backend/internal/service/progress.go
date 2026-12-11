@@ -5,15 +5,17 @@ import (
 	"time"
 )
 
-// GradeProgress 描述某次批量初评的实时进度，供前端进度条轮询。
+// GradeProgress 描述某次批量初评/复测的实时进度，供前端进度条轮询。
 type GradeProgress struct {
 	AssignmentID    int64     `json:"assignment_id"`
 	Running         bool      `json:"running"`
 	Total           int       `json:"total"`
 	Processed       int       `json:"processed"`
+	Succeeded       int       `json:"succeeded"`
 	Failed          int       `json:"failed"`
 	CurrentStudent  string    `json:"current_student"`
 	CurrentQuestion string    `json:"current_question"`
+	LastError       string    `json:"last_error,omitempty"`
 	StartedAt       time.Time `json:"started_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
 }
@@ -34,6 +36,35 @@ func StartGradeProgress(assignmentID int64, total int) {
 		Total:        total,
 		StartedAt:    now,
 		UpdatedAt:    now,
+	}
+}
+
+// TryStartGradeProgress 在单次持锁内原子检查并占位批量批改/复测锁，消除 TOCTOU 竞态。
+// 若该任务已在批改中返回 false；否则置 running=true 并返回 true。
+func TryStartGradeProgress(assignmentID int64, total int) bool {
+	now := time.Now()
+	gradeProgressStore.Lock()
+	defer gradeProgressStore.Unlock()
+	if cur, ok := gradeProgressStore.items[assignmentID]; ok && cur.Running {
+		return false
+	}
+	gradeProgressStore.items[assignmentID] = &GradeProgress{
+		AssignmentID: assignmentID,
+		Running:      true,
+		Total:        total,
+		StartedAt:    now,
+		UpdatedAt:    now,
+	}
+	return true
+}
+
+// SetGradeTotal 更新当前运行中任务的总份数（用于异步启动时先占位再加载提交列表）。
+func SetGradeTotal(assignmentID int64, total int) {
+	gradeProgressStore.Lock()
+	defer gradeProgressStore.Unlock()
+	if p, ok := gradeProgressStore.items[assignmentID]; ok {
+		p.Total = total
+		p.UpdatedAt = time.Now()
 	}
 }
 
@@ -65,8 +96,23 @@ func AdvanceGradeProgress(assignmentID int64, failed bool) {
 	p.Processed++
 	if failed {
 		p.Failed++
+	} else {
+		p.Succeeded++
 	}
 	p.UpdatedAt = time.Now()
+}
+
+// SetGradeError 记录批量批改/复测过程中的错误信息，供前端轮询展示。
+func SetGradeError(assignmentID int64, errMsg string) {
+	if errMsg == "" {
+		return
+	}
+	gradeProgressStore.Lock()
+	defer gradeProgressStore.Unlock()
+	if p, ok := gradeProgressStore.items[assignmentID]; ok && p.LastError == "" {
+		p.LastError = errMsg
+		p.UpdatedAt = time.Now()
+	}
 }
 
 // FinishGradeProgress 结束并保留最终结果（running=false）供前端读取最后一次状态。

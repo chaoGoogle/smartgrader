@@ -33,6 +33,9 @@ type LLMConfig struct {
 	ModelName           string
 	AnalyzeRubricPrompt string
 	TimeoutSeconds      float64
+	MaxTokens           int
+	MaxRetries          int
+	RetryBackoffBase    time.Duration
 	Temperature         float64
 }
 
@@ -45,6 +48,15 @@ func (c LLMConfig) withDefaults() LLMConfig {
 	}
 	if c.TimeoutSeconds <= 0 {
 		c.TimeoutSeconds = config.DefaultLLMTimeoutSeconds
+	}
+	if c.MaxTokens <= 0 {
+		c.MaxTokens = config.DefaultLLMMaxTokens
+	}
+	if c.MaxRetries <= 0 {
+		c.MaxRetries = 2
+	}
+	if c.RetryBackoffBase <= 0 {
+		c.RetryBackoffBase = 200 * time.Millisecond
 	}
 	return c
 }
@@ -96,16 +108,20 @@ func (c *LLMClient) resolveModelName(ctx context.Context) string {
 	if m := strings.TrimSpace(c.Config.ModelName); m != "" {
 		return m
 	}
+	modelsURL := c.Config.ModelsURL()
+	if cached, ok := getCachedModelProbe(modelsURL); ok {
+		return cached
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, c.Config.ModelsURL(), nil)
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, modelsURL, nil)
 	if err != nil {
 		return ""
 	}
 	req.Header = c.Config.BuildHeaders()
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		applog.Warn("llm", "未配置模型名称且自动探测 /models 失败", DiagnoseConnectError(c.Config.ModelsURL(), err))
+		applog.Warn("llm", "未配置模型名称且自动探测 /models 失败", DiagnoseConnectError(modelsURL, err))
 		return ""
 	}
 	defer resp.Body.Close()
@@ -120,7 +136,8 @@ func (c *LLMClient) resolveModelName(ctx context.Context) string {
 	}
 	if json.Unmarshal(body, &mResp) == nil && len(mResp.Data) > 0 && strings.TrimSpace(mResp.Data[0].ID) != "" {
 		picked := strings.TrimSpace(mResp.Data[0].ID)
-		applog.Info("llm", fmt.Sprintf("未指定模型名，已自动选用本地已加载模型: %s", picked), c.Config.ModelsURL())
+		setCachedModelProbe(modelsURL, picked)
+		applog.Info("llm", fmt.Sprintf("未指定模型名，已自动选用本地已加载模型: %s", picked), modelsURL)
 		return picked
 	}
 	return ""
@@ -165,10 +182,28 @@ func buildChecklistPromptSection(items []model.ChecklistItem) string {
 }
 
 func extractJSONObject(content string) (map[string]any, error) {
-	text := strings.TrimSpace(content)
-	if m := jsonFenceRe.FindStringSubmatch(text); len(m) == 2 {
-		text = m[1]
+	text := stripThinkBlocks(content)
+	if text == "" {
+		return nil, fmt.Errorf("模型输出不含 JSON 对象：%s", truncateStr(content, 120))
 	}
+	// 1. Prefer the last valid JSON object inside markdown fences (handles draft + final blocks).
+	if matches := jsonFenceRe.FindAllStringSubmatch(text, -1); len(matches) > 0 {
+		for i := len(matches) - 1; i >= 0; i-- {
+			var parsed map[string]any
+			if json.Unmarshal([]byte(matches[i][1]), &parsed) == nil && parsed != nil {
+				return parsed, nil
+			}
+		}
+	}
+	// 2. Scan balanced { ... } top-level spans (ignoring braces inside JSON strings) and pick the last valid one.
+	candidates := extractBalancedJSONObjects(text)
+	for i := len(candidates) - 1; i >= 0; i-- {
+		var parsed map[string]any
+		if json.Unmarshal([]byte(candidates[i]), &parsed) == nil && parsed != nil {
+			return parsed, nil
+		}
+	}
+	// 3. Fallback: first '{' to last '}'
 	start := strings.Index(text, "{")
 	end := strings.LastIndex(text, "}")
 	if start == -1 || end <= start {
@@ -179,6 +214,48 @@ func extractJSONObject(content string) (map[string]any, error) {
 		return nil, fmt.Errorf("模型输出 JSON 解析失败：%w", err)
 	}
 	return parsed, nil
+}
+
+// extractBalancedJSONObjects collects top-level balanced {...} substrings while respecting JSON string quoting.
+func extractBalancedJSONObjects(s string) []string {
+	var out []string
+	depth := 0
+	start := -1
+	inStr := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inStr {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			if depth > 0 {
+				inStr = true
+			}
+		case '{':
+			if depth == 0 {
+				start = i
+			}
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+				if depth == 0 && start >= 0 {
+					out = append(out, s[start:i+1])
+					start = -1
+				}
+			}
+		}
+	}
+	return out
 }
 
 // llmRefineResult 是 LLM 语义精修结果：精修分数、反馈、降级/相关性标记，
@@ -261,63 +338,99 @@ func (c *LLMClient) RefineL1Text(
 }
 
 // chatJSON 发送 system+user 消息（userContent 可为字符串或多模态片段数组），
-// 解析回复中的首个 JSON 对象；任一步失败返回 ok=false 由调用方降级。
+// 解析回复中的合法 JSON 对象；支持网络/5xx 指数退避重试与 JSON 格式纠错重试，任一步最终失败返回 ok=false。
 func (c *LLMClient) chatJSON(ctx context.Context, systemPrompt string, userContent any) (map[string]any, bool) {
 	modelName := c.resolveModelName(ctx)
 	endpoint := c.Config.EndpointURL()
-	payload := map[string]any{
-		"model": modelName,
-		"messages": []map[string]any{
-			{"role": "system", "content": systemPrompt},
-			{"role": "user", "content": userContent},
-		},
-		"temperature": c.Config.Temperature,
-		"stream":      false,
+	baseMessages := []map[string]any{
+		{"role": "system", "content": systemPrompt},
+		{"role": "user", "content": userContent},
 	}
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		applog.Error("llm", "序列化大模型请求失败", err.Error())
-		return nil, false
+	messages := baseMessages
+	maxRetries := c.Config.MaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		applog.Error("llm", "构造大模型请求失败", err.Error())
-		return nil, false
-	}
-	req.Header = c.Config.BuildHeaders()
+	formatRetried := false
 
-	start := time.Now()
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		applog.Error("llm", fmt.Sprintf("调用大模型失败 (model=%s, 耗时=%dms)", modelName, time.Since(start).Milliseconds()), DiagnoseConnectError(endpoint, err))
-		return nil, false
-	}
-	defer resp.Body.Close()
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		payload := map[string]any{
+			"model":       modelName,
+			"messages":    messages,
+			"temperature": c.Config.Temperature,
+			"max_tokens":  c.Config.MaxTokens,
+			"stream":      false,
+		}
+		bodyBytes, err := json.Marshal(payload)
+		if err != nil {
+			applog.Error("llm", "序列化大模型请求失败", err.Error())
+			return nil, false
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+		if err != nil {
+			applog.Error("llm", "构造大模型请求失败", err.Error())
+			return nil, false
+		}
+		req.Header = c.Config.BuildHeaders()
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		applog.Error("llm", fmt.Sprintf("大模型返回异常 HTTP %d (model=%s, 耗时=%dms)", resp.StatusCode, modelName, time.Since(start).Milliseconds()), truncateStr(string(respBytes), 300))
-		return nil, false
+		start := time.Now()
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			applog.Error("llm", fmt.Sprintf("调用大模型失败 (attempt=%d, model=%s, 耗时=%dms)", attempt+1, modelName, time.Since(start).Milliseconds()), DiagnoseConnectError(endpoint, err))
+			if attempt < maxRetries && ctx.Err() == nil {
+				if sleepBackoff(ctx, c.Config.RetryBackoffBase, attempt) != nil {
+					return nil, false
+				}
+				continue
+			}
+			return nil, false
+		}
+
+		respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		_ = resp.Body.Close()
+		if readErr != nil || resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.StatusCode <= 599) {
+			applog.Error("llm", fmt.Sprintf("大模型返回异常 HTTP %d (attempt=%d, model=%s, 耗时=%dms)", resp.StatusCode, attempt+1, modelName, time.Since(start).Milliseconds()), truncateStr(string(respBytes), 300))
+			if attempt < maxRetries && ctx.Err() == nil {
+				if sleepBackoff(ctx, c.Config.RetryBackoffBase, attempt) != nil {
+					return nil, false
+				}
+				continue
+			}
+			return nil, false
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			applog.Error("llm", fmt.Sprintf("大模型返回异常 HTTP %d (model=%s, 耗时=%dms)", resp.StatusCode, modelName, time.Since(start).Milliseconds()), truncateStr(string(respBytes), 300))
+			return nil, false
+		}
+		var chatResp struct {
+			Choices []struct {
+				Message struct {
+					Content any `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal(respBytes, &chatResp); err != nil || len(chatResp.Choices) == 0 {
+			applog.Error("llm", "大模型响应 JSON 结构异常", truncateStr(string(respBytes), 240))
+			return nil, false
+		}
+		content := extractOpenAIMessageText(chatResp.Choices[0].Message.Content)
+		parsed, err := extractJSONObject(content)
+		if err != nil {
+			applog.Warn("llm", fmt.Sprintf("大模型回复未包含有效 JSON (attempt=%d)", attempt+1), err.Error())
+			if !formatRetried && attempt < maxRetries && ctx.Err() == nil {
+				formatRetried = true
+				messages = append(append([]map[string]any{}, baseMessages...),
+					map[string]any{"role": "assistant", "content": truncateStr(content, 1000)},
+					map[string]any{"role": "user", "content": "你上一次的回复不是合法 JSON。请严格只输出一个合法 JSON 对象，不要包含 Markdown 代码块、解释文字或思考过程。"},
+				)
+				continue
+			}
+			return nil, false
+		}
+		applog.Info("llm", fmt.Sprintf("大模型调用成功 (model=%s, 耗时=%dms)", modelName, time.Since(start).Milliseconds()), endpoint)
+		return parsed, true
 	}
-	var chatResp struct {
-		Choices []struct {
-			Message struct {
-				Content any `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(respBytes, &chatResp); err != nil || len(chatResp.Choices) == 0 {
-		applog.Error("llm", "大模型响应 JSON 结构异常", truncateStr(string(respBytes), 240))
-		return nil, false
-	}
-	content := extractOpenAIMessageText(chatResp.Choices[0].Message.Content)
-	parsed, err := extractJSONObject(content)
-	if err != nil {
-		applog.Warn("llm", "大模型回复未包含有效 JSON", err.Error())
-		return nil, false
-	}
-	applog.Info("llm", fmt.Sprintf("大模型调用成功 (model=%s, 耗时=%dms)", modelName, time.Since(start).Milliseconds()), endpoint)
-	return parsed, true
+	return nil, false
 }
 
 // RubricAnalysisInput 是一键 AI 分析采分点的输入：题目、满分、标准答案、
@@ -531,6 +644,269 @@ func validChecklistMode(mode string) bool {
 		return true
 	}
 	return false
+}
+
+// SplitQuestionsText 在零锚点多题整页 OCR 文本时，调用一次轻量 LLM 按题号结构化拆分各题作答文本。
+func (c *LLMClient) SplitQuestionsText(ctx context.Context, questions []model.AssignmentQuestion, fullText string) (map[int]string, bool) {
+	if c == nil || len(questions) < 2 || strings.TrimSpace(fullText) == "" {
+		return nil, false
+	}
+	var sb strings.Builder
+	sb.WriteString("题目列表：\n")
+	for i, q := range questions {
+		fmt.Fprintf(&sb, "- index=%d, 题号=%s, 题目=%s\n", i, q.QuestionNo, truncateStr(q.Title, 80))
+	}
+	sb.WriteString("\n整页 OCR 文本：\n")
+	sb.WriteString(truncateStr(fullText, 3000))
+
+	sysPrompt := "你是作业版面切段助手。请将学生整页 OCR 文本按题目列表拆分为每道题对应的作答片段（原样摘录，不要编造内容，未作答的题留空字符串）。" +
+		`只输出一个 JSON 对象：{"segments": {"0": "第0题作答文本", "1": "第1题作答文本"}}，key 为题目的 index 字符串。`
+	parsed, ok := c.chatJSON(ctx, sysPrompt, sb.String())
+	if !ok {
+		return nil, false
+	}
+	segsRaw, ok := parsed["segments"].(map[string]any)
+	if !ok || len(segsRaw) == 0 {
+		return nil, false
+	}
+	out := make(map[int]string, len(questions))
+	nonEmpty := 0
+	for i := range questions {
+		if v, exists := segsRaw[fmt.Sprintf("%d", i)]; exists {
+			if s, ok := v.(string); ok {
+				s = strings.TrimSpace(s)
+				out[i] = s
+				if s != "" {
+					nonEmpty++
+				}
+			}
+		}
+	}
+	return out, nonEmpty > 0
+}
+
+// CacheDirectMapExtract 是 LLM 从手写 OCR 文本中抽取的 Cache 直接映射结构化字段。
+type CacheDirectMapExtract struct {
+	TagBits       *int
+	IndexBits     *int
+	OffsetBits    *int
+	TagEntryBits  *int
+	TotalCapacity string
+}
+
+// ExtractCacheDirectMap 使用 LLM 将手写 Cache 直接映射题 OCR 文本抽取为标准结构化字段，
+// 供确定性 Go 验算器精确算分。
+func (c *LLMClient) ExtractCacheDirectMap(ctx context.Context, q *model.AssignmentQuestion, ocrText string) (*CacheDirectMapExtract, bool) {
+	if c == nil || strings.TrimSpace(ocrText) == "" {
+		return nil, false
+	}
+	title := ""
+	if q != nil {
+		title = q.Title
+	}
+	sysPrompt := "你是《计算机组成原理》Cache 直接映射题结构化抽取助手。请从学生手写 OCR 文本中如实抽取学生写出的最终数值（不要替学生纠错或补算）：" +
+		"tag_bits（主存字块标记/主存标记/Tag位数，整数或null）、index_bits（Cache字块标记/行号/Index位数，整数或null）、" +
+		"offset_bits（字块内地址/块内偏移/Offset位数，整数或null）、tag_entry_bits（每行标记项总位数，取等号右侧最终值，整数或null）、" +
+		"total_capacity（Cache总容量最终值字符串，如 \"148K位\" 或 \"148Kb\"，取等号右侧最终结果，未写留空）。" +
+		`只输出一个 JSON 对象：{"tag_bits": 18, "index_bits": 10, "offset_bits": 4, "tag_entry_bits": 20, "total_capacity": "148K位"}。`
+	userPrompt := fmt.Sprintf("题目：%s\n学生作答 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, 2000))
+	parsed, ok := c.chatJSON(ctx, sysPrompt, userPrompt)
+	if !ok {
+		return nil, false
+	}
+	ext := &CacheDirectMapExtract{}
+	hasAny := false
+	if v, exists := parsed["tag_bits"]; exists && v != nil {
+		n := safeInt(v, -1)
+		if n > 0 {
+			ext.TagBits = &n
+			hasAny = true
+		}
+	}
+	if v, exists := parsed["index_bits"]; exists && v != nil {
+		n := safeInt(v, -1)
+		if n > 0 {
+			ext.IndexBits = &n
+			hasAny = true
+		}
+	}
+	if v, exists := parsed["offset_bits"]; exists && v != nil {
+		n := safeInt(v, -1)
+		if n > 0 {
+			ext.OffsetBits = &n
+			hasAny = true
+		}
+	}
+	if v, exists := parsed["tag_entry_bits"]; exists && v != nil {
+		n := safeInt(v, -1)
+		if n > 0 {
+			ext.TagEntryBits = &n
+			hasAny = true
+		}
+	}
+	if s, ok := parsed["total_capacity"].(string); ok && strings.TrimSpace(s) != "" {
+		ext.TotalCapacity = strings.TrimSpace(s)
+		hasAny = true
+	}
+	return ext, hasAny
+}
+
+// L2VerticalExtract 是 LLM 从手写竖式 OCR 文本中抽取的结构化步骤与最终结果。
+type L2VerticalExtract struct {
+	Steps         []map[string]any
+	FinalSignBit  string
+	FinalProduct  string
+	FinalQuotient string
+}
+
+// ExtractL2VerticalSteps 使用 LLM 将多行手写二进制竖式（原码一位乘 / 补码 Booth 乘 / 恢复余数法除法）
+// 抽取为标准 JSON 步骤表，再交由确定性 Go 验算器精确判定每步对错。
+func (c *LLMClient) ExtractL2VerticalSteps(ctx context.Context, pluginID string, q *model.AssignmentQuestion, ocrText string) (*L2VerticalExtract, bool) {
+	if c == nil || strings.TrimSpace(ocrText) == "" {
+		return nil, false
+	}
+	title := ""
+	if q != nil {
+		title = q.Title
+	}
+	var sysPrompt string
+	switch pluginID {
+	case "sign_mag_mul":
+		sysPrompt = "你是《计算机组成原理》原码一位乘手写竖式抽取助手。请如实抽取学生每轮竖式计算结果（不要替学生纠错）：" +
+			`只输出一个 JSON 对象：{"steps": [{"step": 1, "operation": "+X或+0", "sum_after_add": "二进制串", "shifted_partial_product": "右移后部分积高位二进制串", "shifted_multiplier_low": "右移后乘数低位二进制串"}], "final_sign_bit": "0或1或空", "final_product": "+0.xxxx或-0.xxxx或空"}。`
+	case "booth_mul":
+		sysPrompt = "你是《计算机组成原理》补码 Booth 一位乘手写竖式抽取助手。请如实抽取学生每步计算结果（不要替学生纠错）：" +
+			`只输出一个 JSON 对象：{"steps": [{"step": 1, "after_step_p": "本步右移后部分积二进制串", "after_step_q": "本步右移后乘数寄存器二进制串"}]}。`
+	case "restoring_div":
+		sysPrompt = "你是《计算机组成原理》原码恢复/加减交替除法手写竖式抽取助手。请如实抽取学生每步商位与余数（不要替学生纠错）：" +
+			`只输出一个 JSON 对象：{"steps": [{"step": 1, "quotient_bit": "0或1", "remainder": "二进制余数串"}], "final_quotient": "+0.xxxx或-0.xxxx或空"}。`
+	default:
+		return nil, false
+	}
+	userPrompt := fmt.Sprintf("题目：%s\n学生手写竖式 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, 2500))
+	parsed, ok := c.chatJSON(ctx, sysPrompt, userPrompt)
+	if !ok {
+		return nil, false
+	}
+	ext := &L2VerticalExtract{}
+	if rawSteps, ok := parsed["steps"].([]any); ok {
+		for _, item := range rawSteps {
+			if m, ok := item.(map[string]any); ok {
+				ext.Steps = append(ext.Steps, m)
+			}
+		}
+	}
+	if s, ok := parsed["final_sign_bit"].(string); ok {
+		ext.FinalSignBit = strings.TrimSpace(s)
+	}
+	if s, ok := parsed["final_product"].(string); ok {
+		ext.FinalProduct = strings.TrimSpace(s)
+	}
+	if s, ok := parsed["final_quotient"].(string); ok {
+		ext.FinalQuotient = strings.TrimSpace(s)
+	}
+	hasAny := len(ext.Steps) > 0 || ext.FinalProduct != "" || ext.FinalQuotient != ""
+	return ext, hasAny
+}
+
+// L3VisualCheckItem 表示多模态 VLM 对单个 ai_precheck 清单项的视觉核查结果。
+type L3VisualCheckItem struct {
+	Checked bool
+	Reason  string
+}
+
+// PrecheckL3Drawing 将裁切后的学生手绘图（及可选的标准参考图）连同 ai_precheck 清单项发给多模态 VLM 进行结构化视觉预检。
+func (c *LLMClient) PrecheckL3Drawing(
+	ctx context.Context,
+	q *model.AssignmentQuestion,
+	ocrText string,
+	items []model.ChecklistItem,
+	studentImgBytes []byte,
+	refImgBytes []byte,
+) (map[string]L3VisualCheckItem, bool) {
+	if c == nil || len(studentImgBytes) == 0 || len(items) == 0 {
+		return nil, false
+	}
+	precheckItems := make([]model.ChecklistItem, 0, len(items))
+	for _, it := range items {
+		if it.Mode == "ai_precheck" {
+			precheckItems = append(precheckItems, it)
+		}
+	}
+	if len(precheckItems) == 0 {
+		return nil, false
+	}
+
+	var sb strings.Builder
+	if q != nil {
+		fmt.Fprintf(&sb, "题目：%s\n", truncateStr(q.Title, 200))
+		if strings.TrimSpace(q.CustomPrompt) != "" {
+			fmt.Fprintf(&sb, "教师补充要求：%s\n", truncateStr(q.CustomPrompt, 300))
+		}
+	}
+	if strings.TrimSpace(ocrText) != "" {
+		fmt.Fprintf(&sb, "辅助 OCR 文字：%s\n", truncateStr(ocrText, 600))
+	}
+	sb.WriteString("请结合学生手绘图（第一张图）")
+	if len(refImgBytes) > 0 {
+		sb.WriteString("与标准参考图（第二张图）")
+	}
+	sb.WriteString("，逐项视觉核查以下 ai_precheck 清单项（不确定时宁可判 false 交由人工复核）：\n")
+	for _, it := range precheckItems {
+		fmt.Fprintf(&sb, "- id=%s | 名称=%s | 说明=%s\n", it.ID, it.Label, truncateStr(it.Desc, 120))
+	}
+
+	studentPayload := studentImgBytes
+	if jpegBytes, _, _, err := PrepareVisionJPEG(studentImgBytes, 1536, 88); err == nil && len(jpegBytes) > 0 {
+		studentPayload = jpegBytes
+	}
+	contentParts := []map[string]any{
+		{"type": "text", "text": sb.String()},
+		{"type": "image_url", "image_url": map[string]string{
+			"url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(studentPayload),
+		}},
+	}
+	if len(refImgBytes) > 0 {
+		refPayload := refImgBytes
+		if jpegBytes, _, _, err := PrepareVisionJPEG(refImgBytes, 1536, 88); err == nil && len(jpegBytes) > 0 {
+			refPayload = jpegBytes
+		}
+		contentParts = append(contentParts, map[string]any{
+			"type": "image_url",
+			"image_url": map[string]string{
+				"url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(refPayload),
+			},
+		})
+	}
+
+	sysPrompt := "你是《计算机组成原理》手绘电路图多模态视觉预检助手。请严格根据学生手绘图（及可选标准参考图）核查给定的 ai_precheck 项，给出每项是否命中及简短中文理由。" +
+		`只输出一个 JSON 对象：{"items": [{"id": "c1", "checked": true, "reason": "图中清晰绘出8片16K×4芯片"}]}。`
+	parsed, ok := c.chatJSON(ctx, sysPrompt, contentParts)
+	if !ok {
+		return nil, false
+	}
+	rawList, ok := parsed["items"].([]any)
+	if !ok || len(rawList) == 0 {
+		return nil, false
+	}
+	out := make(map[string]L3VisualCheckItem, len(rawList))
+	for _, raw := range rawList {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		id := strings.TrimSpace(fmt.Sprint(m["id"]))
+		if id == "" || id == "<nil>" {
+			continue
+		}
+		checked, _ := m["checked"].(bool)
+		reason, _ := m["reason"].(string)
+		out[id] = L3VisualCheckItem{
+			Checked: checked,
+			Reason:  strings.TrimSpace(reason),
+		}
+	}
+	return out, len(out) > 0
 }
 
 // HealthCheck probes GET {base}/models for OpenAI-compatible LLM readiness.

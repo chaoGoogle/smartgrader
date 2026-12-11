@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"smartgrader/backend/internal/config"
 	"smartgrader/backend/internal/db"
@@ -41,6 +42,7 @@ func newTestServer(t *testing.T) *Server {
 		LLMAPIBaseURL:              "http://127.0.0.1:59999/v1",
 		LLMModelName:               "mmpro",
 		LLMTimeoutSeconds:          10,
+		AllowMockOCR:               true,
 		MandatoryHumanReviewLocked: true,
 	}
 
@@ -51,6 +53,23 @@ func newTestServer(t *testing.T) *Server {
 	t.Cleanup(func() { _ = conn.Close() })
 
 	return New(cfg, conn)
+}
+
+func waitGradeDone(t *testing.T, srv *Server, assignmentID int64, tok string) service.GradeProgress {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		rec := doJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/assignments/%d/grade-progress", assignmentID), tok, nil)
+		if rec.Code == http.StatusOK {
+			var p service.GradeProgress
+			if json.Unmarshal(rec.Body.Bytes(), &p) == nil && !p.Running {
+				return p
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for grade-progress on assignment %d", assignmentID)
+	return service.GradeProgress{}
 }
 
 func makeTestPNG(t *testing.T, w, h int, seed byte) []byte {
@@ -356,9 +375,10 @@ func TestRegradeAllEndpoint(t *testing.T) {
 		t.Fatalf("upsert submission = %d: %s", subRes.Code, subRes.Body.String())
 	}
 	gradeRec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/grade", asg.ID), tok, nil)
-	if gradeRec.Code != http.StatusOK {
+	if gradeRec.Code != http.StatusAccepted {
 		t.Fatalf("grade = %d: %s", gradeRec.Code, gradeRec.Body.String())
 	}
+	waitGradeDone(t, srv, asg.ID, tok)
 
 	// 改题目要求（标准答案）后一键复测
 	qList := doJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/assignments/%d", asg.ID), tok, nil)
@@ -386,14 +406,12 @@ func TestRegradeAllEndpoint(t *testing.T) {
 	}
 
 	rec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/regrade", asg.ID), tok, nil)
-	if rec.Code != http.StatusOK {
+	if rec.Code != http.StatusAccepted {
 		t.Fatalf("regrade = %d: %s", rec.Code, rec.Body.String())
 	}
-	var rr struct {
-		RegradedCount int `json:"regraded_count"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &rr); err != nil || rr.RegradedCount < 1 {
-		t.Fatalf("unexpected regrade response: %s", rec.Body.String())
+	p := waitGradeDone(t, srv, asg.ID, tok)
+	if p.Succeeded < 1 {
+		t.Fatalf("unexpected regrade progress: %+v", p)
 	}
 }
 
@@ -424,9 +442,10 @@ func TestRegradeSubmissionEndpoint(t *testing.T) {
 	}
 
 	gradeRec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/grade", asg.ID), tok, nil)
-	if gradeRec.Code != http.StatusOK {
+	if gradeRec.Code != http.StatusAccepted {
 		t.Fatalf("grade = %d: %s", gradeRec.Code, gradeRec.Body.String())
 	}
+	waitGradeDone(t, srv, asg.ID, tok)
 
 	rec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/submissions/%d/regrade", sub.ID), tok, nil)
 	if rec.Code != http.StatusOK {
@@ -706,18 +725,14 @@ func TestFullGradingWorkflowAndReviewGate(t *testing.T) {
 		t.Fatalf("confirm pending_ocr = %d, want 400", badConfirm.Code)
 	}
 
-	// 5. Trigger grading
+	// 5. Trigger grading (async 202 + poll progress)
 	gradeRec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/grade", seeded.ID), tokA, nil)
-	if gradeRec.Code != http.StatusOK {
+	if gradeRec.Code != http.StatusAccepted {
 		t.Fatalf("grade = %d: %s", gradeRec.Code, gradeRec.Body.String())
 	}
-	var gradeResp struct {
-		ProcessedCount int               `json:"processed_count"`
-		Summary        AssignmentSummary `json:"summary"`
-	}
-	_ = json.Unmarshal(gradeRec.Body.Bytes(), &gradeResp)
-	if gradeResp.ProcessedCount != 2 || gradeResp.Summary.GradedCount != 2 || gradeResp.Summary.CanPublishOfficial {
-		t.Fatalf("unexpected grade response: %+v", gradeResp)
+	gp := waitGradeDone(t, srv, seeded.ID, tokA)
+	if gp.Succeeded != 2 {
+		t.Fatalf("expected 2 graded submissions, got progress: %+v", gp)
 	}
 
 	// 6. Review queue + cropped diagram
@@ -888,9 +903,10 @@ func TestCRUDDeleteQuestionRecalculationAndTenantIsolation(t *testing.T) {
 	var sub SubmissionDetail
 	_ = json.Unmarshal(sRec.Body.Bytes(), &sub)
 
-	if doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/grade", asg.ID), tokA, nil).Code != http.StatusOK {
+	if doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/grade", asg.ID), tokA, nil).Code != http.StatusAccepted {
 		t.Fatalf("grade failed")
 	}
+	waitGradeDone(t, srv, asg.ID, tokA)
 	confirmRec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/submissions/%d/confirm", sub.ID), tokA, map[string]any{
 		"question_scores": []map[string]any{
 			{"question_id": q1.ID, "final_score": 15.0},
@@ -963,6 +979,16 @@ func TestRegradeGradePageAndConcurrencyGuards(t *testing.T) {
 		if len(body.Messages) >= 2 {
 			if _, isStr := body.Messages[1].Content.(string); !isStr {
 				if sys, ok := body.Messages[0].Content.(string); ok {
+					if strings.Contains(sys, "手绘电路图多模态视觉预检") {
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"id": "vlm-l3-1",
+							"choices": []map[string]any{{"message": map[string]any{
+								"content": `{"items": [{"id": "c1", "checked": true, "reason": "VLM 识别出 8 片芯片"}]}`,
+							}}},
+						})
+						return
+					}
 					capturedOCRSystem = sys
 				}
 				w.Header().Set("Content-Type", "application/json")
@@ -1017,9 +1043,10 @@ func TestRegradeGradePageAndConcurrencyGuards(t *testing.T) {
 	var sub SubmissionDetail
 	_ = json.Unmarshal(subRec.Body.Bytes(), &sub)
 
-	if gRec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/grade", asg.ID), tokA, nil); gRec.Code != http.StatusOK {
+	if gRec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/grade", asg.ID), tokA, nil); gRec.Code != http.StatusAccepted {
 		t.Fatalf("grade = %d: %s", gRec.Code, gRec.Body.String())
 	}
+	waitGradeDone(t, srv, asg.ID, tokA)
 	qRec := doJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/assignments/%d/review-queue", asg.ID), tokA, nil)
 	var qr struct {
 		Items []SubmissionDetail `json:"items"`
@@ -1069,11 +1096,11 @@ func TestRegradeGradePageAndConcurrencyGuards(t *testing.T) {
 	}
 	service.FinishGradeProgress(asg.ID)
 
-	// 执行 L3 逐题指定第 2 页改判：必须走自定义 ocr_prompt、保存裁切图可访问 200、更新 question_page_index=1
+	// 执行 L3 逐题指定第 2 页改判（传 force_ocr=true 绕过缓存验证自定义 ocr_prompt 透传）、保存裁切图可访问 200、更新 question_page_index=1
 	capturedOCRSystem = ""
 	rgRec := doJSON(t, srv, http.MethodPost,
 		fmt.Sprintf("/api/submissions/%d/grades/%d/regrade", sub.ID, l3Grade.ID),
-		tokA, map[string]any{"page_index": 1})
+		tokA, map[string]any{"page_index": 1, "force_ocr": true})
 	if rgRec.Code != http.StatusOK {
 		t.Fatalf("regrade grade = %d: %s", rgRec.Code, rgRec.Body.String())
 	}
