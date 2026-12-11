@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Card, Empty, Input, Progress, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { AnalyticsResponse, AssignmentDetail, downloadAssignmentExcel } from '../api/client';
@@ -24,6 +24,109 @@ export function AnalyticsPage({
   const [exportError, setExportError] = useState<string | null>(null);
   const [studentSearch, setStudentSearch] = useState('');
   const [studentStatusFilter, setStudentStatusFilter] = useState<string>('all');
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const questionMaxSum = useMemo(
+    () =>
+      detail
+        ? Math.round(detail.questions.reduce((acc, q) => acc + (q.max_score || 0), 0) * 10) / 10
+        : 0,
+    [detail],
+  );
+  const effectiveTotalScore =
+    questionMaxSum > 0 ? questionMaxSum : (analytics?.summary.total_score ?? 0);
+
+  const questionColumns = useMemo<ColumnsType<AnalyticsResponse['question_stats'][number]>>(
+    () => [
+      { title: '题号', dataIndex: 'question_no', key: 'question_no', render: (v: string) => <span className="font-semibold text-slate-900">{v}</span> },
+      {
+        title: '题目与题型',
+        key: 'title',
+        render: (_v, qs) => (
+          <div>
+            <div className="font-medium text-slate-900">{qs.title}</div>
+            <div className="text-xs text-slate-600">{getTierLabel(qs.capability_tier)}</div>
+          </div>
+        ),
+      },
+      {
+        title: '平均分 / 满分',
+        key: 'avg',
+        render: (_v, qs) =>
+          qs.graded_count === 0 ? (
+            <span className="text-slate-500">-- / {qs.max_score}</span>
+          ) : (
+            `${qs.avg_score} / ${qs.max_score}`
+          ),
+      },
+      {
+        title: '得分率',
+        key: 'rate',
+        render: (_v, qs) => {
+          if (qs.graded_count === 0) {
+            return <span className="text-xs text-slate-500">--</span>;
+          }
+          const tone = getScoreRateTone(qs.score_rate_pct);
+          return (
+            <span
+              data-score-rate-level={tone.level}
+              className={`inline-block rounded-md border px-2 py-0.5 text-xs font-semibold ${tone.badgeClass}`}
+            >
+              {qs.score_rate_pct}%
+            </span>
+          );
+        },
+      },
+      { title: '讲评建议', dataIndex: 'advice', key: 'advice', render: (v: string) => <span className="text-slate-700">{v}</span> },
+    ],
+    [],
+  );
+
+  const studentColumns = useMemo<ColumnsType<AnalyticsResponse['student_rows'][number]>>(
+    () => [
+      { title: '学号', dataIndex: 'student_no', key: 'student_no', render: (v: string) => <span className="font-mono">{v}</span> },
+      { title: '姓名', dataIndex: 'student_name', key: 'student_name', render: (v: string) => <span className="font-medium text-slate-900">{v}</span> },
+      {
+        title: '初评总分',
+        dataIndex: 'ai_draft_total',
+        key: 'ai_draft_total',
+        render: (v: number, row) => {
+          if (row.review_status === 'pending_ocr' || row.review_status === 'ocr_failed') {
+            return <span className="text-slate-500">--</span>;
+          }
+          const style = SCORE_LEVEL_STYLE[classifyScoreLevel(v, effectiveTotalScore)];
+          return <span className={`font-semibold ${style.textClass}`}>{v}</span>;
+        },
+      },
+      {
+        title: '终审总分',
+        key: 'final_total',
+        render: (_v, row) => {
+          if (row.final_total === null) return <span className="text-slate-600">--</span>;
+          const style = SCORE_LEVEL_STYLE[classifyScoreLevel(row.final_total, effectiveTotalScore)];
+          return <span className={`font-semibold ${style.textClass}`}>{row.final_total}</span>;
+        },
+      },
+      {
+        title: '复核状态',
+        key: 'status',
+        render: (_v, row) => {
+          if (row.review_status === 'teacher_confirmed') return <Tag color="success">已终审</Tag>;
+          if (row.review_status === 'pending_ocr') return <Tag>待初评</Tag>;
+          if (row.review_status === 'ocr_failed') return <Tag color="error">OCR 失败</Tag>;
+          return <Tag color="warning">待复核</Tag>;
+        },
+      },
+    ],
+    [effectiveTotalScore],
+  );
 
   const filteredStudentRows = useMemo(() => {
     const rows = analytics?.student_rows ?? [];
@@ -55,8 +158,6 @@ export function AnalyticsPage({
   }
 
   const { summary, confirmed_avg_score, question_stats, student_rows } = analytics;
-  const questionMaxSum = Math.round(detail.questions.reduce((acc, q) => acc + (q.max_score || 0), 0) * 10) / 10;
-  const effectiveTotalScore = questionMaxSum > 0 ? questionMaxSum : summary.total_score;
   const totalScoreMismatch = questionMaxSum > 0 && Math.abs(questionMaxSum - summary.total_score) > 0.05;
 
   const handleExport = async (official: boolean) => {
@@ -65,94 +166,19 @@ export function AnalyticsPage({
     try {
       await downloadAssignmentExcel(summary.id, official);
     } catch (err) {
-      setExportError((err as Error)?.message || '导出成绩表失败，请重试');
+      if (mountedRef.current) {
+        setExportError((err as Error)?.message || '导出成绩表失败，请重试');
+      }
     } finally {
-      setExporting(null);
+      if (mountedRef.current) {
+        setExporting(null);
+      }
     }
   };
   const progressPct =
     summary.submitted_count > 0
       ? Math.round((summary.confirmed_count / summary.submitted_count) * 100)
       : 0;
-
-  const questionColumns: ColumnsType<(typeof question_stats)[number]> = [
-    { title: '题号', dataIndex: 'question_no', key: 'question_no', render: (v: string) => <span className="font-semibold text-slate-900">{v}</span> },
-    {
-      title: '题目与题型',
-      key: 'title',
-      render: (_v, qs) => (
-        <div>
-          <div className="font-medium text-slate-900">{qs.title}</div>
-          <div className="text-xs text-slate-600">{getTierLabel(qs.capability_tier)}</div>
-        </div>
-      ),
-    },
-    {
-      title: '平均分 / 满分',
-      key: 'avg',
-      render: (_v, qs) =>
-        qs.graded_count === 0 ? (
-          <span className="text-slate-500">-- / {qs.max_score}</span>
-        ) : (
-          `${qs.avg_score} / ${qs.max_score}`
-        ),
-    },
-    {
-      title: '得分率',
-      key: 'rate',
-      render: (_v, qs) => {
-        if (qs.graded_count === 0) {
-          return <span className="text-xs text-slate-500">--</span>;
-        }
-        const tone = getScoreRateTone(qs.score_rate_pct);
-        return (
-          <span
-            data-score-rate-level={tone.level}
-            className={`inline-block rounded-md border px-2 py-0.5 text-xs font-semibold ${tone.badgeClass}`}
-          >
-            {qs.score_rate_pct}%
-          </span>
-        );
-      },
-    },
-    { title: '讲评建议', dataIndex: 'advice', key: 'advice', render: (v: string) => <span className="text-slate-700">{v}</span> },
-  ];
-
-  const studentColumns: ColumnsType<(typeof student_rows)[number]> = [
-    { title: '学号', dataIndex: 'student_no', key: 'student_no', render: (v: string) => <span className="font-mono">{v}</span> },
-    { title: '姓名', dataIndex: 'student_name', key: 'student_name', render: (v: string) => <span className="font-medium text-slate-900">{v}</span> },
-    {
-      title: '初评总分',
-      dataIndex: 'ai_draft_total',
-      key: 'ai_draft_total',
-      render: (v: number, row) => {
-        if (row.review_status === 'pending_ocr' || row.review_status === 'ocr_failed') {
-          return <span className="text-slate-500">--</span>;
-        }
-        const style = SCORE_LEVEL_STYLE[classifyScoreLevel(v, effectiveTotalScore)];
-        return <span className={`font-semibold ${style.textClass}`}>{v}</span>;
-      },
-    },
-    {
-      title: '终审总分',
-      key: 'final_total',
-      render: (_v, row) => {
-        if (row.final_total === null) return <span className="text-slate-600">--</span>;
-        const style = SCORE_LEVEL_STYLE[classifyScoreLevel(row.final_total, effectiveTotalScore)];
-        return <span className={`font-semibold ${style.textClass}`}>{row.final_total}</span>;
-      },
-    },
-    {
-      title: '复核状态',
-      key: 'status',
-      render: (_v, row) => {
-        if (row.review_status === 'teacher_confirmed') return <Tag color="success">已终审</Tag>;
-        if (row.review_status === 'pending_ocr') return <Tag>待初评</Tag>;
-        if (row.review_status === 'ocr_failed') return <Tag color="error">OCR 失败</Tag>;
-        return <Tag color="warning">待复核</Tag>;
-      },
-    },
-  ];
 
   return (
     <div className="space-y-6">

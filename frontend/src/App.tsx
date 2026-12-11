@@ -134,7 +134,7 @@ export default function App(): React.ReactElement {
     detail: '',
     endpoint: '',
   });
-  const { toasts, notify } = useToasts();
+  const { toasts, notify, dismiss } = useToasts();
 
   const aiAvailable = aiStatus.checked && aiStatus.ok;
   const aiUnavailableReason = aiStatus.checking
@@ -759,15 +759,23 @@ export default function App(): React.ReactElement {
         if (isAsync) {
           stopped = true;
           if (pollTimer !== null) window.clearTimeout(pollTimer);
-          // 轮询直到后台批量批改/复测任务完成（running === false）
+          // 轮询直到后台批量批改/复测任务完成（running === false），连续失败 15 次熔断防死循环
+          let consecutiveFailures = 0;
+          const MAX_POLL_FAILURES = 15;
           while (mountedRef.current) {
             await new Promise((r) => window.setTimeout(r, 400));
             if (!mountedRef.current) break;
             const p = await fetchGradeProgress(aid).catch(() => null);
             if (p) {
+              consecutiveFailures = 0;
               finalProgress = p;
               setGradingProgress(p);
               if (!p.running) break;
+            } else {
+              consecutiveFailures += 1;
+              if (consecutiveFailures >= MAX_POLL_FAILURES) {
+                throw new Error('批改进度查询连续失败，请检查后端服务状态后刷新页面');
+              }
             }
           }
           if (finalProgress?.last_error && (finalProgress.succeeded ?? 0) === 0) {
@@ -955,7 +963,13 @@ export default function App(): React.ReactElement {
       return { ok: false, failedStudentNos };
     } finally {
       setBusy(false);
-      window.setTimeout(() => setUploadProgress(null), 800);
+      if (uploadClearTimerRef.current !== null) {
+        window.clearTimeout(uploadClearTimerRef.current);
+      }
+      uploadClearTimerRef.current = window.setTimeout(() => {
+        uploadClearTimerRef.current = null;
+        if (mountedRef.current) setUploadProgress(null);
+      }, 800);
     }
   };
 
@@ -995,7 +1009,7 @@ export default function App(): React.ReactElement {
       setAssignments(await fetchAssignments());
       notify('成功', 'success');
     } catch (err) {
-      notify(`删除答卷失败：${(err as Error)?.message || '请稍后重试'}`, 'error');
+      notify(`批量初评失败：${(err as Error)?.message || '请稍后重试'}`, 'error');
     } finally {
       setBusy(false);
     }
@@ -1215,7 +1229,7 @@ export default function App(): React.ReactElement {
         ) : (
           '正在准备工作台…'
         )}
-        <ToastViewport toasts={toasts} />
+        <ToastViewport toasts={toasts} onDismiss={dismiss} />
       </div>
     );
   }
@@ -1250,7 +1264,7 @@ export default function App(): React.ReactElement {
           isAdmin={currentUser.role === 'admin'}
         />
 
-        <ToastViewport toasts={toasts} />
+        <ToastViewport toasts={toasts} onDismiss={dismiss} />
         <StartupIntroOverlay open={startupIntroOpen} onFinish={() => setStartupIntroOpen(false)} />
 
         {aiStatus.checked && !aiStatus.ok && (

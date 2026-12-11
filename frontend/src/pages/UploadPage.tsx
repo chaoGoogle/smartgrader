@@ -305,6 +305,7 @@ export function UploadPage({
   const statusTag = (s: SubmissionDetail) => {
     if (s.review_status === 'teacher_confirmed') return <Tag color="success">已终审</Tag>;
     if (s.review_status === 'ai_draft') return <Tag color="warning">待复核</Tag>;
+    if (s.review_status === 'ocr_failed') return <Tag color="error">OCR 失败</Tag>;
     return <Tag color="default">待初评</Tag>;
   };
 

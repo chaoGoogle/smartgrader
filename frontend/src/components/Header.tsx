@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { Select } from 'antd';
 import { AssignmentSummary } from '../api/client';
 import { PAGE_TITLES, PageId } from '../types';
@@ -23,6 +23,10 @@ export const Header = React.memo(function Header({
   onOpenLogs,
   pendingCount,
 }: HeaderProps): React.ReactElement {
+  const assignmentOptions = useMemo(
+    () => assignments.map((a) => ({ value: a.id, label: a.title })),
+    [assignments],
+  );
   return (
     <header className="lg-header-bar sticky top-0 z-20 flex h-16 shrink-0 items-center justify-between gap-4 px-6 backdrop-blur-xl">
       <div className="flex min-w-0 items-center gap-3">
@@ -47,7 +51,7 @@ export const Header = React.memo(function Header({
               className="min-w-[200px]"
               value={activeId ?? undefined}
               onChange={(nextId: number) => onSelectAssignment(nextId)}
-              options={assignments.map((a) => ({ value: a.id, label: a.title }))}
+              options={assignmentOptions}
               placeholder="请选择任务"
               showSearch
               optionFilterProp="label"

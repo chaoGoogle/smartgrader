@@ -13,11 +13,26 @@ export default defineConfig({
     sourcemap: false,
     minify: 'esbuild',
     cssMinify: true,
+    chunkSizeWarningLimit: 1200,
     rollupOptions: {
       output: {
-        // antd 拆成独立 vendor chunk：业务页面按路由懒加载，缓存更稳定
-        manualChunks: {
-          antd: ['antd', '@ant-design/icons'],
+        // 细粒度拆分 vendor chunk：React / ui-sdk / antd / liquid-glass 独立缓存，减小主入口体积
+        manualChunks(id) {
+          if (id.includes('node_modules')) {
+            if (id.includes('react-dom') || id.includes('/react/') || id.includes('\\react\\') || id.includes('scheduler')) {
+              return 'react-vendor';
+            }
+            if (id.includes('@ui-sdk')) {
+              return 'ui-sdk';
+            }
+            if (id.includes('antd') || id.includes('@ant-design') || id.includes('rc-')) {
+              return 'antd-vendor';
+            }
+          }
+          if (id.includes('components/liquid-glass') || id.includes('components\\liquid-glass')) {
+            return 'liquid-glass';
+          }
+          return undefined;
         },
       },
     },

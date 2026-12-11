@@ -66,14 +66,16 @@ function ToastIcon({ kind }: { kind: ToastKind }): React.ReactElement {
 
 interface ToastViewportProps {
   toasts: ToastItem[];
+  onDismiss?: (id: number) => void;
 }
 
-export function ToastViewport({ toasts }: ToastViewportProps): React.ReactPortal | null {
+export function ToastViewport({ toasts, onDismiss }: ToastViewportProps): React.ReactPortal | null {
   if (toasts.length === 0 || typeof document === 'undefined') return null;
   return createPortal(
     <div
       role="region"
       aria-label="系统提示"
+      aria-live="polite"
       className="pointer-events-none fixed inset-x-0 top-5 z-50 flex flex-col items-center gap-3 px-4"
     >
       {toasts.map((t) => (
@@ -82,12 +84,22 @@ export function ToastViewport({ toasts }: ToastViewportProps): React.ReactPortal
           blur={4}
           tint={0.86}
           role={t.kind === 'error' ? 'alert' : 'status'}
-          className={`pointer-events-none flex min-w-[128px] max-w-[480px] items-center justify-center gap-2 !rounded-full px-5 py-2.5 text-sm font-medium text-slate-900 ${
+          className={`pointer-events-auto select-text flex min-w-[128px] max-w-[520px] items-center justify-center gap-2 !rounded-full px-5 py-2.5 text-sm font-medium text-slate-900 ${
             t.leaving ? 'toast-leave' : 'toast-enter'
           }`}
         >
           <ToastIcon kind={t.kind} />
           <span className="min-w-0 break-words">{t.message}</span>
+          {onDismiss && (
+            <button
+              type="button"
+              aria-label="关闭提示"
+              onClick={() => onDismiss(t.id)}
+              className="ml-1 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-slate-500 transition hover:bg-slate-200/70 hover:text-slate-800"
+            >
+              ×
+            </button>
+          )}
         </GlassCard>
       ))}
     </div>,
@@ -128,9 +140,10 @@ export function useToasts(autoDismissMs = 4000) {
     (message: string, kind: ToastKind = 'info') => {
       const id = ++seqRef.current;
       setToasts((prev) => [...prev, { id, kind, message }].slice(-MAX_VISIBLE));
+      const delay = kind === 'error' ? Math.max(autoDismissMs, 5500) : autoDismissMs;
       autoTimersRef.current.set(
         id,
-        setTimeout(() => dismiss(id), autoDismissMs),
+        setTimeout(() => dismiss(id), delay),
       );
     },
     [autoDismissMs, dismiss],

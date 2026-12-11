@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import { Button, Card, Checkbox, Empty, Form, Input, InputNumber, Modal, Popconfirm, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { AssignmentSummary } from '../api/client';
@@ -106,34 +106,38 @@ export function OverviewPage({
   };
 
   // 编辑现有任务：把已有标题/课程/满分回填到同一弹窗
-  const openEdit = (a: AssignmentSummary) => {
-    setEditingId(a.id);
-    setTitle(a.title);
-    const known = courseOptions.find((o) => o.value === a.course_name.trim());
-    if (known) {
-      setCourseSelect(a.course_name.trim());
-      setCourseCustom('');
-    } else if (a.course_name.trim()) {
-      setCourseSelect(CUSTOM);
-      setCourseCustom(a.course_name.trim());
-    } else {
-      setCourseSelect(undefined);
-      setCourseCustom('');
-    }
-    const presetScore = [100, 50, 20, 10].includes(a.total_score);
-    if (presetScore) {
-      setScoreSelect(a.total_score);
-    } else {
-      setScoreSelect(CUSTOM);
-      setScoreCustom(a.total_score);
-    }
-    // 回填现有学生名单，避免编辑任务时把名单清空
-    setRosterText((a.roster_json ?? []).map((r) => `${r.student_no},${r.student_name}`).join('\n'));
-    setFormError('');
-    setModalOpen(true);
-  };
+  const openEdit = useCallback(
+    (a: AssignmentSummary) => {
+      setEditingId(a.id);
+      setTitle(a.title);
+      const known = courseOptions.find((o) => o.value === a.course_name.trim());
+      if (known) {
+        setCourseSelect(a.course_name.trim());
+        setCourseCustom('');
+      } else if (a.course_name.trim()) {
+        setCourseSelect(CUSTOM);
+        setCourseCustom(a.course_name.trim());
+      } else {
+        setCourseSelect(undefined);
+        setCourseCustom('');
+      }
+      const presetScore = [100, 50, 20, 10].includes(a.total_score);
+      if (presetScore) {
+        setScoreSelect(a.total_score);
+      } else {
+        setScoreSelect(CUSTOM);
+        setScoreCustom(a.total_score);
+      }
+      // 回填现有学生名单，避免编辑任务时把名单清空
+      setRosterText((a.roster_json ?? []).map((r) => `${r.student_no},${r.student_name}`).join('\n'));
+      setFormError('');
+      setModalOpen(true);
+    },
+    [courseOptions],
+  );
 
   const handleSubmit = async () => {
+    if (busy) return;
     const cleanedTitle = title.trim();
     const cleanedCourse =
       (courseSelect === CUSTOM ? courseCustom.trim() : (courseSelect ?? '').trim()) || '未分类课程';
@@ -170,72 +174,75 @@ export function OverviewPage({
     return <Tag color="warning">{a.pending_review_count} 份待复核</Tag>;
   };
 
-  const columns: ColumnsType<AssignmentSummary> = [
-    {
-      title: '作业名称',
-      dataIndex: 'title',
-      key: 'title',
-      render: (_v, a) => (
-        <div>
-          <div className="font-semibold text-slate-900">{a.title}</div>
-          <div className="text-xs text-slate-600">
-            {a.course_name} · 满分 {a.total_score} 分
+  const columns = useMemo<ColumnsType<AssignmentSummary>>(
+    () => [
+      {
+        title: '作业名称',
+        dataIndex: 'title',
+        key: 'title',
+        render: (_v, a) => (
+          <div>
+            <div className="font-semibold text-slate-900">{a.title}</div>
+            <div className="text-xs text-slate-600">
+              {a.course_name} · 满分 {a.total_score} 分
+            </div>
           </div>
-        </div>
-      ),
-    },
-    {
-      title: '题目数',
-      dataIndex: 'question_count',
-      key: 'question_count',
-      render: (v: number) => `${v} 题`,
-    },
-    {
-      title: '已提交',
-      key: 'submitted',
-      render: (_v, a) =>
-        a.roster_count > 0 ? `${a.submitted_count} / ${a.roster_count} 份` : `${a.submitted_count} 份`,
-    },
-    {
-      title: '终审进度',
-      key: 'confirmed',
-      render: (_v, a) => `${a.confirmed_count} / ${a.submitted_count} 份`,
-    },
-    { title: '状态', key: 'status', render: (_v, a) => statusTag(a) },
-    {
-      title: '操作',
-      key: 'actions',
-      align: 'right',
-      render: (_v, a) => (
-        <div className="flex items-center justify-end gap-2">
-          <Button size="small" disabled={busy} onClick={() => openEdit(a)}>
-            编辑
-          </Button>
-          <Button size="small" onClick={() => void onOpenAssignment(a.id, 'rubric')}>
-            配置题目
-          </Button>
-          <Button size="small" onClick={() => void onOpenAssignment(a.id, 'upload')}>
-            收图
-          </Button>
-          <Button size="small" type="primary" onClick={() => void onOpenAssignment(a.id, 'review')}>
-            复核
-          </Button>
-          <Popconfirm
-            title={`确认删除作业「${a.title}」？`}
-            description={`该操作将永久删除本作业的全部 ${a.question_count} 道题目与 ${a.submitted_count} 份学生答卷成绩，无法恢复。`}
-            okText="确认删除"
-            cancelText="取消"
-            okButtonProps={{ danger: true }}
-            onConfirm={() => void onDeleteAssignment(a.id, a.title)}
-          >
-            <Button size="small" danger disabled={busy}>
-              删除
+        ),
+      },
+      {
+        title: '题目数',
+        dataIndex: 'question_count',
+        key: 'question_count',
+        render: (v: number) => `${v} 题`,
+      },
+      {
+        title: '已提交',
+        key: 'submitted',
+        render: (_v, a) =>
+          a.roster_count > 0 ? `${a.submitted_count} / ${a.roster_count} 份` : `${a.submitted_count} 份`,
+      },
+      {
+        title: '终审进度',
+        key: 'confirmed',
+        render: (_v, a) => `${a.confirmed_count} / ${a.submitted_count} 份`,
+      },
+      { title: '状态', key: 'status', render: (_v, a) => statusTag(a) },
+      {
+        title: '操作',
+        key: 'actions',
+        align: 'right',
+        render: (_v, a) => (
+          <div className="flex items-center justify-end gap-2">
+            <Button size="small" disabled={busy} onClick={() => openEdit(a)}>
+              编辑
             </Button>
-          </Popconfirm>
-        </div>
-      ),
-    },
-  ];
+            <Button size="small" onClick={() => void onOpenAssignment(a.id, 'rubric')}>
+              配置题目
+            </Button>
+            <Button size="small" onClick={() => void onOpenAssignment(a.id, 'upload')}>
+              收图
+            </Button>
+            <Button size="small" type="primary" onClick={() => void onOpenAssignment(a.id, 'review')}>
+              复核
+            </Button>
+            <Popconfirm
+              title={`确认删除作业「${a.title}」？`}
+              description={`该操作将永久删除本作业的全部 ${a.question_count} 道题目与 ${a.submitted_count} 份学生答卷成绩，无法恢复。`}
+              okText="确认删除"
+              cancelText="取消"
+              okButtonProps={{ danger: true }}
+              onConfirm={() => void onDeleteAssignment(a.id, a.title)}
+            >
+              <Button size="small" danger disabled={busy}>
+                删除
+              </Button>
+            </Popconfirm>
+          </div>
+        ),
+      },
+    ],
+    [busy, onDeleteAssignment, onOpenAssignment, openEdit],
+  );
 
   return (
     <div className="space-y-6">

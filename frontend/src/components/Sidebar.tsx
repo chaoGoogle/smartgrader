@@ -50,6 +50,7 @@ export const Sidebar = React.memo(function Sidebar({
 
   return (
     <aside
+      aria-label="主侧边栏"
       className={`lg-sidebar-shell sticky top-0 flex h-screen shrink-0 flex-col rounded-r-3xl text-slate-200 transition-all duration-200 ${
         collapsed ? 'w-16 px-2 py-4' : 'w-60 p-4'
       }`}
@@ -82,7 +83,7 @@ export const Sidebar = React.memo(function Sidebar({
         </GlassButton>
       )}
 
-      <nav className="flex flex-1 flex-col gap-2">
+      <nav aria-label="主导航" className="flex flex-1 flex-col gap-2">
         {NAV_ITEMS.map((nav) => {
           const badge = getBadge(nav.id);
           const active = page === nav.id;
@@ -93,6 +94,7 @@ export const Sidebar = React.memo(function Sidebar({
               material={active ? 'tinted' : 'clear'}
               tint={active ? undefined : 0.14}
               title={nav.label}
+              aria-current={active ? 'page' : undefined}
               onClick={() => onNavigate(nav.id)}
               className={`w-full rounded-2xl ${
                 collapsed ? '!justify-center !px-0' : '!justify-between !px-3.5'
