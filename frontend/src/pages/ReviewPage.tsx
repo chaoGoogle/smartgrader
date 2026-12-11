@@ -256,10 +256,15 @@ function renderHighlightedBits(bits: string, mismatchIndices: number[]): React.R
   );
 }
 
+const stepDiffColumnsCache = new Map<string, ColumnsType<StepDiff>>();
+
 function getStepDiffColumns(pluginId?: string): ColumnsType<StepDiff> {
+  const cacheKey = pluginId || '__default__';
+  const cached = stepDiffColumnsCache.get(cacheKey);
+  if (cached) return cached;
   const isBooth = pluginId === 'booth_mul';
   const isDiv = pluginId === 'restoring_div';
-  return [
+  const cols: ColumnsType<StepDiff> = [
     { title: '轮次', dataIndex: 'step', key: 'step', render: (v: number) => `第${v}轮` },
     {
       title: isDiv ? '商位' : '操作',
@@ -322,6 +327,8 @@ function getStepDiffColumns(pluginId?: string): ColumnsType<StepDiff> {
       },
     },
   ];
+  stepDiffColumnsCache.set(cacheKey, cols);
+  return cols;
 }
 
 export function ReviewPage({

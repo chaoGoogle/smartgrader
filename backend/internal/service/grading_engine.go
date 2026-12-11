@@ -1916,39 +1916,73 @@ func persistSubmissionGradesMultiPage(
 	}
 	partialFailedSummary := strings.Join(failedPageLabels, "、")
 
-	// 读取已有单题人工调分与手动页码绑定，避免重评 ai_draft 答卷时无条件抹除教师已做的人工修改。
+	// 读取已有单题人工调分、L3 勾选清单与手动页码绑定（仅对未终审 ai_draft 生效，已终审单份复测允许全量重置）。
 	type preservedGradeEdit struct {
 		teacherAdjusted bool
 		finalScore      *float64
 		manualPageIdx   *int
+		checklistJSON   string
 	}
 	preserved := make(map[int64]preservedGradeEdit)
-	if oldRows, qErr := conn.Query(
-		`SELECT question_id, teacher_adjusted, final_score, question_page_index
-		   FROM submission_question_grades WHERE submission_id = ?`,
-		sub.ID,
-	); qErr == nil {
-		for oldRows.Next() {
-			var qid int64
-			var ta int
-			var fs sql.NullFloat64
-			var mpi sql.NullInt64
-			if oldRows.Scan(&qid, &ta, &fs, &mpi) == nil {
-				pe := preservedGradeEdit{teacherAdjusted: ta != 0}
-				if fs.Valid {
-					v := fs.Float64
-					pe.finalScore = &v
-				}
-				if mpi.Valid {
-					v := int(mpi.Int64)
-					pe.manualPageIdx = &v
-				}
-				if pe.teacherAdjusted || pe.manualPageIdx != nil {
-					preserved[qid] = pe
+	if sub.ReviewStatus != model.StatusTeacherConfirmed {
+		if oldRows, qErr := conn.Query(
+			`SELECT question_id, teacher_adjusted, final_score, question_page_index, checklist_state_json
+			   FROM submission_question_grades WHERE submission_id = ?`,
+			sub.ID,
+		); qErr == nil {
+			for oldRows.Next() {
+				var qid int64
+				var ta int
+				var fs sql.NullFloat64
+				var mpi sql.NullInt64
+				var chk string
+				if oldRows.Scan(&qid, &ta, &fs, &mpi, &chk) == nil {
+					pe := preservedGradeEdit{
+						teacherAdjusted: ta != 0,
+						checklistJSON:   chk,
+					}
+					if fs.Valid {
+						v := fs.Float64
+						pe.finalScore = &v
+					}
+					if mpi.Valid {
+						v := int(mpi.Int64)
+						pe.manualPageIdx = &v
+					}
+					if pe.teacherAdjusted || pe.manualPageIdx != nil {
+						preserved[qid] = pe
+					}
 				}
 			}
+			_ = oldRows.Close()
 		}
-		_ = oldRows.Close()
+	}
+
+	// 若某题已有教师手动绑定的页码，在评分前优先按绑定页重新切段与评分，保证页码、正文、得分三者严格一致。
+	for idx := range questions {
+		pe, ok := preserved[questions[idx].ID]
+		if !ok || pe.manualPageIdx == nil {
+			continue
+		}
+		targetPage := *pe.manualPageIdx
+		if targetPage < 0 || targetPage >= len(pages) || targetPage == matched[idx].pageArrayIdx {
+			continue
+		}
+		pRes := pages[targetPage]
+		slices := splitQuestionTexts(questions, pRes.Blocks, pRes.FullText)
+		sl := slices[idx]
+		if strings.TrimSpace(sl.Text) == "" && strings.TrimSpace(pRes.FullText) != "" {
+			var bbox []float64
+			if len(pRes.Blocks) > 0 {
+				bbox = pRes.Blocks[0].BlockBBox
+			}
+			sl = questionTextSlice{Text: strings.TrimSpace(pRes.FullText), BBox: bbox}
+		}
+		matched[idx] = matchedQuestionPage{
+			pageArrayIdx: targetPage,
+			pageIndex:    pRes.PageIndex,
+			slice:        sl,
+		}
 	}
 
 	// Compute all question outcomes (may invoke LLM or crop image) before opening DB transaction.
@@ -2144,9 +2178,9 @@ func persistSubmissionGradesMultiPage(
 			if pe.teacherAdjusted && pe.finalScore != nil {
 				finalScoreVal = *pe.finalScore
 				teacherAdjInt = 1
-			}
-			if pe.manualPageIdx != nil && *pe.manualPageIdx >= 0 && *pe.manualPageIdx < len(pages) {
-				pageIdxVal = *pe.manualPageIdx
+				if strings.TrimSpace(pe.checklistJSON) != "" && strings.TrimSpace(pe.checklistJSON) != "[]" {
+					checklistBytes = []byte(pe.checklistJSON)
+				}
 			}
 		}
 

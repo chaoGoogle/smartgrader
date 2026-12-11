@@ -36,16 +36,34 @@ export function LogDrawer({ open, onClose, isAdmin }: LogDrawerProps): React.Rea
   const lastIdRef = useRef<number>(0);
   const listRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef<boolean>(true);
+  const inFlightRef = useRef<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const loadLogs = useCallback(async (incremental: boolean) => {
+    if (incremental && inFlightRef.current) return;
+    inFlightRef.current = true;
     try {
       if (!incremental) setLoading(true);
       const res = await fetchSystemLogs(incremental ? lastIdRef.current : 0, '', 400);
+      if (!mountedRef.current) return;
       setErrorMsg(null);
       // 后端重启后自增 ID 重置为小于 lastIdRef：自动归零并重新全量拉取，避免日志永久停更
       if (incremental && res.last_id < lastIdRef.current) {
         lastIdRef.current = 0;
         const fresh = await fetchSystemLogs(0, '', 400);
+        if (!mountedRef.current) return;
         lastIdRef.current = fresh.last_id;
         setEntries(fresh.entries ?? []);
         return;
@@ -66,9 +84,12 @@ export function LogDrawer({ open, onClose, isAdmin }: LogDrawerProps): React.Rea
         });
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '读取运行日志失败');
+      if (mountedRef.current) {
+        setErrorMsg(err instanceof Error ? err.message : '读取运行日志失败');
+      }
     } finally {
-      if (!incremental) setLoading(false);
+      inFlightRef.current = false;
+      if (!incremental && mountedRef.current) setLoading(false);
     }
   }, []);
 
@@ -85,6 +106,11 @@ export function LogDrawer({ open, onClose, isAdmin }: LogDrawerProps): React.Rea
     }, 2500);
     return () => window.clearInterval(timer);
   }, [open, autoRefresh, loadLogs]);
+
+  const errorCount = useMemo(
+    () => entries.filter((e) => e.level === 'ERROR').length,
+    [entries],
+  );
 
   const filtered = useMemo(() => {
     const q = keyword.trim().toLowerCase();
@@ -112,8 +138,15 @@ export function LogDrawer({ open, onClose, isAdmin }: LogDrawerProps): React.Rea
       .join('\n');
     try {
       await navigator.clipboard.writeText(text);
+      if (!mountedRef.current) return;
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) setCopied(false);
+      }, 1800);
     } catch {
       // Clipboard unavailable in some non-HTTPS contexts
     }
@@ -191,7 +224,7 @@ export function LogDrawer({ open, onClose, isAdmin }: LogDrawerProps): React.Rea
             { label: `全部 (${entries.length})`, value: 'ALL' },
             { label: 'INFO', value: 'INFO' },
             { label: 'WARN', value: 'WARN' },
-            { label: `ERROR (${entries.filter((e) => e.level === 'ERROR').length})`, value: 'ERROR' },
+            { label: `ERROR (${errorCount})`, value: 'ERROR' },
           ]}
         />
         <Input
