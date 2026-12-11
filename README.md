@@ -45,7 +45,7 @@ AI 永远只是助教，教师掌握最终裁量权：
 
 ### 3. 纯 Go 零依赖单文件部署 + 本地优先 AI（数据不出校园）
 - **极简运行态**：后端采用 **纯 Go（`CGO_ENABLED=0`）+ 纯 Go SQLite（`modernc.org/sqlite`）**，零 Python 环境依赖、零 CGO 烦恼；可一键编译为前后端合一的**单文件 `SmartGrader.exe`（约 17 MB）**，发给助教双击即用。
-- **本地大模型防 OOM 调度**：原生适配 LM Studio / Ollama / vLLM 等本地多模态推理框架，自动执行 EXIF 旋正、长边缩放与单图无历史上下文顺序推理，消费级显卡也能稳定批改整班答卷。
+- **本地大模型防 OOM 调度**：原生适配 **LM Studio**（推荐加载 `mbocr` 多模态模型），统一通过 OpenAI 兼容 `/v1/chat/completions` 完成手写 OCR 逐行转写与语义精修，无需额外部署独立 OCR 服务；自动执行 EXIF 旋正、长边缩放与单图无历史上下文顺序推理，消费级显卡也能稳定批改整班答卷。
 - **连通性守卫与实时日志抽屉**：内置 AI 引擎连通性检测与可搜索、自动脱敏（API Key / Bearer Token）的实时运行日志抽屉，排查问题一目了然。
 
 ### 4. 现代 Liquid Glass 视觉体验
@@ -60,7 +60,7 @@ SmartGrader 从底层设计就坚持**开放、中立、可扩展**：
 | 开放维度 | 能力说明 |
 | :--- | :--- |
 | **学科开放（不限于 408）** | 新建任务与题目时可自由编写题面、标准答案、上传标准参考图、自定义 Prompt 或让 AI 自动推导采分核查清单——**无需改一行代码**即可批改操作系统、计算机网络、数据结构、微机原理、高数/物理等手写作业。 |
-| **模型开放（Model-Agnostic）** | 全面兼容 OpenAI `/v1/chat/completions` 协议，自由切换本地 **LM Studio / Ollama / vLLM** 或云端 **DeepSeek / Qwen / OpenAI / Gemini**；OCR 同时兼容多模态直连与 `POST /layout-parsing` 协议服务。 |
+| **模型开放（Model-Agnostic）** | 全面兼容 OpenAI `/v1/chat/completions` 协议，默认直连本地 **LM Studio（`mbocr` 模型）** 统一完成视觉转写与语义批改，亦支持切换 Ollama / vLLM 或云端 DeepSeek / Qwen / OpenAI / Gemini 等多模态模型。 |
 | **插件开放（Verifier 路由）** | 后端 `backend/internal/verifiers/` 采用标准化验算接口与路由器，开发者可按需扩展任意确定性验算插件（如 IEEE 754 浮点转换、子网划分、银行家算法、卡诺图化简等）。 |
 | **数据开放（标准格式导入导出）** | 支持 Excel / CSV 一键导入学生名单（自动识别列头、学号去重），答卷图片 SHA-256 去重与四级派生存储，最终一键导出标准 `.xlsx` 双 Sheet 成绩单与学情统计。 |
 | **协议开放（MIT License）** | 完全开源，可自由用于高校教学、助教团队私有化部署、教研二次开发与商业集成。 |
@@ -74,7 +74,7 @@ flowchart LR
     A["教师 / 助教浏览器<br/>React 18 + Liquid Glass + AntD 5"] -->|REST API / Cookie JWT| B["纯 Go 单文件服务<br/>net/http + 内嵌 SPA"]
     B --> C["图像流水线<br/>EXIF 旋正 / SHA-256 去重 / 四级派生 / ROI 裁切"]
     B --> D["分级批改引擎<br/>并发调度 + 题号切段 + 得分点对齐"]
-    D -->|L1/L3 视觉转写与语义精修| E["OpenAI 兼容多模态 LLM / OCR<br/>LM Studio · Ollama · vLLM · 云端 API"]
+    D -->|L1/L3 视觉转写与语义精修| E["LM Studio (mbocr)<br/>OpenAI 兼容多模态端点"]
     D -->|L2 确定性逐位验算| F["插件化 Verifiers<br/>原码乘 · Booth · 恢复余数除 · Cache"]
     B --> G["纯 Go SQLite (WAL)<br/>+ 本地对象存储"]
     B --> H["Excelize 双 Sheet 导出<br/>+ 实时脱敏日志抽屉"]
@@ -101,10 +101,10 @@ flowchart LR
 ### 环境要求
 - **Go** `1.24+`（推荐 Go `1.27+`，`CGO_ENABLED=0` 无需 GCC/C 编译器）
 - **Node.js** `20+`（仅前端开发/构建时需要；使用单文件二进制运行无需 Node）
-- **AI 引擎**（任选其一）：
-  - 本地多模态服务：如 [LM Studio](https://lmstudio.ai/) / [Ollama](https://ollama.com/) / vLLM（默认直连 `http://127.0.0.1:1234/v1`）
-  - 云端 OpenAI 兼容 API：如 DeepSeek / Qwen / OpenAI / Gemini 等
-  - 无模型体验：端点不可达时自动平滑降级，完整体验工作台交互
+- **AI 引擎**（开箱推荐）：
+  - **本地 LM Studio + `mbocr` 模型**（默认直连 `http://127.0.0.1:1234/v1`，手写识别与语义批改共用同一多模态端点，无需部署额外 OCR 引擎）
+  - 也兼容其他 OpenAI `/v1/chat/completions` 多模态服务（如 Ollama / vLLM / 云端 API）
+  - 端点未启动时系统提供连通性守卫提示，并支持基础工作台界面预览
 
 ### 方式一：Windows 一键启动（推荐）
 
