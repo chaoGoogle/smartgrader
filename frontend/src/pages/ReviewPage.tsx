@@ -161,13 +161,16 @@ function ScorePointDetailPanel({ grade }: { grade: SubmissionDetail['question_gr
   }
   if (points.length === 0) return null;
   const hitCount = points.filter((p) => p.status === 'hit' || p.status === 'partial').length;
+  const manualCount = points.filter((p) => p.status === 'manual').length;
+  const missCount = points.filter((p) => p.status === 'miss').length;
   return (
     <div className="mt-3 rounded-xl border border-slate-200 bg-white p-3">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
         <span className="text-xs font-semibold text-slate-800">得分点明细（{points.length}）</span>
         <span className="text-[11px] text-slate-600">
-          命中 <strong className="text-emerald-800">{hitCount}</strong> · 未中/待核{' '}
-          <strong className="text-rose-800">{points.length - hitCount}</strong> · 不符可直接改分
+          命中 <strong className="text-emerald-800">{hitCount}</strong> · 待核{' '}
+          <strong className="text-amber-700">{manualCount}</strong> · 未中{' '}
+          <strong className="text-rose-800">{missCount}</strong> · 不符可直接改分
         </span>
       </div>
       <ul className="space-y-1.5">
@@ -377,19 +380,6 @@ export function ReviewPage({
       setCenterView('image');
     }
   }, [currentSub?.id]);
-
-  // 静默预加载当前答卷的下一页与下一位学生首页预览图，消除翻页/切人短暂白屏
-  useEffect(() => {
-    const urls: string[] = [];
-    const nextPageUrl = currentSub?.pages[pageIdx + 1]?.preview_url;
-    if (nextPageUrl) urls.push(nextPageUrl);
-    const nextSubFirstUrl = reviewQueue[safeIdx + 1]?.pages[0]?.preview_url;
-    if (nextSubFirstUrl) urls.push(nextSubFirstUrl);
-    for (const u of urls) {
-      const img = new Image();
-      img.src = u;
-    }
-  }, [currentSub, pageIdx, reviewQueue, safeIdx]);
 
   // 查找下一份未终审答卷索引（从当前索引之后循环查找）
   const nextPendingIdx = useMemo(() => {

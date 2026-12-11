@@ -133,6 +133,28 @@ export function UploadPage({
     );
   };
 
+  // 补导或更新花名册后，自动为待上传队列中尚未绑定学生的照片重跑学号匹配
+  useEffect(() => {
+    if (studentIndex.size === 0) return;
+    const knownNos = new Set<string>(studentIndex.keys());
+    setPending((prev) => {
+      let changed = false;
+      const next = prev.map((item) => {
+        if (item.studentNo) return item;
+        const autoNo = matchStudentNoFromFilename(item.file.name, knownNos);
+        if (!autoNo) return item;
+        changed = true;
+        return {
+          ...item,
+          studentNo: autoNo,
+          studentName: studentIndex.get(autoNo) || '',
+          matched: true,
+        };
+      });
+      return changed ? next : prev;
+    });
+  }, [studentIndex]);
+
   // 待上传队列按学号分组：确认批量上传时每组创建一个学生提交。
   const batchGroups = useMemo(() => {
     const map = new Map<string, { student_no: string; student_name: string; files: File[] }>();

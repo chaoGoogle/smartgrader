@@ -220,6 +220,20 @@ export default function App(): React.ReactElement {
   );
 
   const reauthPromiseRef = useRef<Promise<void> | null>(null);
+  const lastSyncedSubIdRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const gradeClearTimerRef = useRef<number | null>(null);
+  const uploadClearTimerRef = useRef<number | null>(null);
+  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (gradeClearTimerRef.current !== null) window.clearTimeout(gradeClearTimerRef.current);
+      if (uploadClearTimerRef.current !== null) window.clearTimeout(uploadClearTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
@@ -239,49 +253,94 @@ export default function App(): React.ReactElement {
     return () => setUnauthorizedHandler(null);
   }, [bootstrap]);
 
-  useEffect(() => {
-    bootstrap().catch(() => {
+  const runInitialBootstrap = useCallback(() => {
+    setBootstrapError(null);
+    bootstrap().catch((err) => {
       setAuthChecked(true);
-      notify('失败', 'error');
+      const msg = (err as Error)?.message || '请确认后端服务已启动';
+      setBootstrapError(msg);
+      notify(`初始化失败：${msg}`, 'error');
     });
   }, [bootstrap]);
+
+  useEffect(() => {
+    runInitialBootstrap();
+  }, [runInitialBootstrap]);
 
   const currentSub = reviewQueue[reviewIdx] ?? reviewQueue[0] ?? null;
 
   useEffect(() => {
-    if (!currentSub) return;
-    const nextScores: Record<number, number> = {};
-    const nextDrafts: Record<number, string> = {};
-    const nextChecks: Record<number, L3CheckItem[]> = {};
-    for (const g of currentSub.question_grades) {
-      nextScores[g.question_id] = g.final_score;
-      nextDrafts[g.question_id] = String(g.final_score);
-      if (g.checklist_state_json?.length) {
-        nextChecks[g.question_id] = g.checklist_state_json;
-      }
+    if (!currentSub) {
+      lastSyncedSubIdRef.current = null;
+      return;
     }
-    setScoreEdits(nextScores);
-    setScoreDrafts(nextDrafts);
-    setChecklistEdits(nextChecks);
-    setTeacherComment(currentSub.teacher_comment || '');
+    const isSameSub = lastSyncedSubIdRef.current === currentSub.id;
+    lastSyncedSubIdRef.current = currentSub.id;
+    if (!isSameSub) {
+      const nextScores: Record<number, number> = {};
+      const nextDrafts: Record<number, string> = {};
+      const nextChecks: Record<number, L3CheckItem[]> = {};
+      for (const g of currentSub.question_grades) {
+        nextScores[g.question_id] = g.final_score;
+        nextDrafts[g.question_id] = String(g.final_score);
+        if (g.checklist_state_json?.length) {
+          nextChecks[g.question_id] = g.checklist_state_json;
+        }
+      }
+      setScoreEdits(nextScores);
+      setScoreDrafts(nextDrafts);
+      setChecklistEdits(nextChecks);
+      setTeacherComment(currentSub.teacher_comment || '');
+    } else {
+      // 同一份答卷刷新（如单题改判）时，仅补充新增题目字段，保留教师尚未提交的改分与勾选
+      setScoreEdits((prev) => {
+        const next = { ...prev };
+        for (const g of currentSub.question_grades) {
+          if (!(g.question_id in next)) next[g.question_id] = g.final_score;
+        }
+        return next;
+      });
+      setScoreDrafts((prev) => {
+        const next = { ...prev };
+        for (const g of currentSub.question_grades) {
+          if (!(g.question_id in next)) next[g.question_id] = String(g.final_score);
+        }
+        return next;
+      });
+      setChecklistEdits((prev) => {
+        const next = { ...prev };
+        for (const g of currentSub.question_grades) {
+          if (g.checklist_state_json?.length && !(g.question_id in next)) {
+            next[g.question_id] = g.checklist_state_json;
+          }
+        }
+        return next;
+      });
+    }
   }, [currentSub]);
 
   const previewUrls = useMemo(
     () => reviewQueue.map((s) => s.pages[0]?.preview_url),
     [reviewQueue],
   );
-  usePrefetchNext(previewUrls, reviewIdx, 2);
+  const currentSubExtraPageUrls = useMemo(
+    () => (currentSub?.pages ? currentSub.pages.slice(1).map((p) => p.preview_url) : []),
+    [currentSub],
+  );
+  usePrefetchNext(previewUrls, reviewIdx, 2, currentSubExtraPageUrls);
 
   const handleSelectAssignment = useCallback(
-    async (aid: number) => {
+    async (aid: number): Promise<boolean> => {
       setActiveId(aid);
       setReviewIdx(0);
       setSelectedQuestionIdx(0);
       setReviewMode('paper');
       try {
         await refreshActiveAssignment(aid);
-      } catch {
-        notify('失败', 'error');
+        return true;
+      } catch (err) {
+        notify(`切换任务失败：${(err as Error)?.message || '请稍后重试'}`, 'error');
+        return false;
       }
     },
     [refreshActiveAssignment],
@@ -289,8 +348,10 @@ export default function App(): React.ReactElement {
 
   const handleOpenAssignment = useCallback(
     async (aid: number, targetPage: PageId) => {
-      await handleSelectAssignment(aid);
-      setPage(targetPage);
+      const ok = await handleSelectAssignment(aid);
+      if (ok) {
+        setPage(targetPage);
+      }
     },
     [handleSelectAssignment],
   );
@@ -303,8 +364,10 @@ export default function App(): React.ReactElement {
     with_examples?: boolean;
   }): Promise<boolean> => {
     setBusy(true);
+    let createdId: number | null = null;
     try {
       const created = await createAssignment(payload);
+      createdId = created.id;
       // 计组特殊优化：勾选时一键附带经典 4 题模板（CISC/RISC · Cache · 原码乘 · 图 3.13）
       if (payload.with_examples) {
         for (const q of COMPS_EXAMPLE_QUESTIONS) {
@@ -320,6 +383,16 @@ export default function App(): React.ReactElement {
       setPage('rubric');
       return true;
     } catch (err) {
+      if (createdId !== null) {
+        // 作业已建但建题中途失败：刷新任务列表并选中已建作业，防止产生隐形孤儿任务
+        try {
+          setAssignments(await fetchAssignments());
+          setActiveId(createdId);
+          await refreshActiveAssignment(createdId);
+        } catch {
+          // ignore secondary refresh error
+        }
+      }
       notify(`创建任务失败：${(err as Error)?.message || '请稍后重试'}`, 'error');
       return false;
     } finally {
@@ -377,12 +450,15 @@ export default function App(): React.ReactElement {
 
   const handleCreateQuestion = async (payload: QuestionPayload): Promise<boolean> => {
     if (!activeId) return false;
+    const targetAid = activeId;
     setBusy(true);
     try {
-      await createQuestion(activeId, payload);
-      await refreshActiveAssignment(activeId);
+      const created = await createQuestion(targetAid, payload);
+      const d = await fetchAssignmentDetail(targetAid);
+      await refreshActiveAssignment(targetAid);
       setAssignments(await fetchAssignments());
-      setSelectedQuestionIdx((detail?.questions.length ?? 0));
+      const newIdx = d.questions.findIndex((q) => q.id === created.id);
+      setSelectedQuestionIdx(newIdx >= 0 ? newIdx : Math.max(0, d.questions.length - 1));
       notify('成功', 'success');
       return true;
     } catch (err) {
@@ -459,31 +535,37 @@ export default function App(): React.ReactElement {
       notify(aiUnavailableReason, 'error');
       return;
     }
+    const targetAid = activeId;
     setBusy(true);
     try {
       let count = 0;
-      await runAsyncGradeJob(activeId, async () => {
-        const res = await regradeAllAssignment(activeId, { include_confirmed: false, force_ocr: false });
+      await runAsyncGradeJob(targetAid, async () => {
+        const res = await regradeAllAssignment(targetAid, { include_confirmed: false, force_ocr: false });
         if (typeof res?.regraded_count === 'number') count = res.regraded_count;
         return Boolean(res?.accepted);
       }, (final) => {
         if (final && typeof final.succeeded === 'number') count = final.succeeded;
       });
+      const seq = ++refreshSeqRef.current;
       const controller = new AbortController();
       inflightAbortRef.current?.abort();
       inflightAbortRef.current = controller;
       const [d, q, a, list] = await Promise.all([
-        fetchAssignmentDetail(activeId, controller.signal),
-        fetchReviewQueue(activeId, controller.signal),
-        fetchAnalytics(activeId, controller.signal),
+        fetchAssignmentDetail(targetAid, controller.signal),
+        fetchReviewQueue(targetAid, controller.signal),
+        fetchAnalytics(targetAid, controller.signal),
         fetchAssignments(controller.signal),
       ]);
-      setDetail(d);
-      setReviewQueue(q.items);
-      setAnalytics(a);
-      setAssignments(list);
+      if (seq === refreshSeqRef.current) {
+        lastSyncedSubIdRef.current = null;
+        setDetail(d);
+        setReviewQueue(q.items);
+        setAnalytics(a);
+        setAssignments(list);
+      }
       notify(`AI 复测完成 ${count} 份（已终审成绩已自动保护）`, 'success');
     } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return;
       notify((err as Error)?.message || 'AI 复测失败', 'error');
     } finally {
       setBusy(false);
@@ -496,25 +578,30 @@ export default function App(): React.ReactElement {
       notify(aiUnavailableReason, 'error');
       return false;
     }
+    const targetAid = activeId;
     setBusy(true);
     try {
       await regradeGrade(subId, gradeId, pageIndex);
+      const seq = ++refreshSeqRef.current;
       const controller = new AbortController();
       inflightAbortRef.current?.abort();
       inflightAbortRef.current = controller;
       const [d, q, a, list] = await Promise.all([
-        fetchAssignmentDetail(activeId, controller.signal),
-        fetchReviewQueue(activeId, controller.signal),
-        fetchAnalytics(activeId, controller.signal),
+        fetchAssignmentDetail(targetAid, controller.signal),
+        fetchReviewQueue(targetAid, controller.signal),
+        fetchAnalytics(targetAid, controller.signal),
         fetchAssignments(controller.signal),
       ]);
-      setDetail(d);
-      setReviewQueue(q.items);
-      setAnalytics(a);
-      setAssignments(list);
+      if (seq === refreshSeqRef.current) {
+        setDetail(d);
+        setReviewQueue(q.items);
+        setAnalytics(a);
+        setAssignments(list);
+      }
       notify('成功', 'success');
       return true;
     } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return false;
       notify(`失败：${(err as Error).message || '重判失败'}`, 'error');
       return false;
     } finally {
@@ -529,26 +616,32 @@ export default function App(): React.ReactElement {
       notify(aiUnavailableReason, 'error');
       return;
     }
+    const targetAid = activeId;
     setBusy(true);
     try {
       await regradeSubmission(currentSub.id, {
         force_ocr: currentSub.review_status === 'ocr_failed',
       });
+      const seq = ++refreshSeqRef.current;
       const controller = new AbortController();
       inflightAbortRef.current?.abort();
       inflightAbortRef.current = controller;
       const [d, q, a, list] = await Promise.all([
-        fetchAssignmentDetail(activeId, controller.signal),
-        fetchReviewQueue(activeId, controller.signal),
-        fetchAnalytics(activeId, controller.signal),
+        fetchAssignmentDetail(targetAid, controller.signal),
+        fetchReviewQueue(targetAid, controller.signal),
+        fetchAnalytics(targetAid, controller.signal),
         fetchAssignments(controller.signal),
       ]);
-      setDetail(d);
-      setReviewQueue(q.items);
-      setAnalytics(a);
-      setAssignments(list);
+      if (seq === refreshSeqRef.current) {
+        lastSyncedSubIdRef.current = null;
+        setDetail(d);
+        setReviewQueue(q.items);
+        setAnalytics(a);
+        setAssignments(list);
+      }
       notify('本份 AI 复测完成', 'success');
     } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return;
       notify(`失败：${(err as Error).message || '复测失败'}`, 'error');
     } finally {
       setBusy(false);
@@ -621,13 +714,17 @@ export default function App(): React.ReactElement {
     }
   };
 
-  // 批量初评：边跑边轮询后端进度，前端展示进度条（含当前学生/题目）
+  // 批量初评：串行链式轮询防重叠 + 卸载/新任务自动清理进度定时器
   const runAsyncGradeJob = useCallback(
     async (
       aid: number,
       trigger: () => Promise<boolean>,
       onFinish?: (final: GradeProgress | null) => void,
     ) => {
+      if (gradeClearTimerRef.current !== null) {
+        window.clearTimeout(gradeClearTimerRef.current);
+        gradeClearTimerRef.current = null;
+      }
       setGradingProgress({
         assignment_id: aid,
         running: true,
@@ -638,20 +735,34 @@ export default function App(): React.ReactElement {
         current_question: '',
       });
       let finalProgress: GradeProgress | null = null;
-      const timer = window.setInterval(() => {
-        void fetchGradeProgress(aid)
-          .then((p) => {
-            finalProgress = p;
-            setGradingProgress(p);
-          })
-          .catch(() => undefined);
-      }, 600);
+      let stopped = false;
+      let pollTimer: number | null = null;
+      const schedulePoll = () => {
+        if (stopped || !mountedRef.current) return;
+        pollTimer = window.setTimeout(() => {
+          void fetchGradeProgress(aid)
+            .then((p) => {
+              if (!stopped && mountedRef.current) {
+                finalProgress = p;
+                setGradingProgress(p);
+              }
+            })
+            .catch(() => undefined)
+            .finally(() => {
+              if (!stopped && mountedRef.current) schedulePoll();
+            });
+        }, 600);
+      };
+      schedulePoll();
       try {
         const isAsync = await trigger();
         if (isAsync) {
+          stopped = true;
+          if (pollTimer !== null) window.clearTimeout(pollTimer);
           // 轮询直到后台批量批改/复测任务完成（running === false）
-          for (;;) {
+          while (mountedRef.current) {
             await new Promise((r) => window.setTimeout(r, 400));
+            if (!mountedRef.current) break;
             const p = await fetchGradeProgress(aid).catch(() => null);
             if (p) {
               finalProgress = p;
@@ -664,14 +775,20 @@ export default function App(): React.ReactElement {
           }
         }
       } finally {
-        window.clearInterval(timer);
-        const latest = await fetchGradeProgress(aid).catch(() => finalProgress);
-        if (latest) {
-          finalProgress = latest;
-          setGradingProgress(latest);
+        stopped = true;
+        if (pollTimer !== null) window.clearTimeout(pollTimer);
+        if (mountedRef.current) {
+          const latest = await fetchGradeProgress(aid).catch(() => finalProgress);
+          if (latest && mountedRef.current) {
+            finalProgress = latest;
+            setGradingProgress(latest);
+          }
+          onFinish?.(finalProgress);
+          gradeClearTimerRef.current = window.setTimeout(() => {
+            gradeClearTimerRef.current = null;
+            if (mountedRef.current) setGradingProgress(null);
+          }, 1200);
         }
-        onFinish?.(finalProgress);
-        window.setTimeout(() => setGradingProgress(null), 1200);
       }
     },
     [],
@@ -747,6 +864,10 @@ export default function App(): React.ReactElement {
     mode: 'replace' | 'append' = 'replace',
   ): Promise<boolean> => {
     if (files.length === 0 || !activeId) return false;
+    if (uploadClearTimerRef.current !== null) {
+      window.clearTimeout(uploadClearTimerRef.current);
+      uploadClearTimerRef.current = null;
+    }
     setBusy(true);
     setUploadProgress({ currentFile: 1, total: files.length, percent: 0 });
     try {
@@ -759,9 +880,9 @@ export default function App(): React.ReactElement {
       setAssignments(await fetchAssignments());
       if (autoGrade) {
         await runGradingWithProgress(activeId);
+        await refreshActiveAssignment(activeId);
+        setAssignments(await fetchAssignments());
       }
-      await refreshActiveAssignment(activeId);
-      setAssignments(await fetchAssignments());
       notify(mode === 'append' ? '已追加页并保存' : '上传成功', 'success');
       return true;
     } catch (err) {
@@ -769,7 +890,10 @@ export default function App(): React.ReactElement {
       return false;
     } finally {
       setBusy(false);
-      window.setTimeout(() => setUploadProgress(null), 800);
+      uploadClearTimerRef.current = window.setTimeout(() => {
+        uploadClearTimerRef.current = null;
+        if (mountedRef.current) setUploadProgress(null);
+      }, 800);
     }
   };
 
@@ -870,8 +994,8 @@ export default function App(): React.ReactElement {
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
       notify('成功', 'success');
-    } catch {
-      notify('失败', 'error');
+    } catch (err) {
+      notify(`删除答卷失败：${(err as Error)?.message || '请稍后重试'}`, 'error');
     } finally {
       setBusy(false);
     }
@@ -886,8 +1010,8 @@ export default function App(): React.ReactElement {
       setAssignments(await fetchAssignments());
       setReviewIdx(0);
       notify('成功', 'success');
-    } catch {
-      notify('失败', 'error');
+    } catch (err) {
+      notify(`删除答卷失败：${(err as Error)?.message || '请稍后重试'}`, 'error');
     } finally {
       setBusy(false);
     }
@@ -958,7 +1082,7 @@ export default function App(): React.ReactElement {
       notify('成功', 'success');
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
-      notify('失败', 'error');
+      notify(`终审确认失败：${(err as Error)?.message || '请稍后重试'}`, 'error');
     } finally {
       setBusy(false);
     }
@@ -999,7 +1123,11 @@ export default function App(): React.ReactElement {
   const handleTestOcr = async (override?: ProbeOverridePayload): Promise<ConnectionProbe | null> => {
     try {
       const probe = await testOcrConnection(override);
-      if (!override || override.llm_api_base_url === runtimeSettings?.llm_api_base_url) {
+      const matchesCurrent =
+        !override ||
+        (override.llm_api_base_url === runtimeSettings?.llm_api_base_url &&
+          (override.llm_model_name ?? '') === (runtimeSettings?.llm_model_name ?? ''));
+      if (matchesCurrent) {
         setAiStatus({
           checked: true,
           checking: false,
@@ -1020,7 +1148,11 @@ export default function App(): React.ReactElement {
   const handleTestLlm = async (override?: ProbeOverridePayload): Promise<ConnectionProbe | null> => {
     try {
       const probe = await testLlmConnection(override);
-      if (!override || override.llm_api_base_url === runtimeSettings?.llm_api_base_url) {
+      const matchesCurrent =
+        !override ||
+        (override.llm_api_base_url === runtimeSettings?.llm_api_base_url &&
+          (override.llm_model_name ?? '') === (runtimeSettings?.llm_model_name ?? ''));
+      if (matchesCurrent) {
         setAiStatus({
           checked: true,
           checking: false,
@@ -1065,7 +1197,24 @@ export default function App(): React.ReactElement {
   if (!currentUser) {
     return (
       <div className="lg-ambient-stage grid min-h-screen place-items-center p-4 text-sm text-slate-600">
-        正在准备工作台…
+        {bootstrapError ? (
+          <div className="max-w-md rounded-2xl border border-rose-200 bg-white/90 p-6 text-center shadow-sm">
+            <div className="text-base font-semibold text-rose-700">无法连接到后端服务</div>
+            <p className="mt-2 text-xs text-slate-600">{bootstrapError}</p>
+            <div className="mt-4">
+              <GlassButton
+                material="tinted"
+                size="md"
+                className="bg-[#3291ff] text-white"
+                onClick={runInitialBootstrap}
+              >
+                重试连接
+              </GlassButton>
+            </div>
+          </div>
+        ) : (
+          '正在准备工作台…'
+        )}
         <ToastViewport toasts={toasts} />
       </div>
     );

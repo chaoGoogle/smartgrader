@@ -180,9 +180,20 @@ export function SettingsPage({
         >
           <div className="space-y-4">
             <div>
-              <label htmlFor="ocr-prompt" className="mb-1 block text-sm font-medium text-slate-700">
-                OCR 转写系统提示词（留空用内置默认）
-              </label>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label htmlFor="ocr-prompt" className="block text-sm font-medium text-slate-700">
+                  OCR 转写系统提示词（留空用内置默认）
+                </label>
+                {!disabled && runtimeSettings.ocr_prompt.trim() !== '' && (
+                  <button
+                    type="button"
+                    onClick={() => onChangeSettings({ ...runtimeSettings, ocr_prompt: '' })}
+                    className="text-xs font-medium text-indigo-600 hover:text-indigo-700"
+                  >
+                    清空恢复默认
+                  </button>
+                )}
+              </div>
               <Input.TextArea
                 id="ocr-prompt"
                 disabled={disabled}
@@ -365,9 +376,22 @@ export function SettingsPage({
             </div>
 
             <div>
-              <label htmlFor="analyze-rubric-prompt" className="mb-1 block text-sm font-medium text-slate-700">
-                AI 分析采分点提示词（留空用内置默认）
-              </label>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label htmlFor="analyze-rubric-prompt" className="block text-sm font-medium text-slate-700">
+                  AI 分析采分点提示词（留空用内置默认）
+                </label>
+                {!disabled && (runtimeSettings.analyze_rubric_prompt ?? '').trim() !== '' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeSettings({ ...runtimeSettings, analyze_rubric_prompt: '' })
+                    }
+                    className="text-xs font-medium text-indigo-600 hover:text-indigo-700"
+                  >
+                    清空恢复默认
+                  </button>
+                )}
+              </div>
               <Input.TextArea
                 id="analyze-rubric-prompt"
                 disabled={disabled}
@@ -381,24 +405,6 @@ export function SettingsPage({
               <p className="mt-1 text-xs text-slate-600">
                 填写非空自定义内容时，将完整替换内置的「AI 分析采分点」系统提示词；留空则回退系统内置提示词。
               </p>
-            </div>
-
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
-              <div className="min-w-0">
-                <div className="text-sm font-medium text-slate-800">上传前图片视觉无损瘦身</div>
-                <p className="mt-0.5 text-xs text-slate-600">
-                  开启后在浏览器端自动铺白底并等比压缩超大图（≤2560px），显著加快上传速度。
-                </p>
-              </div>
-              <Switch
-                size="sm"
-                label=""
-                disabled={disabled}
-                checked={runtimeSettings.image_lossless_slim_enabled}
-                onChange={(checked) =>
-                  onChangeSettings({ ...runtimeSettings, image_lossless_slim_enabled: checked })
-                }
-              />
             </div>
           </div>
         </Card>

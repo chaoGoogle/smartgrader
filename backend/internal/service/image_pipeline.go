@@ -454,6 +454,27 @@ func IngestImage(
 	return IngestImageWithOptions(conn, ownerID, storageDir, rawBytes, originalFilename, maxUploadBytes, ImageIngestOptionsFromConfig(nil))
 }
 
+// ErrInvalidImageInput 标识客户端上传了非法/损坏/超限图片，供 HTTP 层准确区分 400 与服务端 500。
+var ErrInvalidImageInput = errors.New("invalid image input")
+
+// allDerivedFilesReady 确认去重复用的 4 档派生文件均存在且体积大于 0，避免单档缺失导致后续 OCR/裁图失败。
+func allDerivedFilesReady(storageDir string, asset *model.ImageAsset) bool {
+	if asset == nil {
+		return false
+	}
+	paths := []string{asset.ArchivePath, asset.OCRPath, asset.PreviewPath, asset.ThumbPath}
+	for _, p := range paths {
+		if strings.TrimSpace(p) == "" {
+			return false
+		}
+		info, err := os.Stat(ResolveStoragePath(storageDir, p))
+		if err != nil || info.IsDir() || info.Size() <= 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // IngestImageWithOptions validates, deduplicates, EXIF-transposes, encodes 4 JPEG variants
 // using the supplied ImageIngestOptions, and stores portable paths relative to storageDir.
 func IngestImageWithOptions(
@@ -482,21 +503,21 @@ func IngestImageWithOptions(
 	}
 
 	if len(rawBytes) == 0 {
-		return nil, false, errors.New("上传图片内容为空")
+		return nil, false, fmt.Errorf("%w: 上传图片内容为空", ErrInvalidImageInput)
 	}
 	if maxUploadBytes > 0 && int64(len(rawBytes)) > maxUploadBytes {
-		return nil, false, fmt.Errorf("图片体积 %d 字节超出上限 %d 字节", len(rawBytes), maxUploadBytes)
+		return nil, false, fmt.Errorf("%w: 图片体积 %d 字节超出上限 %d 字节", ErrInvalidImageInput, len(rawBytes), maxUploadBytes)
 	}
 	if !security.IsValidImageMagic(rawBytes) {
-		return nil, false, errors.New("非法图片文件头（仅支持 JPEG/PNG/WebP/GIF 等常见图像格式）")
+		return nil, false, fmt.Errorf("%w: 非法图片文件头（仅支持 JPEG/PNG/WebP/GIF 等常见图像格式）", ErrInvalidImageInput)
 	}
 
 	cfgImg, _, err := image.DecodeConfig(bytes.NewReader(rawBytes))
 	if err != nil {
-		return nil, false, fmt.Errorf("图片文件已损坏或无法解析尺寸：%w", err)
+		return nil, false, fmt.Errorf("%w: 图片文件已损坏或无法解析尺寸：%v", ErrInvalidImageInput, err)
 	}
 	if cfgImg.Width <= 0 || cfgImg.Height <= 0 || int64(cfgImg.Width)*int64(cfgImg.Height) > int64(opts.MaxImagePixels) {
-		return nil, false, fmt.Errorf("图像总像素 %dx%d 超出安全上限 %d", cfgImg.Width, cfgImg.Height, opts.MaxImagePixels)
+		return nil, false, fmt.Errorf("%w: 图像总像素 %dx%d 超出安全上限 %d", ErrInvalidImageInput, cfgImg.Width, cfgImg.Height, opts.MaxImagePixels)
 	}
 
 	sha := ComputeSHA256(rawBytes)
@@ -506,24 +527,20 @@ func IngestImageWithOptions(
 	if err != nil {
 		return nil, false, err
 	}
-	if existing != nil {
-		if existing.PreviewPath != "" {
-			if _, statErr := os.Stat(ResolveStoragePath(storageDir, existing.PreviewPath)); statErr == nil {
-				if ownerID > 0 {
-					if err := grantImageAssetOwner(conn, existing, ownerID); err != nil {
-						return nil, false, err
-					}
-				}
-				return existing, true, nil
+	if existing != nil && allDerivedFilesReady(storageDir, existing) {
+		if ownerID > 0 {
+			if err := grantImageAssetOwner(conn, existing, ownerID); err != nil {
+				return nil, false, err
 			}
 		}
+		return existing, true, nil
 	}
 
 	// Decode full image and apply EXIF orientation.
 	orient := ReadJPEGExifOrientation(rawBytes)
 	decoded, _, err := image.Decode(bytes.NewReader(rawBytes))
 	if err != nil {
-		return nil, false, fmt.Errorf("图片解码失败：%w", err)
+		return nil, false, fmt.Errorf("%w: 图片解码失败：%v", ErrInvalidImageInput, err)
 	}
 	normalized := TransposeEXIF(decoded, orient)
 
@@ -761,6 +778,16 @@ func cropDiagramROIWithDims(archivePath string, bbox []float64, sourceWidth, sou
 		}
 		if sourceHeight > 0 {
 			sy = float64(ah) / float64(sourceHeight)
+		}
+		if sourceWidth <= 0 && sourceHeight <= 0 {
+			maxCoord := math.Max(math.Max(bbox[0], bbox[1]), math.Max(bbox[2], bbox[3]))
+			if maxCoord > 0 && maxCoord <= 1.001 {
+				sx = float64(aw)
+				sy = float64(ah)
+			} else if maxCoord > 1.001 && maxCoord <= 1000.0 && (aw > 1000 || ah > 1000) {
+				sx = float64(aw) / 1000.0
+				sy = float64(ah) / 1000.0
+			}
 		}
 		x1 = int(math.Round(bbox[0]*sx)) - padding
 		y1 = int(math.Round(bbox[1]*sy)) - padding

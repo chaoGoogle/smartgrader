@@ -1858,6 +1858,37 @@ func matchQuestionsToPages(ctx context.Context, questions []model.AssignmentQues
 			slice:        bestSlice,
 		}
 	}
+
+	// 跨页长解答续写拼接：不含任何新题号锚点且未被选为任何题主页的有效页，
+	// 自动拼接到前一页最末一道题的 slice.Text，防止跨页推导/竖式后半段被截断丢弃。
+	claimedAsPrimary := make([]bool, len(pages))
+	for _, m := range out {
+		if m.pageArrayIdx >= 0 && m.pageArrayIdx < len(pages) && strings.TrimSpace(m.slice.Text) != "" {
+			claimedAsPrimary[m.pageArrayIdx] = true
+		}
+	}
+	for p := 1; p < len(pages); p++ {
+		if claimedAsPrimary[p] || pageHasAnyAnchor[p] || !pages[p].OK {
+			continue
+		}
+		contText := strings.TrimSpace(pages[p].FullText)
+		if contText == "" {
+			continue
+		}
+		// 找归属于 p-1 页（或更早最近一页）的最后一道题
+		targetQ := -1
+		for prev := p - 1; prev >= 0 && targetQ < 0; prev-- {
+			for qIdx := len(out) - 1; qIdx >= 0; qIdx-- {
+				if out[qIdx].pageArrayIdx == prev && strings.TrimSpace(out[qIdx].slice.Text) != "" {
+					targetQ = qIdx
+					break
+				}
+			}
+		}
+		if targetQ >= 0 {
+			out[targetQ].slice.Text = strings.TrimSpace(out[targetQ].slice.Text) + "\n" + contText
+		}
+	}
 	return out
 }
 
@@ -1871,6 +1902,54 @@ func persistSubmissionGradesMultiPage(
 	storageDir string,
 ) error {
 	matched := matchQuestionsToPages(ctx, questions, pages, llmClient)
+
+	// 统计部分页 OCR 失败的页码（1-based），用于写入告警原因与 priority_tags，避免漏页静默判 0 分。
+	failedPageNums := make([]int, 0)
+	for i, p := range pages {
+		if !p.OK && p.PageIndex >= 0 {
+			failedPageNums = append(failedPageNums, i+1)
+		}
+	}
+	failedPageLabels := make([]string, 0, len(failedPageNums))
+	for _, num := range failedPageNums {
+		failedPageLabels = append(failedPageLabels, fmt.Sprintf("第%d页", num))
+	}
+	partialFailedSummary := strings.Join(failedPageLabels, "、")
+
+	// 读取已有单题人工调分与手动页码绑定，避免重评 ai_draft 答卷时无条件抹除教师已做的人工修改。
+	type preservedGradeEdit struct {
+		teacherAdjusted bool
+		finalScore      *float64
+		manualPageIdx   *int
+	}
+	preserved := make(map[int64]preservedGradeEdit)
+	if oldRows, qErr := conn.Query(
+		`SELECT question_id, teacher_adjusted, final_score, question_page_index
+		   FROM submission_question_grades WHERE submission_id = ?`,
+		sub.ID,
+	); qErr == nil {
+		for oldRows.Next() {
+			var qid int64
+			var ta int
+			var fs sql.NullFloat64
+			var mpi sql.NullInt64
+			if oldRows.Scan(&qid, &ta, &fs, &mpi) == nil {
+				pe := preservedGradeEdit{teacherAdjusted: ta != 0}
+				if fs.Valid {
+					v := fs.Float64
+					pe.finalScore = &v
+				}
+				if mpi.Valid {
+					v := int(mpi.Int64)
+					pe.manualPageIdx = &v
+				}
+				if pe.teacherAdjusted || pe.manualPageIdx != nil {
+					preserved[qid] = pe
+				}
+			}
+		}
+		_ = oldRows.Close()
+	}
 
 	// Compute all question outcomes (may invoke LLM or crop image) before opening DB transaction.
 	type preparedGrade struct {
@@ -1914,15 +1993,21 @@ func persistSubmissionGradesMultiPage(
 				})
 				continue
 			}
+			emptyReason := "未定位到本题作答区域，待人工核对"
+			emptyDiff := map[string]any{"ocr_region_matched": false}
+			if len(failedPageNums) > 0 {
+				emptyReason = fmt.Sprintf("部分页 OCR 失败（%s），未定位到本题作答区域，待人工核对原图", partialFailedSummary)
+				emptyDiff["partial_ocr_failed_pages"] = failedPageNums
+			}
 			emptyOut := gradeOutcome{
 				Score:           0.0,
 				NeedsAttention:  true,
-				AttentionReason: "未定位到本题作答区域，待人工核对",
+				AttentionReason: emptyReason,
 				Feedback: fmt.Sprintf(
 					"OCR 版面中未定位到「%s」的作答区域（转写为空）。为避免误判，本题不自动扣分，请人工确认。",
 					q.QuestionNo,
 				),
-				Diff: map[string]any{"ocr_region_matched": false},
+				Diff: emptyDiff,
 			}
 			reconcileOutcomeScorePoints(q, &emptyOut)
 			prepared = append(prepared, preparedGrade{
@@ -1997,6 +2082,10 @@ func persistSubmissionGradesMultiPage(
 	totalDraft := 0.0
 	priorityScore := 0.0
 	priorityTags := make([]string, 0, 4)
+	if len(failedPageNums) > 0 {
+		priorityScore += 80.0
+		priorityTags = append(priorityTags, fmt.Sprintf("部分页OCR失败(%s)", partialFailedSummary))
+	}
 
 	for _, pg := range prepared {
 		extractedBytes, _ := json.Marshal(map[string]any{
@@ -2007,6 +2096,9 @@ func persistSubmissionGradesMultiPage(
 		diffMap := pg.outcome.Diff
 		if diffMap == nil {
 			diffMap = map[string]any{}
+		}
+		if len(failedPageNums) > 0 {
+			diffMap["partial_ocr_failed_pages"] = failedPageNums
 		}
 		diffBytes, _ := json.Marshal(diffMap)
 		checklist := pg.outcome.ChecklistState
@@ -2028,16 +2120,27 @@ func persistSubmissionGradesMultiPage(
 		if pg.pageIndex >= 0 {
 			pageIdxVal = pg.pageIndex
 		}
+		var finalScoreVal any
+		teacherAdjInt := 0
+		if pe, ok := preserved[pg.questionID]; ok {
+			if pe.teacherAdjusted && pe.finalScore != nil {
+				finalScoreVal = *pe.finalScore
+				teacherAdjInt = 1
+			}
+			if pe.manualPageIdx != nil && *pe.manualPageIdx >= 0 && *pe.manualPageIdx < len(pages) {
+				pageIdxVal = *pe.manualPageIdx
+			}
+		}
 
 		_, err := tx.Exec(
 			`INSERT INTO submission_question_grades (
 				submission_id, question_id, extracted_content_json, verifier_diff_json,
 				checklist_state_json, cropped_diagram_path, ai_draft_score, final_score,
 				needs_attention, attention_reason, feedback, teacher_adjusted, question_page_index
-			) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 0, ?)`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			sub.ID, pg.questionID, string(extractedBytes), string(diffBytes),
-			string(checklistBytes), croppedVal, pg.outcome.Score,
-			needsAttnInt, pg.outcome.AttentionReason, pg.outcome.Feedback, pageIdxVal,
+			string(checklistBytes), croppedVal, pg.outcome.Score, finalScoreVal,
+			needsAttnInt, pg.outcome.AttentionReason, pg.outcome.Feedback, teacherAdjInt, pageIdxVal,
 		)
 		if err != nil {
 			return fmt.Errorf("insert question grade: %w", err)

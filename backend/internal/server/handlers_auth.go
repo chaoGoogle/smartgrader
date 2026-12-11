@@ -213,6 +213,11 @@ func (s *Server) handleGuest(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 
+	if !user.IsActive {
+		writeError(w, http.StatusForbidden, "默认教师账号已被停用，请使用管理员账号登录")
+		return
+	}
+
 	tok, err := auth.CreateAccessToken(user.ID, user.Role, s.cfg.JWTSecretKey, s.cfg.JWTExpireMinutes)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "签发访客令牌失败")
@@ -223,6 +228,7 @@ func (s *Server) handleGuest(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user":         toTeacherProfile(user),
 		"access_token": tok,
+		"is_admin":     user.Role == "admin",
 	})
 }
 

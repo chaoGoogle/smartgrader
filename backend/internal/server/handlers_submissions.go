@@ -118,7 +118,11 @@ func (s *Server) handleUploadImage(w http.ResponseWriter, r *http.Request) {
 		service.ImageIngestOptionsFromConfig(s.cfg),
 	)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		if errors.Is(err, service.ErrInvalidImageInput) {
+			writeError(w, http.StatusBadRequest, err.Error())
+		} else {
+			writeError(w, http.StatusInternalServerError, "图片存储处理失败："+err.Error())
+		}
 		return
 	}
 
@@ -341,6 +345,10 @@ func (s *Server) handleUpsertSubmission(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		pageIDs = append(pageIDs, pid)
+	}
+	if len(pageIDs) == 0 && !s.cfg.AllowMockOCR {
+		writeError(w, http.StatusBadRequest, "请至少上传 1 张学生答卷图片")
+		return
 	}
 	pageBytes, _ := json.Marshal(pageIDs)
 
@@ -1061,6 +1069,10 @@ func (s *Server) handleRegradeGrade(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if req.PageIndex < 0 {
+		writeError(w, http.StatusBadRequest, "page_index 不能为负数")
+		return
+	}
 	var sub model.Submission
 	err = s.db.QueryRow(
 		`SELECT id, assignment_id, student_no FROM submissions WHERE id = ?`, subID,
@@ -1071,6 +1083,11 @@ func (s *Server) handleRegradeGrade(w http.ResponseWriter, r *http.Request) {
 	}
 	rt := s.loadRuntimeSettings(true)
 	if err := service.RegradeGradePageWithOptions(r.Context(), s.db, s.cfg, s.storageDir, sub, gid, req.PageIndex, &rt, req.ForceOCR); err != nil {
+		var ocrErr *service.OCRError
+		if errors.As(err, &ocrErr) && ocrErr.HTTPStatus >= 400 && ocrErr.HTTPStatus < 600 {
+			writeError(w, ocrErr.HTTPStatus, ocrErr.Message)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "改判失败："+err.Error())
 		return
 	}
@@ -1188,16 +1205,24 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 		confirmedAvg = round2(confirmedSum / float64(confirmedCnt))
 	}
 
-	// Aggregate per-question averages across all graded submissions.
-	qSum := make(map[int64]float64, len(questions))
-	qCnt := make(map[int64]int, len(questions))
-	gRows, err := s.db.Query(
-		`SELECT g.question_id, COALESCE(g.final_score, g.ai_draft_score)
+	// 支持按 scope=confirmed（仅已终审，与终审均分口径一致）或 scope=all（默认：全部已评，排除待初评/OCR失败）聚合分题均分。
+	scopeParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scope")))
+	statsScope := "all"
+	gradeQuery := `SELECT g.question_id, COALESCE(g.final_score, g.ai_draft_score)
 		   FROM submission_question_grades g
 		   JOIN submissions sub ON sub.id = g.submission_id
-		  WHERE sub.assignment_id = ?`,
-		assignmentID,
-	)
+		  WHERE sub.assignment_id = ? AND sub.review_status IN ('ai_draft', 'teacher_confirmed')`
+	if scopeParam == "confirmed" {
+		statsScope = "confirmed"
+		gradeQuery = `SELECT g.question_id, COALESCE(g.final_score, g.ai_draft_score)
+		   FROM submission_question_grades g
+		   JOIN submissions sub ON sub.id = g.submission_id
+		  WHERE sub.assignment_id = ? AND sub.review_status = 'teacher_confirmed'`
+	}
+	_ = statsScope
+	qSum := make(map[int64]float64, len(questions))
+	qCnt := make(map[int64]int, len(questions))
+	gRows, err := s.db.Query(gradeQuery, assignmentID)
 	if err == nil {
 		for gRows.Next() {
 			var qid int64

@@ -155,6 +155,7 @@ func splitQuestionTexts(
 	}
 
 	if len(ordered) >= 1 {
+		blockSpans := computeBlockSpans(fullText, blocks)
 		claimedBlocks := make(map[int]bool, len(blocks))
 		for idx, h := range ordered {
 			sectionEnd := len(fullText)
@@ -164,18 +165,14 @@ func splitQuestionTexts(
 			if sectionEnd < h.end {
 				sectionEnd = h.end
 			}
-			bbox, blockIdx := bboxForMarker(blocks, fullText[h.start:h.end])
+			bbox, blockIdx := bboxForSpan(blocks, blockSpans, h.start, h.end, fullText[h.start:h.end])
 			if blockIdx >= 0 {
 				claimedBlocks[blockIdx] = true
 			}
 			secBody := strings.TrimSpace(fullText[h.end:sectionEnd])
-			// 同一段切分覆盖的续块也标记为已占用，避免被 assignUnclaimedBlocks 误分给前面的题。
-			for bi, b := range blocks {
-				bt := strings.TrimSpace(b.BlockContent)
-				if bt == "" {
-					continue
-				}
-				if strings.Contains(fullText[h.start:sectionEnd], bt) {
+			// 按精确字符区间重叠标记本段覆盖的续块，避免多题均含「解：/答：」短块时错误抢占。
+			for bi, sp := range blockSpans {
+				if sp.valid && sp.start < sectionEnd && sp.end > h.start {
 					claimedBlocks[bi] = true
 				}
 			}
@@ -399,6 +396,53 @@ func blockHasOtherQuestionAnchor(blockContent string, questions []model.Assignme
 		}
 	}
 	return false
+}
+
+type blockTextSpan struct {
+	start int
+	end   int
+	valid bool
+}
+
+// computeBlockSpans 按顺序记录每个 ParsingBlock 在 fullText 中的精确字符区间 [start, end)，
+// 避免多处出现相同短块（「解：」「1.」等）时子串首匹配导致错位。
+func computeBlockSpans(fullText string, blocks []ParsingBlock) []blockTextSpan {
+	spans := make([]blockTextSpan, len(blocks))
+	cursor := 0
+	for i, b := range blocks {
+		bt := strings.TrimSpace(b.BlockContent)
+		if bt == "" {
+			continue
+		}
+		if cursor < len(fullText) {
+			if rel := strings.Index(fullText[cursor:], bt); rel >= 0 {
+				s := cursor + rel
+				spans[i] = blockTextSpan{start: s, end: s + len(bt), valid: true}
+				cursor = s + len(bt)
+				continue
+			}
+		}
+		// 兜底：若块顺序与 fullText 不一致，回退全局查找
+		if abs := strings.Index(fullText, bt); abs >= 0 {
+			spans[i] = blockTextSpan{start: abs, end: abs + len(bt), valid: true}
+		}
+	}
+	return spans
+}
+
+// bboxForSpan 优先按字符区间包含/重叠定位题号锚点所在版面块；若无区间匹配则回退文本包含。
+func bboxForSpan(blocks []ParsingBlock, spans []blockTextSpan, start, end int, marker string) ([]float64, int) {
+	for i, sp := range spans {
+		if sp.valid && sp.start <= start && sp.end >= end {
+			return blocks[i].BlockBBox, i
+		}
+	}
+	for i, sp := range spans {
+		if sp.valid && sp.start < end && sp.end > start {
+			return blocks[i].BlockBBox, i
+		}
+	}
+	return bboxForMarker(blocks, marker)
 }
 
 // bboxForMarker 返回包含题号锚点的版面块坐标与块下标（-1 表示未找到）。

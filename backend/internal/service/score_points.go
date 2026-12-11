@@ -554,7 +554,12 @@ func annotateScorePoints(q *model.AssignmentQuestion, out *gradeOutcome, qText s
 	case model.TierL1Text:
 		points = dimensionScorePoints(q, out.Diff, qText)
 	case model.TierL1DiagramCalc:
-		points = mapScorePoints(out.Diff["checks"])
+		if _, hasChecks := out.Diff["checks"]; hasChecks {
+			points = mapScorePoints(out.Diff["checks"])
+		} else {
+			// 非 Cache 类图算题走 L1 语义判分路径：由命中/漏掉维度生成得分点明细
+			points = dimensionScorePoints(q, out.Diff, qText)
+		}
 	case model.TierL2BinaryVertical:
 		if _, hasSteps := out.Diff["step_diffs"]; hasSteps {
 			points = l2ScorePoints(out.Diff)

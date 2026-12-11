@@ -513,7 +513,7 @@ func (c *LLMClient) AnalyzeChecklist(ctx context.Context, in RubricAnalysisInput
 		userContent = []map[string]any{
 			{"type": "text", "text": userText},
 			{"type": "image_url", "image_url": map[string]string{
-				"url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(imgPayload),
+				"url": encodeImageDataURL(imgPayload),
 			}},
 		}
 	}
@@ -652,6 +652,15 @@ func validChecklistMode(mode string) bool {
 		return true
 	}
 	return false
+}
+
+// encodeImageDataURL 按字节魔数自动探测图片 MIME 类型生成 data URL，避免回退原始 PNG/WebP 时错贴 image/jpeg 头。
+func encodeImageDataURL(raw []byte) string {
+	mimeType := http.DetectContentType(raw)
+	if !strings.HasPrefix(mimeType, "image/") {
+		mimeType = "image/jpeg"
+	}
+	return "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(raw)
 }
 
 // SplitQuestionsText 在零锚点多题整页 OCR 文本时，调用一次轻量 LLM 按题号结构化拆分各题作答文本。
@@ -871,7 +880,7 @@ func (c *LLMClient) PrecheckL3Drawing(
 	contentParts := []map[string]any{
 		{"type": "text", "text": sb.String()},
 		{"type": "image_url", "image_url": map[string]string{
-			"url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(studentPayload),
+			"url": encodeImageDataURL(studentPayload),
 		}},
 	}
 	if len(refImgBytes) > 0 {
@@ -882,7 +891,7 @@ func (c *LLMClient) PrecheckL3Drawing(
 		contentParts = append(contentParts, map[string]any{
 			"type": "image_url",
 			"image_url": map[string]string{
-				"url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(refPayload),
+				"url": encodeImageDataURL(refPayload),
 			},
 		})
 	}

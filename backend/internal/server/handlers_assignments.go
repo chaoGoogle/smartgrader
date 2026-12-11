@@ -499,19 +499,27 @@ func (s *Server) handleGetAssignment(w http.ResponseWriter, r *http.Request) {
 
 	submittedNos := make(map[string]struct{})
 	rows, err := s.db.Query(`SELECT student_no FROM submissions WHERE assignment_id = ?`, assignmentID)
-	if err == nil {
-		for rows.Next() {
-			var sno string
-			if rows.Scan(&sno) == nil {
-				submittedNos[sno] = struct{}{}
-			}
-		}
-		_ = rows.Close()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询已提交学号失败")
+		return
 	}
+	for rows.Next() {
+		var sno string
+		if rows.Scan(&sno) == nil {
+			submittedNos[strings.ToLower(strings.TrimSpace(sno))] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		writeError(w, http.StatusInternalServerError, "读取已提交学号失败")
+		return
+	}
+	_ = rows.Close()
 
 	missing := make([]model.RosterEntry, 0)
 	for _, entry := range asg.Roster {
-		if _, ok := submittedNos[entry.StudentNo]; !ok {
+		normNo := strings.ToLower(strings.TrimSpace(entry.StudentNo))
+		if _, ok := submittedNos[normNo]; !ok {
 			missing = append(missing, entry)
 		}
 	}
@@ -629,6 +637,10 @@ func (s *Server) handleCreateQuestion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, msg)
 		return
 	}
+	if service.IsGrading(assignmentID) {
+		writeError(w, http.StatusConflict, "该任务正在批量批改/复测中，请等待完成后再新增题目")
+		return
+	}
 
 	var req questionPayloadRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -683,7 +695,10 @@ func (s *Server) handleUpdateQuestion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, msg)
 		return
 	}
-	_ = assignmentID
+	if service.IsGrading(assignmentID) {
+		writeError(w, http.StatusConflict, "该任务正在批量批改/复测中，请等待完成后再修改题目")
+		return
+	}
 
 	var req questionPayloadRequest
 	if err := decodeJSON(r, &req); err != nil {

@@ -260,21 +260,69 @@ export function RubricPage({
     );
   }
 
+  const isDirty = (() => {
+    if (!form) return false;
+    if (creatingNew) {
+      return (
+        form.title.trim() !== '' ||
+        form.standard_answer.trim() !== '' ||
+        form.custom_prompt.trim() !== '' ||
+        form.checklist_items_json.length > 0 ||
+        form.reference_image_id !== null
+      );
+    }
+    if (!activeQuestion) return false;
+    const base = questionToForm(activeQuestion);
+    const pickEditable = (f: QuestionFormState) => ({
+      question_no: f.question_no,
+      title: f.title,
+      capability_tier: f.capability_tier,
+      max_score: f.max_score,
+      diagram_as_scoring_point: f.diagram_as_scoring_point,
+      verifier_plugin: f.verifier_plugin,
+      verifier_params_json: f.verifier_params_json,
+      checklist_items_json: f.checklist_items_json,
+      custom_prompt: f.custom_prompt,
+      standard_answer: f.standard_answer,
+    });
+    return JSON.stringify(pickEditable(form)) !== JSON.stringify(pickEditable(base));
+  })();
+
+  const confirmIfDirty = (action: () => void) => {
+    if (!isDirty) {
+      action();
+      return;
+    }
+    Modal.confirm({
+      title: '当前题目存在未保存的修改',
+      content: '切换题目或新建题目将放弃当前未保存的编辑内容，确定继续吗？',
+      okText: '放弃修改并继续',
+      cancelText: '留在此页',
+      okButtonProps: { danger: true },
+      onOk: action,
+    });
+  };
+
   const handleStartNew = () => {
     if (switchingLocked) return;
-    setCreatingNew(true);
-    setFormError('');
-    const blank = makeBlankForm(detail.questions.length + 1);
-    setForm(blank);
-    setCustomScoreMode(!MAX_SCORE_PRESETS.map(String).includes(blank.max_score));
-    setCustomQuestionNoMode(false);
+    confirmIfDirty(() => {
+      setCreatingNew(true);
+      setFormError('');
+      const blank = makeBlankForm(detail.questions.length + 1);
+      setForm(blank);
+      setCustomScoreMode(!MAX_SCORE_PRESETS.map(String).includes(blank.max_score));
+      setCustomQuestionNoMode(false);
+    });
   };
 
   const handleSelectExisting = (idx: number) => {
     if (switchingLocked) return;
-    setCreatingNew(false);
-    setFormError('');
-    onSelectQuestionIdx(idx);
+    if (!creatingNew && idx === safeQuestionIdx) return;
+    confirmIfDirty(() => {
+      setCreatingNew(false);
+      setFormError('');
+      onSelectQuestionIdx(idx);
+    });
   };
 
   const handleAddChecklistItem = () => {

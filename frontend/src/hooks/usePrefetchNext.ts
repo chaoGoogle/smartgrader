@@ -10,17 +10,30 @@ export function clearPrefetchCache(): void {
 }
 
 /**
- * 复核队列静默预取 Hook（Prefetch N+2）。
- * 教师正在复核第 currentIndex 份作业时，利用浏览器空闲帧提前加载后 2 份的 preview.webp。
+ * 复核队列静默预取 Hook（Prefetch N+2 + 当前多页答卷第 2..N 页）。
+ * 教师正在复核第 currentIndex 份作业时，利用浏览器空闲帧提前加载当前答卷后续页与后 2 份首图。
  */
-export function usePrefetchNext(urls: ReadonlyArray<string | undefined>, currentIndex: number, lookahead = 2): void {
+export function usePrefetchNext(
+  urls: ReadonlyArray<string | undefined>,
+  currentIndex: number,
+  lookahead = 2,
+  extraUrls?: ReadonlyArray<string | undefined>,
+): void {
   useEffect(() => {
-    if (currentIndex < 0 || urls.length === 0) return;
     const targets: string[] = [];
-    for (let step = 1; step <= lookahead; step += 1) {
-      const candidate = urls[currentIndex + step];
-      if (candidate && !prefetchedUrls.has(candidate)) {
-        targets.push(candidate);
+    if (extraUrls && extraUrls.length > 0) {
+      for (const candidate of extraUrls) {
+        if (candidate && !prefetchedUrls.has(candidate)) {
+          targets.push(candidate);
+        }
+      }
+    }
+    if (currentIndex >= 0 && urls.length > 0) {
+      for (let step = 1; step <= lookahead; step += 1) {
+        const candidate = urls[currentIndex + step];
+        if (candidate && !prefetchedUrls.has(candidate)) {
+          targets.push(candidate);
+        }
       }
     }
     if (targets.length === 0) return;
@@ -43,5 +56,5 @@ export function usePrefetchNext(urls: ReadonlyArray<string | undefined>, current
 
     const timer = window.setTimeout(run, 100);
     return () => window.clearTimeout(timer);
-  }, [urls, currentIndex, lookahead]);
+  }, [urls, currentIndex, lookahead, extraUrls]);
 }
