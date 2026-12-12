@@ -209,8 +209,10 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 		stdNextP := "0" + stdSum[:len(stdSum)-1]
 
 		coBit := coQ[len(coQ)-1:]
+		coOp := "+0"
 		coAdd := zeroP
 		if coBit == "1" {
+			coOp = "+X"
 			coAdd = absX
 		}
 		coSum, err := AddBinaryMod(coP, coAdd, pWidth)
@@ -266,9 +268,10 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 		}
 
 		stuPNorm, pErr := NormalizeBits(*stu.ShiftedPartialProduct)
+		hasStuQ := stu.ShiftedMultiplierLow != nil && strings.TrimSpace(*stu.ShiftedMultiplierLow) != ""
 		stuQNorm := stdNextQ
 		var qErr error
-		if stu.ShiftedMultiplierLow != nil && strings.TrimSpace(*stu.ShiftedMultiplierLow) != "" {
+		if hasStuQ {
 			stuQNorm, qErr = NormalizeBits(*stu.ShiftedMultiplierLow)
 		}
 		var auxErr error
@@ -327,9 +330,11 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 			return nil, err
 		}
 
-		qMatchesStd := stuQNorm == stdNextQ
-		qMatchesCo := stuQNorm == coNextQ
-		opOK := stu.Operation == nil || strings.TrimSpace(*stu.Operation) == "" || normSignMagOp(stu.Operation) == stdOp
+		qMatchesStd := !hasStuQ || stuQNorm == stdNextQ
+		qMatchesCo := !hasStuQ || stuQNorm == coNextQ
+		opEmpty := stu.Operation == nil || strings.TrimSpace(*stu.Operation) == ""
+		opStdOK := opEmpty || normSignMagOp(stu.Operation) == stdOp
+		opCoOK := opEmpty || normSignMagOp(stu.Operation) == coOp
 
 		var (
 			status     FieldStatus
@@ -339,13 +344,13 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 			note       string
 		)
 
-		if diffStdP.IsExactMatch && qMatchesStd && opOK && auxStdOK {
+		if diffStdP.IsExactMatch && qMatchesStd && opStdOK && auxStdOK {
 			status = StatusExactMatch
 			earned = stepWeight
 			deduct = 0.0
 			mismatches = []int{}
 			note = "本轮加法与右移完全准确"
-		} else if req.AllowCarryOverTolerance && coNextP != stdNextP && diffCoP.IsExactMatch && qMatchesCo && opOK && auxCoOK {
+		} else if req.AllowCarryOverTolerance && (coNextP != stdNextP || (hasStuQ && coNextQ != stdNextQ)) && diffCoP.IsExactMatch && qMatchesCo && opCoOK && auxCoOK {
 			status = StatusCarryOverExempt
 			carryExemptions++
 			earned = stepWeight
@@ -358,7 +363,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 			earned = 0.0
 			deduct = stepWeight
 			mismatches = diffStdP.MismatchIndices
-			if diffStdP.IsExactMatch && qMatchesStd && opOK {
+			if diffStdP.IsExactMatch && qMatchesStd && opStdOK {
 				note = fmt.Sprintf("第 %d 轮加后部分积/丢失位与标准不符（应为 %s / %s）", stepIdx, stdSum, stdDrop)
 			} else {
 				posText := "低位/操作"
@@ -403,7 +408,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 		} else {
 			coP = coNextP
 		}
-		if len(stuQNorm) == n {
+		if hasStuQ && len(stuQNorm) == n {
 			coQ = stuQNorm
 		} else {
 			coQ = coNextQ

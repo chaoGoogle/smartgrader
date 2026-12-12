@@ -104,6 +104,20 @@ export function UploadPage({
     studentLabels: string[];
     onChoose: (mode: 'append' | 'replace') => void;
   } | null>(null);
+  const mountedRef = useRef(true);
+  const rosterImportSeqRef = useRef(0);
+  const rosterDefaultGradeRef = useRef(rosterDefaultGrade);
+  rosterDefaultGradeRef.current = rosterDefaultGrade;
+  const rosterDefaultClassRef = useRef(rosterDefaultClass);
+  rosterDefaultClassRef.current = rosterDefaultClass;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      rosterImportSeqRef.current += 1;
+    };
+  }, []);
 
   // 切换作业任务时自动清空待上传队列、筛选、弹窗与错误提示，防止跨作业误传
   useEffect(() => {
@@ -115,6 +129,8 @@ export function UploadPage({
     setSelectedClass('all');
     setConflictModal(null);
     setRosterModalOpen(false);
+    rosterImportSeqRef.current += 1;
+    setRosterImporting(false);
   }, [detail?.id]);
 
   const submittedNoSet = useMemo(
@@ -436,6 +452,8 @@ export function UploadPage({
   };
 
   const openRosterModal = () => {
+    rosterImportSeqRef.current += 1;
+    setRosterImporting(false);
     setRosterDraft(formatRosterText(detail.roster_json));
     setRosterDefaultGrade('');
     setRosterDefaultClass('');
@@ -445,27 +463,35 @@ export function UploadPage({
 
   // Excel / CSV 导入：解析为草案并与现有名单合并（同学号以导入内容覆盖，缺省年级/班级自动套用顶部默认值）。
   const handleRosterFile = async (file: File) => {
+    const seq = ++rosterImportSeqRef.current;
     setRosterImporting(true);
     setRosterError('');
     try {
       const imported = await onImportRosterFile(file);
-      const defGrade = rosterDefaultGrade.trim();
-      const defClass = rosterDefaultClass.trim();
-      const map = new Map<string, RosterEntry>();
-      for (const r of parseRosterText(rosterDraft)) map.set(r.student_no.trim().toLowerCase(), r);
-      for (const r of imported) {
-        const merged: RosterEntry = {
-          ...r,
-          grade: (r.grade ?? '').trim() || defGrade || undefined,
-          class_name: (r.class_name ?? '').trim() || defClass || undefined,
-        };
-        map.set(r.student_no.trim().toLowerCase(), merged);
-      }
-      setRosterDraft(formatRosterText([...map.values()]));
+      if (!mountedRef.current || seq !== rosterImportSeqRef.current) return;
+      const defGrade = rosterDefaultGradeRef.current.trim();
+      const defClass = rosterDefaultClassRef.current.trim();
+      setRosterDraft((prevDraft) => {
+        const map = new Map<string, RosterEntry>();
+        for (const r of parseRosterText(prevDraft)) map.set(r.student_no.trim().toLowerCase(), r);
+        for (const r of imported) {
+          const merged: RosterEntry = {
+            ...r,
+            grade: (r.grade ?? '').trim() || defGrade || undefined,
+            class_name: (r.class_name ?? '').trim() || defClass || undefined,
+          };
+          map.set(r.student_no.trim().toLowerCase(), merged);
+        }
+        return formatRosterText([...map.values()]);
+      });
     } catch (err) {
-      setRosterError((err as Error).message || '名单文件解析失败');
+      if (mountedRef.current && seq === rosterImportSeqRef.current) {
+        setRosterError((err as Error).message || '名单文件解析失败');
+      }
     } finally {
-      setRosterImporting(false);
+      if (mountedRef.current && seq === rosterImportSeqRef.current) {
+        setRosterImporting(false);
+      }
     }
   };
 
@@ -869,6 +895,8 @@ export function UploadPage({
         cancelText="取消"
         confirmLoading={busy}
         onCancel={() => {
+          rosterImportSeqRef.current += 1;
+          setRosterImporting(false);
           setRosterModalOpen(false);
           setRosterError('');
         }}

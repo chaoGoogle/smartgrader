@@ -57,7 +57,8 @@ export function LogDrawer({ open, onClose, isAdmin }: LogDrawerProps): React.Rea
   }, []);
 
   const loadLogs = useCallback(async (incremental: boolean) => {
-    if (incremental && (inFlightCountRef.current > 0 || clearingRef.current)) return;
+    if (clearingRef.current) return;
+    if (incremental && inFlightCountRef.current > 0) return;
     const seq = ++reqSeqRef.current;
     inFlightCountRef.current += 1;
     try {
@@ -135,12 +136,14 @@ export function LogDrawer({ open, onClose, isAdmin }: LogDrawerProps): React.Rea
     });
   }, [entries, levelFilter, keyword]);
 
+  const lastFilteredId = filtered.length > 0 ? filtered[filtered.length - 1].id : 0;
+
   useEffect(() => {
-    // 仅当滚动条处于底部附近时才自动跟随滚底，避免打断向上翻查历史报错堆栈
+    // 仅当滚动条处于底部附近时才自动跟随滚底（追踪末尾日志 ID 以避免 500 条上限后长度不变导致停滚）
     if (open && autoRefresh && isNearBottomRef.current && listRef.current) {
       listRef.current.scrollTop = listRef.current.scrollHeight;
     }
-  }, [filtered.length, open, autoRefresh]);
+  }, [filtered.length, lastFilteredId, open, autoRefresh]);
 
   const handleCopy = async () => {
     const text = filtered
@@ -212,6 +215,7 @@ export function LogDrawer({ open, onClose, isAdmin }: LogDrawerProps): React.Rea
             size="small"
             onClick={() => void loadLogs(false)}
             loading={loading}
+            disabled={clearing}
           >
             刷新
           </Button>

@@ -1262,6 +1262,7 @@ func GradeAssignmentWithLockHeld(
 					break
 				}
 				_ = markSubmissionOCRFailed(ctx, conn, sub, questions, callErr.Error())
+				SetGradeError(assignmentID, callErr.Error())
 				if firstErr == nil {
 					firstErr = callErr
 				}
@@ -1276,6 +1277,7 @@ func GradeAssignmentWithLockHeld(
 			}
 			SetGradeCurrent(assignmentID, sub.StudentName, "AI 判分中")
 			if err := persistSubmissionGradesMultiPage(ctx, conn, sub, questions, pages, llmClient, storageDir); err != nil {
+				SetGradeError(assignmentID, err.Error())
 				if firstErr == nil {
 					firstErr = err
 				}
@@ -1304,6 +1306,7 @@ func GradeAssignmentWithLockHeld(
 					if r := recover(); r != nil {
 						panicErr := fmt.Errorf("批改协程内部异常: %v", r)
 						applog.Error("grading", fmt.Sprintf("批改学生 %s(%s) 时捕获 panic", s.StudentName, s.StudentNo), fmt.Sprintf("%v", r))
+						SetGradeError(assignmentID, panicErr.Error())
 						mu.Lock()
 						if firstErr == nil {
 							firstErr = panicErr
@@ -1338,6 +1341,7 @@ func GradeAssignmentWithLockHeld(
 						return
 					}
 					_ = markSubmissionOCRFailed(ctx, conn, s, questions, callErr.Error())
+					SetGradeError(assignmentID, callErr.Error())
 					mu.Lock()
 					if firstErr == nil {
 						firstErr = callErr
@@ -1351,6 +1355,7 @@ func GradeAssignmentWithLockHeld(
 				}
 				SetGradeCurrent(assignmentID, s.StudentName, "AI 判分中")
 				if err := persistSubmissionGradesMultiPage(ctx, conn, s, questions, pages, llmClient, storageDir); err != nil {
+					SetGradeError(assignmentID, err.Error())
 					mu.Lock()
 					if firstErr == nil {
 						firstErr = err

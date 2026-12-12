@@ -815,29 +815,30 @@ func cropDiagramROIWithDims(archivePath string, bbox []float64, sourceWidth, sou
 		if bx2 <= bx1 || by2 <= by1 {
 			validBBox = false
 		} else {
+			minCoord := math.Min(math.Min(bx1, by1), math.Min(bx2, by2))
+			maxCoord := math.Max(math.Max(bx1, by1), math.Max(bx2, by2))
 			sx, sy := 1.0, 1.0
-			if sourceWidth > 0 {
-				sx = float64(aw) / float64(sourceWidth)
-			}
-			if sourceHeight > 0 {
-				sy = float64(ah) / float64(sourceHeight)
-			}
-			if sourceWidth <= 0 && sourceHeight <= 0 {
-				maxCoord := math.Max(math.Max(bx1, by1), math.Max(bx2, by2))
-				if maxCoord > 0 && maxCoord <= 1.001 {
-					sx = float64(aw)
-					sy = float64(ah)
-				} else if maxCoord > 1.001 && maxCoord <= 1000.0 && (aw > 1000 || ah > 1000) {
-					sx = float64(aw) / 1000.0
-					sy = float64(ah) / 1000.0
+			if minCoord >= 0 && maxCoord > 0 && maxCoord <= 1.001 {
+				// 无论是否传入 sourceWidth/sourceHeight，[0,1] 归一化框都必须按实际图像尺寸映射
+				sx = float64(aw)
+				sy = float64(ah)
+			} else if sourceWidth > 0 || sourceHeight > 0 {
+				if sourceWidth > 0 {
+					sx = float64(aw) / float64(sourceWidth)
 				}
+				if sourceHeight > 0 {
+					sy = float64(ah) / float64(sourceHeight)
+				}
+			} else if minCoord >= 0 && maxCoord > 1.001 && maxCoord <= 1000.0 && (aw > 1000 || ah > 1000) {
+				sx = float64(aw) / 1000.0
+				sy = float64(ah) / 1000.0
 			}
 			rx1 := int(math.Round(bx1 * sx))
 			ry1 := int(math.Round(by1 * sy))
 			rx2 := int(math.Round(bx2 * sx))
 			ry2 := int(math.Round(by2 * sy))
-			// 必须在叠加 padding 之前确认映射后 BBox 为正面积，避免 [0,0,0,0] 等退化框被 padding 变成 16x16 角落白块。
-			if rx2 <= rx1 || ry2 <= ry1 {
+			// 必须在叠加 padding 之前确认映射后 BBox 为正面积且与原图存在有效交集，避免负坐标/越界框经 padding 与夹紧后裁出边角废片。
+			if rx2 <= rx1 || ry2 <= ry1 || rx2 <= 0 || ry2 <= 0 || rx1 >= aw || ry1 >= ah {
 				validBBox = false
 			} else {
 				x1 = rx1 - padding

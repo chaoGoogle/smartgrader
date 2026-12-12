@@ -198,6 +198,9 @@ export function RubricPage({
   const mountedRef = useRef(true);
   const refUploadTimerRef = useRef<number | null>(null);
   const checklistSeqRef = useRef(0);
+  const analyzeSeqRef = useRef(0);
+  const latestFormRef = useRef<QuestionFormState | null>(null);
+  latestFormRef.current = form;
 
   const clearRefUploadTimer = () => {
     if (refUploadTimerRef.current !== null) {
@@ -210,6 +213,7 @@ export function RubricPage({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      analyzeSeqRef.current += 1;
       clearRefUploadTimer();
     };
   }, []);
@@ -227,6 +231,8 @@ export function RubricPage({
 
   useEffect(() => {
     clearRefUploadTimer();
+    analyzeSeqRef.current += 1;
+    setAnalyzing(false);
     setCreatingNew(false);
     setFormError('');
     setRefUploading(false);
@@ -398,6 +404,7 @@ export function RubricPage({
       return;
     }
     const startContext = formContextKey;
+    const seq = ++analyzeSeqRef.current;
     setFormError('');
     setAnalyzing(true);
     try {
@@ -411,28 +418,32 @@ export function RubricPage({
         reference_image_id: form.reference_image_id,
         checklist_items_json: form.checklist_items_json,
       });
-      if (res && formContextRef.current === startContext) {
-        const applyAnalyzed = () => {
-          if (!mountedRef.current || formContextRef.current !== startContext) return;
-          setForm((prev) =>
-            prev ? { ...prev, checklist_items_json: res.checklist_items } : prev,
-          );
-          setAnalyzeNote(res.degraded ? `⚠️ 降级兜底结果：${res.note}` : res.note);
-        };
-        if (res.degraded && form.checklist_items_json.length > 0) {
-          Modal.confirm({
-            title: 'AI 分析已降级为兜底清单，是否覆盖当前采分点？',
-            content: `${res.note || '当前 AI 模型未能返回有效结构化清单，系统生成了兜底采分项。'}覆盖将替换已有的 ${form.checklist_items_json.length} 个采分点。`,
-            okText: '仍要覆盖',
-            cancelText: '保留现有清单',
-            onOk: applyAnalyzed,
-          });
-        } else {
-          applyAnalyzed();
-        }
+      if (!mountedRef.current || seq !== analyzeSeqRef.current || !res || formContextRef.current !== startContext) {
+        return;
+      }
+      const applyAnalyzed = () => {
+        if (!mountedRef.current || seq !== analyzeSeqRef.current || formContextRef.current !== startContext) return;
+        setForm((prev) =>
+          prev ? { ...prev, checklist_items_json: res.checklist_items } : prev,
+        );
+        setAnalyzeNote(res.degraded ? `⚠️ 降级兜底结果：${res.note}` : res.note);
+      };
+      const latestChecklistLen = latestFormRef.current?.checklist_items_json.length ?? 0;
+      if (res.degraded && latestChecklistLen > 0) {
+        Modal.confirm({
+          title: 'AI 分析已降级为兜底清单，是否覆盖当前采分点？',
+          content: `${res.note || '当前 AI 模型未能返回有效结构化清单，系统生成了兜底采分项。'}覆盖将替换已有的 ${latestChecklistLen} 个采分点。`,
+          okText: '仍要覆盖',
+          cancelText: '保留现有清单',
+          onOk: applyAnalyzed,
+        });
+      } else {
+        applyAnalyzed();
       }
     } finally {
-      setAnalyzing(false);
+      if (mountedRef.current && seq === analyzeSeqRef.current) {
+        setAnalyzing(false);
+      }
     }
   };
 

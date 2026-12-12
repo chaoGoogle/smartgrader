@@ -91,6 +91,16 @@ func ExportAssignmentExcel(conn *sql.DB, assignmentID int64, official bool) ([]b
 	if err != nil {
 		return nil, "", err
 	}
+	if official && len(questions) > 0 {
+		for _, s := range subs {
+			gmap := gradeMapBySub[s.ID]
+			for _, q := range questions {
+				if _, ok := gmap[q.ID]; !ok {
+					return nil, "", ErrReviewGateLocked
+				}
+			}
+		}
+	}
 
 	f := excelize.NewFile()
 	defer func() { _ = f.Close() }()

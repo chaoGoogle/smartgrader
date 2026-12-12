@@ -132,6 +132,7 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 	stepDiffs := make([]BoothStepDiff, 0, totalSteps)
 	independentErrors := 0
 	carryExemptions := 0
+	ocrUncertain := 0
 	totalEarned := 0.0
 
 	for stepIdx := 1; stepIdx <= totalSteps; stepIdx++ {
@@ -210,7 +211,12 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 				stuQRaw, qErr = NormalizeBits(*stu.AfterStepQ)
 			}
 			if pErr != nil || qErr != nil {
-				independentErrors++
+				ocrUncertain++
+				totalEarned += w
+				studentQDisplay := stuQRaw
+				if hasStuQ && qErr != nil {
+					studentQDisplay = strings.TrimSpace(*stu.AfterStepQ)
+				}
 				stepDiffs = append(stepDiffs, BoothStepDiff{
 					Step:            stepIdx,
 					JudgePair:       pair,
@@ -219,13 +225,13 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 					ExpectedP:       stdNextP,
 					ExpectedQ:       stdNextQ,
 					StudentP:        strings.TrimSpace(stu.AfterStepP),
-					StudentQ:        stuQRaw,
+					StudentQ:        studentQDisplay,
 					Status:          StatusOCRUncertain,
 					MismatchIndices: []int{},
 					WeightPoints:    w,
-					EarnedPoints:    0.0,
-					DeductedPoints:  w,
-					Note:            fmt.Sprintf("第 %d 步存在非二进制 OCR 噪声字符，待人工核对", stepIdx),
+					EarnedPoints:    w,
+					DeductedPoints:  0.0,
+					Note:            fmt.Sprintf("第 %d 步存在非二进制 OCR 噪声字符，暂不扣分，待人工核对", stepIdx),
 				})
 				coP, coQ, coYExtra = coNextP, coNextQ, coNextExtra
 				stdP, stdQ, stdYExtra = stdNextP, stdNextQ, stdNextExtra
@@ -321,10 +327,14 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 	} else {
 		suggested = 0.0
 	}
-	passed := independentErrors == 0
+	passed := independentErrors == 0 && ocrUncertain == 0
 	attentionReason := ""
-	if !passed {
+	if independentErrors > 0 && ocrUncertain > 0 {
+		attentionReason = fmt.Sprintf("L2 竖式检出 %d 处错位，另有 %d 步存在 OCR 噪声待人工核对", independentErrors, ocrUncertain)
+	} else if independentErrors > 0 {
 		attentionReason = fmt.Sprintf("L2 竖式检出 %d 处错位", independentErrors)
+	} else if ocrUncertain > 0 {
+		attentionReason = fmt.Sprintf("L2 竖式有 %d 步存在 OCR 噪声字符，暂不扣分，待人工核对", ocrUncertain)
 	}
 
 	return &BoothMulReport{

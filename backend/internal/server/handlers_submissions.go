@@ -98,9 +98,19 @@ type AnalyticsStudentRow struct {
 func (s *Server) handleUploadImage(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 
-	if err := r.ParseMultipartForm(s.cfg.MaxUploadBytes()); err != nil {
+	maxUpload := s.cfg.MaxUploadBytes()
+	r.Body = http.MaxBytesReader(w, r.Body, maxUpload+(1<<20))
+	if err := r.ParseMultipartForm(maxUpload); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("上传文件超过大小限制（上限 %d MB）", s.cfg.MaxUploadMB))
+			return
+		}
 		writeError(w, http.StatusBadRequest, "解析上传文件失败")
 		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -408,17 +418,27 @@ func (s *Server) handleUpsertSubmission(w http.ResponseWriter, r *http.Request) 
 				}
 			}
 			mergedBytes, _ := json.Marshal(merged)
-			// 追加页保留旧页不触发孤儿回收；重置为 pending_ocr 待补评（清理旧终审总分与确认时间，保留评语）
+			// 追加页保留旧页不触发孤儿回收；重置为 pending_ocr 待补评，同时清空旧 AI 草稿总分与历史手工改分标记，
+			// 避免后续重新批改追加页时被旧的 teacher_adjusted=1 分数覆盖。
 			oldAssetIDs = nil
 			_, err := tx.Exec(
 				`UPDATE submissions
 				    SET student_name = ?, page_image_ids_json = ?, review_status = ?,
-				        final_total = NULL, confirmed_at = NULL
+				        ai_draft_total = 0.0, final_total = NULL, confirmed_at = NULL
 				  WHERE id = ?`,
 				studentName, string(mergedBytes), model.StatusPendingOCR, subID,
 			)
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, "追加学生答卷页失败")
+				return
+			}
+			if _, err := tx.Exec(
+				`UPDATE submission_question_grades
+				    SET final_score = NULL, teacher_adjusted = 0
+				  WHERE submission_id = ?`,
+				subID,
+			); err != nil {
+				writeError(w, http.StatusInternalServerError, "重置追加页历史手工改分状态失败")
 				return
 			}
 		} else {
@@ -864,13 +884,27 @@ func (s *Server) handleConfirmSubmission(w http.ResponseWriter, r *http.Request)
 		writeError(w, status, msg)
 		return
 	}
-	if service.IsGrading(assignmentID) {
-		writeError(w, http.StatusConflict, "该任务正在批量批改/复测中，请等待完成后再终审确认")
+	var req confirmSubmissionRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// 持有答卷级复测互斥锁：同时阻断作业级批量批改/复测以及同答卷的单份/单题复测并发写入
+	if !service.TryStartSubmissionRegrade(assignmentID, subID) {
+		writeError(w, http.StatusConflict, "该任务或答卷正在批改/复测中，请等待完成后再终审确认")
+		return
+	}
+	defer service.FinishSubmissionRegrade(assignmentID, subID)
+
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "开启事务失败")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
 
 	var reviewStatus string
-	if err := s.db.QueryRow(`SELECT review_status FROM submissions WHERE id = ?`, subID).Scan(&reviewStatus); err != nil {
+	if err := tx.QueryRow(`SELECT review_status FROM submissions WHERE id = ?`, subID).Scan(&reviewStatus); err != nil {
 		writeError(w, http.StatusNotFound, "学生提交不存在")
 		return
 	}
@@ -881,9 +915,9 @@ func (s *Server) handleConfirmSubmission(w http.ResponseWriter, r *http.Request)
 
 	// 校验该答卷是否已覆盖当前作业的全部题目（防止增题后漏评新题即通过终审门禁）
 	var totalQuestions int
-	if err := s.db.QueryRow(`SELECT COUNT(1) FROM assignment_questions WHERE assignment_id = ?`, assignmentID).Scan(&totalQuestions); err == nil && totalQuestions > 0 {
+	if err := tx.QueryRow(`SELECT COUNT(1) FROM assignment_questions WHERE assignment_id = ?`, assignmentID).Scan(&totalQuestions); err == nil && totalQuestions > 0 {
 		var gradedQuestions int
-		if err := s.db.QueryRow(
+		if err := tx.QueryRow(
 			`SELECT COUNT(DISTINCT g.question_id)
 			   FROM submission_question_grades g
 			   JOIN assignment_questions q ON q.id = g.question_id
@@ -895,13 +929,7 @@ func (s *Server) handleConfirmSubmission(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	var req confirmSubmissionRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	// Load existing grades joined with question max_score.
+	// 在同一事务内读取分题评分与满分上限，避免跨事务 TOCTOU 竞争
 	type gradeMeta struct {
 		gradeID      int64
 		questionID   int64
@@ -909,7 +937,7 @@ func (s *Server) handleConfirmSubmission(w http.ResponseWriter, r *http.Request)
 		aiDraftScore float64
 		finalScore   *float64
 	}
-	rows, err := s.db.Query(
+	rows, err := tx.Query(
 		`SELECT g.id, g.question_id, q.max_score, g.ai_draft_score, g.final_score
 		   FROM submission_question_grades g
 		   JOIN assignment_questions q ON q.id = g.question_id
@@ -951,13 +979,6 @@ func (s *Server) handleConfirmSubmission(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	tx, err := s.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "开启事务失败")
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-
 	updatedQs := make(map[int64]float64, len(req.QuestionScores))
 	for _, item := range req.QuestionScores {
 		gm := gradeByQ[item.QuestionID]
@@ -966,20 +987,21 @@ func (s *Server) handleConfirmSubmission(w http.ResponseWriter, r *http.Request)
 		if math.Abs(score-gm.aiDraftScore) > 1e-6 {
 			adjusted = 1
 		}
+		var execRes sql.Result
 		if item.ChecklistStateJSON != nil {
 			cl := *item.ChecklistStateJSON
 			if cl == nil {
 				cl = []model.ChecklistItem{}
 			}
 			clBytes, _ := json.Marshal(cl)
-			_, err = tx.Exec(
+			execRes, err = tx.Exec(
 				`UPDATE submission_question_grades
 				    SET final_score = ?, teacher_adjusted = ?, checklist_state_json = ?
 				  WHERE id = ?`,
 				score, adjusted, string(clBytes), gm.gradeID,
 			)
 		} else {
-			_, err = tx.Exec(
+			execRes, err = tx.Exec(
 				`UPDATE submission_question_grades
 				    SET final_score = ?, teacher_adjusted = ?
 				  WHERE id = ?`,
@@ -988,6 +1010,10 @@ func (s *Server) handleConfirmSubmission(w http.ResponseWriter, r *http.Request)
 		}
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "更新分题终审分失败")
+			return
+		}
+		if affected, _ := execRes.RowsAffected(); affected == 0 {
+			writeError(w, http.StatusConflict, "答卷评分记录已发生并发变更，请刷新后重试")
 			return
 		}
 		updatedQs[item.QuestionID] = score
@@ -1004,11 +1030,16 @@ func (s *Server) handleConfirmSubmission(w http.ResponseWriter, r *http.Request)
 		if gm.finalScore != nil {
 			sc = *gm.finalScore
 		} else {
-			if _, err := tx.Exec(
+			execRes, err := tx.Exec(
 				`UPDATE submission_question_grades SET final_score = ? WHERE id = ?`,
 				sc, gm.gradeID,
-			); err != nil {
+			)
+			if err != nil {
 				writeError(w, http.StatusInternalServerError, "补全未修改题终审分失败")
+				return
+			}
+			if affected, _ := execRes.RowsAffected(); affected == 0 {
+				writeError(w, http.StatusConflict, "答卷评分记录已发生并发变更，请刷新后重试")
 				return
 			}
 		}

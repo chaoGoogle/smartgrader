@@ -692,7 +692,14 @@ func (s *Server) handleCreateQuestion(w http.ResponseWriter, r *http.Request) {
 	paramsBytes, _ := json.Marshal(req.VerifierParamsJSON)
 	checklistBytes, _ := json.Marshal(req.ChecklistItemsJSON)
 
-	res, err := s.db.Exec(
+	tx, err := s.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "开启事务失败")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.Exec(
 		`INSERT INTO assignment_questions (
 			assignment_id, order_index, question_no, title, capability_tier,
 			max_score, reference_image_id, diagram_as_scoring_point, verifier_plugin,
@@ -704,6 +711,20 @@ func (s *Server) handleCreateQuestion(w http.ResponseWriter, r *http.Request) {
 	)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "创建题目失败")
+		return
+	}
+	// 新增题目后，已终审答卷缺少新题评分，必须在同一事务内降级为待人工复核并清空终审总分，防止绕过正式导出门禁
+	if _, err := tx.Exec(
+		`UPDATE submissions
+		    SET review_status = ?, final_total = NULL, confirmed_at = NULL
+		  WHERE assignment_id = ? AND review_status = ?`,
+		model.StatusAIDraft, assignmentID, model.StatusTeacherConfirmed,
+	); err != nil {
+		writeError(w, http.StatusInternalServerError, "同步重置已终审答卷状态失败")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		writeError(w, http.StatusInternalServerError, "提交创建题目事务失败")
 		return
 	}
 	qid, _ := res.LastInsertId()

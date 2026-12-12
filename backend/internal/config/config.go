@@ -235,7 +235,9 @@ func generateRandomHex(numBytes int) string {
 
 func getEnvString(key, def string) string {
 	if v, ok := os.LookupEnv(key); ok {
-		return strings.TrimSpace(v)
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
 	}
 	return def
 }

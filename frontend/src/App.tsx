@@ -171,6 +171,8 @@ export default function App(): React.ReactElement {
     }
   }, []);
 
+  const activeIdRef = useRef<number | null>(activeId);
+  activeIdRef.current = activeId;
   const refreshSeqRef = useRef(0);
   const inflightAbortRef = useRef<AbortController | null>(null);
 
@@ -185,7 +187,7 @@ export default function App(): React.ReactElement {
         fetchReviewQueue(aid, controller.signal),
         fetchAnalytics(aid, controller.signal),
       ]);
-      if (seq !== refreshSeqRef.current) return;
+      if (!mountedRef.current || seq !== refreshSeqRef.current || activeIdRef.current !== aid) return;
       setDetail(d);
       setReviewQueue(q.items);
       setAnalytics(a);
@@ -220,9 +222,11 @@ export default function App(): React.ReactElement {
       if (list.length > 0) {
         const targetId =
           preferredId && list.some((a) => a.id === preferredId) ? preferredId : list[0].id;
+        activeIdRef.current = targetId;
         setActiveId(targetId);
         await refreshActiveAssignment(targetId);
       } else {
+        activeIdRef.current = null;
         clearActiveWorkspace();
       }
     },
@@ -253,10 +257,15 @@ export default function App(): React.ReactElement {
       clearPrefetchCache();
       reauthPromiseRef.current = guestTeacher()
         .then((res) => {
+          if (!mountedRef.current) return;
           setCurrentUser(res.user);
-          return bootstrap();
+          return bootstrap(activeIdRef.current);
         })
-        .catch((err) => notify((err as Error)?.message || '会话恢复失败', 'error'))
+        .catch((err) => {
+          if (mountedRef.current) {
+            notify((err as Error)?.message || '会话恢复失败', 'error');
+          }
+        })
         .finally(() => {
           reauthPromiseRef.current = null;
         });
@@ -342,6 +351,7 @@ export default function App(): React.ReactElement {
 
   const handleSelectAssignment = useCallback(
     async (aid: number): Promise<boolean> => {
+      activeIdRef.current = aid;
       setActiveId(aid);
       setReviewIdx(0);
       setSelectedQuestionIdx(0);
@@ -387,6 +397,7 @@ export default function App(): React.ReactElement {
         }
       }
       setAssignments(await fetchAssignments());
+      activeIdRef.current = created.id;
       setActiveId(created.id);
       setReviewIdx(0);
       setSelectedQuestionIdx(0);
@@ -399,6 +410,7 @@ export default function App(): React.ReactElement {
         // 作业已建但建题中途失败：刷新任务列表并选中已建作业，防止产生隐形孤儿任务
         try {
           setAssignments(await fetchAssignments());
+          activeIdRef.current = createdId;
           setActiveId(createdId);
           await refreshActiveAssignment(createdId);
         } catch {
@@ -572,12 +584,14 @@ export default function App(): React.ReactElement {
         fetchAnalytics(targetAid, controller.signal),
         fetchAssignments(controller.signal),
       ]);
-      if (seq === refreshSeqRef.current) {
-        lastSyncedSubIdRef.current = null;
-        setDetail(d);
-        setReviewQueue(q.items);
-        setAnalytics(a);
+      if (mountedRef.current && seq === refreshSeqRef.current) {
         setAssignments(list);
+        if (activeIdRef.current === targetAid) {
+          lastSyncedSubIdRef.current = null;
+          setDetail(d);
+          setReviewQueue(q.items);
+          setAnalytics(a);
+        }
       }
       if ((finalProgress?.failed ?? 0) > 0) {
         const reason = finalProgress?.last_error ? `（${finalProgress.last_error}）` : '';
@@ -613,12 +627,13 @@ export default function App(): React.ReactElement {
         fetchAnalytics(targetAid, controller.signal),
         fetchAssignments(controller.signal),
       ]);
-      if (seq === refreshSeqRef.current) {
-        setDetail(d);
-        setReviewQueue(q.items);
-        setAnalytics(a);
+      if (mountedRef.current && seq === refreshSeqRef.current) {
         setAssignments(list);
-        // 定向同步被改判单题的分数、草稿与清单，同时保留同份答卷其他题未保存的手工编辑
+        if (activeIdRef.current === targetAid) {
+          setDetail(d);
+          setReviewQueue(q.items);
+          setAnalytics(a);
+          // 定向同步被改判单题的分数、草稿与清单，同时保留同份答卷其他题未保存的手工编辑
         const updatedSub = q.items.find((item) => item.id === subId);
         const updatedGrade = updatedSub?.question_grades.find((g) => g.id === gradeId);
         if (updatedGrade && lastSyncedSubIdRef.current === subId) {
@@ -630,6 +645,7 @@ export default function App(): React.ReactElement {
               [updatedGrade.question_id]: updatedGrade.checklist_state_json,
             }));
           }
+        }
         }
       }
       notify('成功', 'success');
@@ -666,12 +682,14 @@ export default function App(): React.ReactElement {
         fetchAnalytics(targetAid, controller.signal),
         fetchAssignments(controller.signal),
       ]);
-      if (seq === refreshSeqRef.current) {
-        lastSyncedSubIdRef.current = null;
-        setDetail(d);
-        setReviewQueue(q.items);
-        setAnalytics(a);
+      if (mountedRef.current && seq === refreshSeqRef.current) {
         setAssignments(list);
+        if (activeIdRef.current === targetAid) {
+          lastSyncedSubIdRef.current = null;
+          setDetail(d);
+          setReviewQueue(q.items);
+          setAnalytics(a);
+        }
       }
       notify('本份 AI 复测完成', 'success');
     } catch (err) {
@@ -1313,6 +1331,7 @@ export default function App(): React.ReactElement {
           onGoReview={handleGoReview}
           onOpenLogs={handleOpenLogs}
           pendingCount={pendingCount}
+          busy={busy}
         />
 
         <LogDrawer

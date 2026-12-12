@@ -12,6 +12,7 @@ interface HeaderProps {
   onGoReview: () => void;
   onOpenLogs?: () => void;
   pendingCount: number;
+  busy?: boolean;
 }
 
 export const Header = React.memo(function Header({
@@ -22,6 +23,7 @@ export const Header = React.memo(function Header({
   onGoReview,
   onOpenLogs,
   pendingCount,
+  busy = false,
 }: HeaderProps): React.ReactElement {
   const assignmentOptions = useMemo(
     () => assignments.map((a) => ({ value: a.id, label: a.title })),
@@ -50,6 +52,7 @@ export const Header = React.memo(function Header({
               aria-label="当前任务"
               className="min-w-[200px]"
               value={activeId ?? undefined}
+              disabled={busy}
               onChange={(nextId: number) => onSelectAssignment(nextId)}
               options={assignmentOptions}
               placeholder="请选择任务"
