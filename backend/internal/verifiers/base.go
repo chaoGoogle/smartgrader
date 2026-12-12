@@ -51,9 +51,16 @@ type FieldCheckResult struct {
 }
 
 var (
-	bitNoiseRe = regexp.MustCompile(`[\s._,]`)
-	capacityRe = regexp.MustCompile(`^(\d+(?:\.\d+)?)([KkMmGg]i?)?(字节|Bytes|Byte|bytes|byte|B|比特|位|bits|bit|b|字|words|word)?$`)
+	bitNoiseRe    = regexp.MustCompile(`[\s._,]`)
+	capacityRe    = regexp.MustCompile(`^(\d+(?:\.\d+)?)([KkMmGg]i?)?(字节|Bytes|Byte|bytes|byte|B|比特|位|bits|bit|b|字|words|word)?$`)
+	capParenRe    = regexp.MustCompile(`[（(]([^（）()]+)[）)]`)
+	signNormRepl  = strings.NewReplacer("−", "-", "–", "-", "—", "-", "－", "-", "＋", "+")
 )
+
+// normalizeSignPrefix 将全角或 Unicode 正负号归一化为 ASCII '+'/'-'，便于前缀判断。
+func normalizeSignPrefix(raw string) string {
+	return signNormRepl.Replace(strings.TrimSpace(raw))
+}
 
 func strPtr(s string) *string {
 	return &s
@@ -201,6 +208,9 @@ func FormatCapacityLabel(totalBits int64) string {
 
 // AddBinaryMod adds two binary strings modulo 2^width and returns a width-bit binary string.
 func AddBinaryMod(aBits, bBits string, width int) (string, error) {
+	if width <= 0 {
+		return "", fmt.Errorf("非法二进制位宽：%d", width)
+	}
 	an, err := NormalizeBits(aBits)
 	if err != nil {
 		return "", err
@@ -225,6 +235,9 @@ func AddBinaryMod(aBits, bBits string, width int) (string, error) {
 
 // IntToTwos converts a signed integer to a width-bit two's-complement binary string.
 func IntToTwos(value int64, width int) string {
+	if width <= 0 {
+		return ""
+	}
 	v := big.NewInt(value)
 	mask := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), uint(width)), big.NewInt(1))
 	v.And(v, mask)
@@ -232,6 +245,9 @@ func IntToTwos(value int64, width int) string {
 }
 
 func formatBigBinary(v *big.Int, width int) string {
+	if width <= 0 {
+		return ""
+	}
 	s := v.Text(2)
 	if len(s) >= width {
 		return s[len(s)-width:]
@@ -282,13 +298,12 @@ func splitCapacityCandidates(raw string) []string {
 			}
 		}
 	}
-	reParen := regexp.MustCompile(`[（(]([^（）()]+)[）)]`)
-	for _, m := range reParen.FindAllStringSubmatch(raw, -1) {
+	for _, m := range capParenRe.FindAllStringSubmatch(raw, -1) {
 		if t := strings.TrimSpace(m[1]); t != "" {
 			out = append(out, t)
 		}
 	}
-	outside := strings.TrimSpace(reParen.ReplaceAllString(raw, " "))
+	outside := strings.TrimSpace(capParenRe.ReplaceAllString(raw, " "))
 	if outside != "" && outside != raw {
 		out = append(out, outside)
 	}
@@ -325,6 +340,9 @@ func parseSingleCapacityToken(raw string, wordSizeBits int) (int64, error) {
 	rat.Mul(rat, new(big.Rat).SetInt64(mult*unitBits))
 	if !rat.IsInt() {
 		return 0, fmt.Errorf("容量换算结果不是整数位：%q", raw)
+	}
+	if !rat.Num().IsInt64() {
+		return 0, fmt.Errorf("容量换算结果超出 64 位整数上限：%q", raw)
 	}
 	return rat.Num().Int64(), nil
 }

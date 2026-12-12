@@ -105,7 +105,7 @@ func normSignMagOp(raw *string) string {
 }
 
 func normProductBits(raw string) (string, string, error) {
-	s := strings.ReplaceAll(strings.TrimSpace(raw), " ", "")
+	s := strings.ReplaceAll(normalizeSignPrefix(raw), " ", "")
 	if strings.HasPrefix(s, "+") || strings.HasPrefix(s, "-") {
 		sb, _, frac, err := ParseSignedFraction(s)
 		if err != nil {
@@ -259,16 +259,57 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 			continue
 		}
 
-		stuPNorm, err := NormalizeBits(*stu.ShiftedPartialProduct)
-		if err != nil {
-			return nil, err
-		}
+		stuPNorm, pErr := NormalizeBits(*stu.ShiftedPartialProduct)
 		stuQNorm := stdNextQ
+		var qErr error
 		if stu.ShiftedMultiplierLow != nil && strings.TrimSpace(*stu.ShiftedMultiplierLow) != "" {
-			stuQNorm, err = NormalizeBits(*stu.ShiftedMultiplierLow)
-			if err != nil {
-				return nil, err
+			stuQNorm, qErr = NormalizeBits(*stu.ShiftedMultiplierLow)
+		}
+		var auxErr error
+		auxStdOK := true
+		auxCoOK := true
+		if pErr == nil && qErr == nil {
+			if stu.SumAfterAdd != nil && strings.TrimSpace(*stu.SumAfterAdd) != "" {
+				stuSum, sErr := NormalizeBits(*stu.SumAfterAdd)
+				if sErr != nil {
+					auxErr = sErr
+				} else {
+					auxStdOK = stuSum == stdSum
+					auxCoOK = stuSum == coSum
+				}
 			}
+			if auxErr == nil && stu.DroppedBit != nil && strings.TrimSpace(*stu.DroppedBit) != "" {
+				stuDrop, dErr := NormalizeBits(*stu.DroppedBit)
+				if dErr != nil {
+					auxErr = dErr
+				} else {
+					auxStdOK = auxStdOK && stuDrop == stdDrop
+					auxCoOK = auxCoOK && stuDrop == coQ[len(coQ)-1:]
+				}
+			}
+		}
+		if pErr != nil || qErr != nil || auxErr != nil {
+			ocrUncertain++
+			stepDiffs = append(stepDiffs, SignMagMulStepDiff{
+				Step:             stepIdx,
+				MultiplierBit:    stdBit,
+				Operation:        stdOp,
+				ExpectedSum:      stdSum,
+				ExpectedShiftedP: stdNextP,
+				ExpectedShiftedQ: stdNextQ,
+				ExpectedDropped:  stdDrop,
+				StudentShiftedP:  strings.TrimSpace(*stu.ShiftedPartialProduct),
+				StudentShiftedQ:  stuQNorm,
+				Status:           StatusOCRUncertain,
+				MismatchIndices:  []int{},
+				WeightPoints:     stepWeight,
+				EarnedPoints:     0.0,
+				DeductedPoints:   stepWeight,
+				Note:             fmt.Sprintf("第 %d 轮存在非二进制 OCR 噪声字符，待人工核对", stepIdx),
+			})
+			stdP, stdQ = stdNextP, stdNextQ
+			coP, coQ = coNextP, coNextQ
+			continue
 		}
 
 		diffStdP, err := DiffBits(stdNextP, stuPNorm)
@@ -278,25 +319,6 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 		diffCoP, err := DiffBits(coNextP, stuPNorm)
 		if err != nil {
 			return nil, err
-		}
-
-		auxStdOK := true
-		auxCoOK := true
-		if stu.SumAfterAdd != nil && strings.TrimSpace(*stu.SumAfterAdd) != "" {
-			stuSum, err := NormalizeBits(*stu.SumAfterAdd)
-			if err != nil {
-				return nil, err
-			}
-			auxStdOK = stuSum == stdSum
-			auxCoOK = stuSum == coSum
-		}
-		if stu.DroppedBit != nil && strings.TrimSpace(*stu.DroppedBit) != "" {
-			stuDrop, err := NormalizeBits(*stu.DroppedBit)
-			if err != nil {
-				return nil, err
-			}
-			auxStdOK = auxStdOK && stuDrop == stdDrop
-			auxCoOK = auxCoOK && stuDrop == coQ[len(coQ)-1:]
 		}
 
 		qMatchesStd := stuQNorm == stdNextQ
@@ -388,7 +410,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 		signCheck  WeightedFieldCheck
 		signDeduct float64
 	)
-	if req.FinalSignBit == nil {
+	if req.FinalSignBit == nil || strings.TrimSpace(*req.FinalSignBit) == "" {
 		if assumeOCRUncertain {
 			ocrUncertain++
 			signCheck = WeightedFieldCheck{
@@ -421,9 +443,21 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 	} else {
 		stuSign, err := NormalizeBits(*req.FinalSignBit)
 		if err != nil {
-			return nil, err
-		}
-		if stuSign == expSign {
+			ocrUncertain++
+			signCheck = WeightedFieldCheck{
+				FieldCheckResult: FieldCheckResult{
+					FieldName:        "final_sign_bit",
+					Status:           StatusOCRUncertain,
+					ExpectedStandard: strPtr(expSign),
+					Actual:           strPtr(strings.TrimSpace(*req.FinalSignBit)),
+					Deducted:         true,
+					Message:          fmt.Sprintf("符号位存在非二进制 OCR 噪声字符（应为 %s），待人工核对", expSign),
+				},
+				WeightPoints: signWeight,
+				EarnedPoints: 0.0,
+			}
+			signDeduct = signWeight
+		} else if stuSign == expSign {
 			signCheck = WeightedFieldCheck{
 				FieldCheckResult: FieldCheckResult{
 					FieldName:        "final_sign_bit",
@@ -502,9 +536,21 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 	} else {
 		stuSB, stuMag, err := normProductBits(*req.FinalProduct)
 		if err != nil {
-			return nil, err
-		}
-		if stuSB == expSign && stuMag == stdMag {
+			ocrUncertain++
+			productCheck = WeightedFieldCheck{
+				FieldCheckResult: FieldCheckResult{
+					FieldName:        "final_product",
+					Status:           StatusOCRUncertain,
+					ExpectedStandard: strPtr(expProdStr),
+					Actual:           strPtr(strings.TrimSpace(*req.FinalProduct)),
+					Deducted:         true,
+					Message:          fmt.Sprintf("最终乘积存在非二进制 OCR 噪声字符（标准答案 %s），待人工核对", expProdStr),
+				},
+				WeightPoints: prodWeight,
+				EarnedPoints: 0.0,
+			}
+			prodDeduct = prodWeight
+		} else if stuSB == expSign && stuMag == stdMag {
 			productCheck = WeightedFieldCheck{
 				FieldCheckResult: FieldCheckResult{
 					FieldName:        "final_product",

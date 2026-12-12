@@ -88,6 +88,9 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 	if len(yFrac) > scale {
 		scale = len(yFrac)
 	}
+	if scale > 60 {
+		return nil, fmt.Errorf("定点除法小数位宽超出 60 位安全上限：%d", scale)
+	}
 	xRaw, err := strconv.ParseInt(xFrac, 2, 64)
 	if err != nil {
 		return nil, err
@@ -328,7 +331,7 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 	qw := itemWeights[len(expectedQBits)]
 	var quotientCheck *WeightedFieldCheck
 	if hasFinalQuotient {
-		sClean := strings.TrimSpace(*req.FinalQuotient)
+		sClean := normalizeSignPrefix(*req.FinalQuotient)
 		var ok bool
 		if strings.HasPrefix(sClean, "+") || strings.HasPrefix(sClean, "-") {
 			fs, _, ff, err := ParseSignedFraction(sClean)
