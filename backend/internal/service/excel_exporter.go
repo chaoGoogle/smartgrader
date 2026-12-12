@@ -46,15 +46,21 @@ func ExportAssignmentExcel(conn *sql.DB, assignmentID int64, official bool) ([]b
 		return nil, "", err
 	}
 
-	var roster []model.RosterEntry
-	_ = json.Unmarshal([]byte(rosterRaw), &roster)
-	rosterByNo := make(map[string]model.RosterEntry, len(roster))
+	var rawRoster []model.RosterEntry
+	_ = json.Unmarshal([]byte(rosterRaw), &rawRoster)
+	roster := make([]model.RosterEntry, 0, len(rawRoster))
+	rosterByNo := make(map[string]model.RosterEntry, len(rawRoster))
 	hasGradeOrClass := false
-	for _, r := range roster {
+	for _, r := range rawRoster {
 		key := strings.ToLower(strings.TrimSpace(r.StudentNo))
-		if key != "" {
-			rosterByNo[key] = r
+		if key == "" {
+			continue
 		}
+		if _, dup := rosterByNo[key]; dup {
+			continue
+		}
+		rosterByNo[key] = r
+		roster = append(roster, r)
 		if strings.TrimSpace(r.Grade) != "" || strings.TrimSpace(r.ClassName) != "" {
 			hasGradeOrClass = true
 		}
@@ -178,7 +184,7 @@ func ExportAssignmentExcel(conn *sql.DB, assignmentID int64, official bool) ([]b
 			}
 			g, ok := subGrades[q.ID]
 			if !ok {
-				setSummaryCell(0.0)
+				setSummaryCell("未评")
 				continue
 			}
 			val := g.AIDraftScore

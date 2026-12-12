@@ -30,10 +30,11 @@ func MaskSecret(secret string) string {
 	if s == "" {
 		return ""
 	}
-	if len(s) <= 8 {
+	runes := []rune(s)
+	if len(runes) <= 8 {
 		return "****"
 	}
-	return s[:4] + "****" + s[len(s)-4:]
+	return string(runes[:4]) + "****" + string(runes[len(runes)-4:])
 }
 
 // IsMaskedPlaceholder reports whether val is empty or contains a masked placeholder ("****").

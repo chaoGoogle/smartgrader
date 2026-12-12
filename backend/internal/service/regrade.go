@@ -69,13 +69,20 @@ func RegradeGradePageWithOptions(
 		return fmt.Errorf("load submission pages: %w", err)
 	}
 	var pageIDs []int64
-	_ = json.Unmarshal([]byte(pagesRaw), &pageIDs)
+	if strings.TrimSpace(pagesRaw) != "" {
+		if err := json.Unmarshal([]byte(pagesRaw), &pageIDs); err != nil {
+			return fmt.Errorf("decode submission pages: %w", err)
+		}
+	}
 	if pageIndex < 0 || pageIndex >= len(pageIDs) {
 		return fmt.Errorf("page index %d out of range (%d pages)", pageIndex, len(pageIDs))
 	}
 	asset, err := findImageAssetByID(conn, pageIDs[pageIndex])
 	if err != nil {
 		return err
+	}
+	if asset == nil {
+		return fmt.Errorf("page image asset %d not found", pageIDs[pageIndex])
 	}
 
 	if strings.TrimSpace(storageDir) == "" {
@@ -186,6 +193,21 @@ func RegradeGradePageWithOptions(
 		croppedVal = *out.CroppedDiagramPath
 	}
 
+	newCrop := ""
+	if out.CroppedDiagramPath != nil {
+		newCrop = strings.TrimSpace(*out.CroppedDiagramPath)
+	}
+	oldCrop := ""
+	if oldCropPath.Valid {
+		oldCrop = strings.TrimSpace(oldCropPath.String)
+	}
+	committed := false
+	defer func() {
+		if !committed && newCrop != "" && newCrop != oldCrop {
+			CleanupOrphanImages(conn, storageDir, nil, []string{newCrop})
+		}
+	}()
+
 	// 单事务原子更新：分题记录 + 提交总分 + priority_score / priority_tags_json 重算
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
@@ -262,16 +284,10 @@ func RegradeGradePageWithOptions(
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit regrade tx: %w", err)
 	}
+	committed = true
 	// 事务提交后回收被覆盖的旧裁切图文件（仅当无其他记录引用时删除）
-	newCrop := ""
-	if out.CroppedDiagramPath != nil {
-		newCrop = strings.TrimSpace(*out.CroppedDiagramPath)
-	}
-	if oldCropPath.Valid {
-		oldCrop := strings.TrimSpace(oldCropPath.String)
-		if oldCrop != "" && oldCrop != newCrop {
-			CleanupOrphanImages(conn, storageDir, nil, []string{oldCrop})
-		}
+	if oldCrop != "" && oldCrop != newCrop {
+		CleanupOrphanImages(conn, storageDir, nil, []string{oldCrop})
 	}
 	return nil
 }

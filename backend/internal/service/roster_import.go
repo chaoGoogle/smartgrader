@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"fmt"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/xuri/excelize/v2"
@@ -52,11 +53,26 @@ func parseRosterExcelRows(data []byte) ([][]string, error) {
 	return rows, nil
 }
 
-// decodeRosterCSVBytes 自动处理 UTF-8 BOM 及中文 Windows/教务系统导出的 GBK/GB18030 编码。
+// decodeRosterCSVBytes 自动处理 UTF-8 BOM、UTF-16 LE/BE BOM（Excel Unicode 文本导出）
+// 及中文 Windows/教务系统导出的 GBK/GB18030 编码。
 func decodeRosterCSVBytes(data []byte) string {
 	// 剥离 UTF-8 BOM
 	if bytes.HasPrefix(data, []byte{0xEF, 0xBB, 0xBF}) {
 		return string(data[3:])
+	}
+	// 兼容 UTF-16 LE / BE BOM
+	if len(data) >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF)) {
+		little := data[0] == 0xFF
+		body := data[2:]
+		u16 := make([]uint16, 0, len(body)/2)
+		for i := 0; i+1 < len(body); i += 2 {
+			if little {
+				u16 = append(u16, uint16(body[i])|uint16(body[i+1])<<8)
+			} else {
+				u16 = append(u16, uint16(body[i])<<8|uint16(body[i+1]))
+			}
+		}
+		return strings.TrimPrefix(string(utf16.Decode(u16)), "\ufeff")
 	}
 	if utf8.Valid(data) {
 		return string(data)
@@ -82,7 +98,7 @@ func parseRosterCSVRows(data []byte) [][]string {
 	// 逐行检测单列含 \t 或中文逗号时主动拆分，避免整行粘连为学号。
 	out := make([][]string, 0, len(records))
 	for _, row := range records {
-		if len(row) == 1 && (strings.ContainsRune(row[0], '\t') || strings.ContainsRune(row[0], '，')) {
+		if len(row) == 1 && (strings.ContainsRune(row[0], '\t') || strings.ContainsRune(row[0], '，') || strings.ContainsRune(row[0], ';')) {
 			out = append(out, splitRosterLinePreserveEmpty(row[0]))
 		} else {
 			out = append(out, row)
@@ -96,9 +112,9 @@ func splitRosterLinePreserveEmpty(line string) []string {
 	var cells []string
 	start := 0
 	for i, rn := range line {
-		if rn == '\t' || rn == '，' || rn == ',' {
+		if rn == '\t' || rn == '，' || rn == ',' || rn == ';' {
 			cells = append(cells, line[start:i])
-			start = i + len(string(rn))
+			start = i + utf8.RuneLen(rn)
 		}
 	}
 	cells = append(cells, line[start:])

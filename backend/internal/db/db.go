@@ -15,7 +15,12 @@ import (
 func Open(databaseURL string) (*sql.DB, error) {
 	dsn := normalizeSQLiteDSN(databaseURL)
 	if dsn != ":memory:" && !strings.HasPrefix(dsn, "file::memory:") {
-		dir := filepath.Dir(dsn)
+		fsPath := dsn
+		if idx := strings.IndexByte(fsPath, '?'); idx >= 0 {
+			fsPath = fsPath[:idx]
+		}
+		fsPath = strings.TrimPrefix(fsPath, "file:")
+		dir := filepath.Dir(filepath.FromSlash(fsPath))
 		if dir != "" && dir != "." {
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				return nil, fmt.Errorf("create database directory %q: %w", dir, err)
@@ -239,7 +244,11 @@ func Migrate(conn *sql.DB) error {
 			hasPageIdx = true
 		}
 	}
+	gcolsErr := gcols.Err()
 	gcols.Close()
+	if gcolsErr != nil {
+		return fmt.Errorf("iterate table_info(submission_question_grades): %w", gcolsErr)
+	}
 	if !hasPageIdx {
 		if _, aerr := conn.Exec(`ALTER TABLE submission_question_grades ADD COLUMN question_page_index INTEGER NULL`); aerr != nil {
 			return fmt.Errorf("alter submission_question_grades: %w", aerr)
@@ -261,7 +270,11 @@ func Migrate(conn *sql.DB) error {
 			hasStandard = true
 		}
 	}
+	colsErr := cols.Err()
 	cols.Close()
+	if colsErr != nil {
+		return fmt.Errorf("iterate table_info(assignment_questions): %w", colsErr)
+	}
 	if !hasStandard {
 		if _, err := conn.Exec(`ALTER TABLE assignment_questions ADD COLUMN standard_answer TEXT NOT NULL DEFAULT ''`); err != nil {
 			return fmt.Errorf("alter assignment_questions: %w", err)

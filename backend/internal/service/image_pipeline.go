@@ -771,7 +771,23 @@ func cropDiagramROIWithDims(archivePath string, bbox []float64, sourceWidth, sou
 	const padding = 16
 	var x1, y1, x2, y2 int
 
-	if len(bbox) == 4 {
+	validBBox := len(bbox) == 4
+	if validBBox {
+		for _, v := range bbox {
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				validBBox = false
+				break
+			}
+		}
+	}
+	if validBBox {
+		bx1, by1, bx2, by2 := bbox[0], bbox[1], bbox[2], bbox[3]
+		if bx1 > bx2 {
+			bx1, bx2 = bx2, bx1
+		}
+		if by1 > by2 {
+			by1, by2 = by2, by1
+		}
 		sx, sy := 1.0, 1.0
 		if sourceWidth > 0 {
 			sx = float64(aw) / float64(sourceWidth)
@@ -780,7 +796,7 @@ func cropDiagramROIWithDims(archivePath string, bbox []float64, sourceWidth, sou
 			sy = float64(ah) / float64(sourceHeight)
 		}
 		if sourceWidth <= 0 && sourceHeight <= 0 {
-			maxCoord := math.Max(math.Max(bbox[0], bbox[1]), math.Max(bbox[2], bbox[3]))
+			maxCoord := math.Max(math.Max(bx1, by1), math.Max(bx2, by2))
 			if maxCoord > 0 && maxCoord <= 1.001 {
 				sx = float64(aw)
 				sy = float64(ah)
@@ -789,10 +805,10 @@ func cropDiagramROIWithDims(archivePath string, bbox []float64, sourceWidth, sou
 				sy = float64(ah) / 1000.0
 			}
 		}
-		x1 = int(math.Round(bbox[0]*sx)) - padding
-		y1 = int(math.Round(bbox[1]*sy)) - padding
-		x2 = int(math.Round(bbox[2]*sx)) + padding
-		y2 = int(math.Round(bbox[3]*sy)) + padding
+		x1 = int(math.Round(bx1*sx)) - padding
+		y1 = int(math.Round(by1*sy)) - padding
+		x2 = int(math.Round(bx2*sx)) + padding
+		y2 = int(math.Round(by2*sy)) + padding
 	} else {
 		// Fallback: center-lower region where L3 circuit drawings typically appear.
 		x1 = int(math.Round(float64(aw) * 0.05))
@@ -892,22 +908,30 @@ func CleanupOrphanImages(conn *sql.DB, storageDir string, candidateAssetIDs []in
 					continue
 				}
 				removed++
-				// Remove on-disk files for this asset
+				// Remove on-disk files for this asset (confined strictly inside storageDir/assets/)
 				var assetDir string
 				for _, p := range []string{asset.ArchivePath, asset.OCRPath, asset.PreviewPath, asset.ThumbPath} {
 					if p == "" {
 						continue
 					}
 					full := ResolveStoragePath(storageDir, p)
-					if full != "" {
-						_ = os.Remove(full)
-						if assetDir == "" {
-							assetDir = filepath.Dir(full)
-						}
+					if full == "" {
+						continue
+					}
+					rel := NormalizeStorageRelPath(storageDir, full)
+					if !strings.HasPrefix(rel, "assets/") {
+						continue
+					}
+					_ = os.Remove(full)
+					if assetDir == "" {
+						assetDir = filepath.Dir(full)
 					}
 				}
 				if assetDir != "" {
-					_ = os.Remove(assetDir)
+					dirRel := NormalizeStorageRelPath(storageDir, assetDir)
+					if strings.HasPrefix(dirRel, "assets/") {
+						_ = os.Remove(assetDir)
+					}
 				}
 			}
 		}

@@ -34,6 +34,8 @@ var (
 	modelProbeMu    sync.RWMutex
 	modelProbeCache = map[string]modelProbeCacheEntry{}
 	reThinkBlock    = regexp.MustCompile(`(?is)<think>.*?</think>`)
+	reCloseThinkTag = regexp.MustCompile(`(?i)</think>`)
+	reOpenThinkTag  = regexp.MustCompile(`(?i)<think>`)
 )
 
 func modelProbeCacheKey(modelsURL, apiToken string) string {
@@ -79,15 +81,12 @@ func setCachedModelProbe(cacheKey, modelID string) {
 // (e.g. Qwen3, DeepSeek-R1, QwQ) as well as unclosed <think> tails or orphan </think> prefixes.
 func stripThinkBlocks(text string) string {
 	s := reThinkBlock.ReplaceAllString(text, "")
-	lower := strings.ToLower(s)
-	// Handle models whose prompt template already opens <think>, so output begins with reasoning...</think>
-	if idx := strings.LastIndex(lower, "</think>"); idx != -1 {
-		s = s[idx+len("</think>"):]
-		lower = strings.ToLower(s)
+	// 直接在原串上做大小写不敏感正则定位，避免 Unicode 大小写字节长度变化引发切片越界 panic
+	if locs := reCloseThinkTag.FindAllStringIndex(s, -1); len(locs) > 0 {
+		s = s[locs[len(locs)-1][1]:]
 	}
-	// Handle truncated unclosed <think>... tail
-	if idx := strings.Index(lower, "<think>"); idx != -1 {
-		s = s[:idx]
+	if loc := reOpenThinkTag.FindStringIndex(s); loc != nil {
+		s = s[:loc[0]]
 	}
 	return strings.TrimSpace(s)
 }
@@ -191,8 +190,10 @@ func (c OCRConfig) withDefaults() OCRConfig {
 	if c.MaxTokens <= 0 {
 		c.MaxTokens = 2048
 	}
-	if c.TimeoutSeconds <= 0 {
+	if math.IsNaN(c.TimeoutSeconds) || math.IsInf(c.TimeoutSeconds, 0) || c.TimeoutSeconds <= 0 {
 		c.TimeoutSeconds = 120.0
+	} else if c.TimeoutSeconds > 600.0 {
+		c.TimeoutSeconds = 600.0
 	}
 	if c.MaxRetries < 0 {
 		c.MaxRetries = 0
@@ -364,7 +365,13 @@ func (c *OCRClient) HealthCheck(ctx context.Context) map[string]any {
 		}
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	probeTimeout := time.Duration(c.Config.TimeoutSeconds * float64(time.Second))
+	if probeTimeout < 2*time.Second {
+		probeTimeout = 2 * time.Second
+	} else if probeTimeout > 30*time.Second {
+		probeTimeout = 30 * time.Second
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(probeCtx, method, url, nil)
@@ -407,8 +414,8 @@ func (c *OCRClient) HealthCheck(ctx context.Context) map[string]any {
 		}
 		if json.Unmarshal(respBody, &mResp) == nil {
 			for _, item := range mResp.Data {
-				if item.ID != "" {
-					models = append(models, item.ID)
+				if id := strings.TrimSpace(item.ID); id != "" {
+					models = append(models, id)
 				}
 			}
 		}
@@ -553,7 +560,8 @@ func (c *OCRClient) postOpenAIVisionOCR(ctx context.Context, rawBytes []byte) (*
 		var data struct {
 			ID      string `json:"id"`
 			Choices []struct {
-				Message struct {
+				FinishReason string `json:"finish_reason"`
+				Message      struct {
 					Content any `json:"content"`
 				} `json:"message"`
 			} `json:"choices"`
@@ -566,21 +574,35 @@ func (c *OCRClient) postOpenAIVisionOCR(ctx context.Context, rawBytes []byte) (*
 		}
 
 		rawText := ""
+		finishReason := ""
 		if len(data.Choices) > 0 {
 			rawText = extractOpenAIMessageText(data.Choices[0].Message.Content)
+			finishReason = strings.TrimSpace(data.Choices[0].FinishReason)
 		}
+		normText := strings.ReplaceAll(strings.ReplaceAll(rawText, "\r\n", "\n"), "\r", "\n")
 		cleanedLines := make([]string, 0)
-		for _, ln := range strings.Split(strings.ReplaceAll(rawText, "\r\n", "\n"), "\n") {
+		for _, ln := range strings.Split(normText, "\n") {
 			if t := strings.TrimSpace(ln); t != "" {
 				cleanedLines = append(cleanedLines, t)
 			}
 		}
 		fullText := strings.Join(cleanedLines, "\n")
 		if fullText == "" {
-			return nil, &OCRError{
+			lastErr = &OCRError{
 				HTTPStatus: http.StatusBadGateway,
 				Message:    "本地多模态 OCR 返回空文本内容",
 			}
+			applog.Warn("ocr", fmt.Sprintf("视觉 OCR 返回空文本 (attempt=%d, finish_reason=%s)", attempt+1, finishReason), modelName)
+			if attempt < c.Config.MaxRetries && ctx.Err() == nil {
+				if sleepErr := sleepBackoff(ctx, c.Config.RetryBackoffBase, attempt); sleepErr != nil {
+					return nil, lastErr
+				}
+				continue
+			}
+			return nil, lastErr
+		}
+		if finishReason == "length" {
+			applog.Warn("ocr", fmt.Sprintf("视觉 OCR 输出达到 max_tokens 上限被截断 (model=%s, max_tokens=%d)", modelName, c.Config.MaxTokens), endpoint)
 		}
 
 		order0 := 0
