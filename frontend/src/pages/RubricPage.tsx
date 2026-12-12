@@ -195,6 +195,24 @@ export function RubricPage({
   // 不因为输入的数值恰好等于某个预置项（如 10 分）就自动跳回下拉。
   const [customScoreMode, setCustomScoreMode] = useState(false);
   const [customQuestionNoMode, setCustomQuestionNoMode] = useState(false);
+  const mountedRef = useRef(true);
+  const refUploadTimerRef = useRef<number | null>(null);
+  const checklistSeqRef = useRef(0);
+
+  const clearRefUploadTimer = () => {
+    if (refUploadTimerRef.current !== null) {
+      window.clearTimeout(refUploadTimerRef.current);
+      refUploadTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearRefUploadTimer();
+    };
+  }, []);
 
   const safeQuestionIdx = detail
     ? Math.min(selectedQuestionIdx, Math.max(0, detail.questions.length - 1))
@@ -208,6 +226,7 @@ export function RubricPage({
   const switchingLocked = busy || refUploading || analyzing;
 
   useEffect(() => {
+    clearRefUploadTimer();
     setCreatingNew(false);
     setFormError('');
     setRefUploading(false);
@@ -330,12 +349,13 @@ export function RubricPage({
   const handleAddChecklistItem = () => {
     if (!form) return;
     const nextIdx = form.checklist_items_json.length + 1;
+    const seq = ++checklistSeqRef.current;
     setForm({
       ...form,
       checklist_items_json: [
         ...form.checklist_items_json,
         {
-          id: `item_${Date.now()}_${nextIdx}`,
+          id: `item_${Date.now()}_${seq}`,
           label: `采分点 ${nextIdx}`,
           desc: '',
           points: 5,
@@ -417,13 +437,14 @@ export function RubricPage({
 
   const handleReferenceImageUpload = async (file: File) => {
     if (!form || busy || refUploading) return;
+    clearRefUploadTimer();
     const startContext = formContextKey;
     const targetQuestion = creatingNew ? null : activeQuestion;
     setFormError('');
     setRefUploading(true);
     setRefUploadPercent(0);
     const reportProgress = (p: number) => {
-      if (formContextRef.current === startContext) {
+      if (mountedRef.current && formContextRef.current === startContext) {
         setRefUploadPercent(p);
       }
     };
@@ -444,7 +465,7 @@ export function RubricPage({
         const uploaded = await uploadHomeworkImage(uploadFile, reportProgress);
         res = { asset_id: uploaded.asset_id, preview_url: uploaded.preview_url };
       }
-      if (res && formContextRef.current === startContext) {
+      if (res && mountedRef.current && formContextRef.current === startContext) {
         setRefUploadPercent(100);
         setForm((prev) =>
           prev
@@ -457,12 +478,16 @@ export function RubricPage({
         );
       }
     } finally {
-      setRefUploading(false);
-      window.setTimeout(() => {
-        if (formContextRef.current === startContext) {
-          setRefUploadPercent(null);
-        }
-      }, 800);
+      if (mountedRef.current) {
+        setRefUploading(false);
+        clearRefUploadTimer();
+        refUploadTimerRef.current = window.setTimeout(() => {
+          refUploadTimerRef.current = null;
+          if (mountedRef.current && formContextRef.current === startContext) {
+            setRefUploadPercent(null);
+          }
+        }, 800);
+      }
     }
   };
 
@@ -526,7 +551,7 @@ export function RubricPage({
   };
 
   const handleSave = async () => {
-    if (!form) return;
+    if (!form || busy) return;
     const qNo = form.question_no.trim();
     const qTitle = form.title.trim();
     const maxScore = Number(form.max_score);

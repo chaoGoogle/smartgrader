@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Alert, AutoComplete, Card, Input, InputNumber, Tag } from 'antd';
 import type { ConnectionProbe, ProbeOverridePayload, RuntimeSettings, TeacherProfile } from '../api/client';
 import { GlassButton } from '../components/liquid-glass';
@@ -38,6 +38,14 @@ export function SettingsPage({
   // 探测成功后后端会返回已加载模型列表，供「模型名称」下拉选择。
   const [modelOptions, setModelOptions] = useState<string[]>([]);
   const [lastProbe, setLastProbe] = useState<{ target: 'ocr' | 'llm'; result: ConnectionProbe } | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   if (!runtimeSettings) {
     return (
@@ -53,6 +61,7 @@ export function SettingsPage({
   const buildProbeOverride = (): ProbeOverridePayload => ({
     llm_api_base_url: runtimeSettings.llm_api_base_url,
     llm_model_name: runtimeSettings.llm_model_name,
+    llm_timeout_seconds: runtimeSettings.llm_timeout_seconds,
     ...(clearLlmKey
       ? { llm_api_key: '' }
       : newLlmKey.trim()
@@ -65,14 +74,16 @@ export function SettingsPage({
     setTesting('ocr');
     try {
       const probe = await onTestOcr(buildProbeOverride());
-      if (probe) {
+      if (probe && mountedRef.current) {
         setLastProbe({ target: 'ocr', result: probe });
         if (probe.models && probe.models.length > 0) {
           setModelOptions(probe.models);
         }
       }
     } finally {
-      setTesting(null);
+      if (mountedRef.current) {
+        setTesting(null);
+      }
     }
   };
 
@@ -81,7 +92,7 @@ export function SettingsPage({
     setTesting('llm');
     try {
       const probe = await onTestLlm(buildProbeOverride());
-      if (probe) {
+      if (probe && mountedRef.current) {
         setLastProbe({ target: 'llm', result: probe });
         const models = probe.models ?? [];
         setModelOptions(models);
@@ -90,14 +101,16 @@ export function SettingsPage({
         }
       }
     } finally {
-      setTesting(null);
+      if (mountedRef.current) {
+        setTesting(null);
+      }
     }
   };
 
   const handleSave = async () => {
-    if (!isAdmin) return;
+    if (!isAdmin || busy) return;
     const ok = await onSaveSettings(newLlmKey, clearLlmKey);
-    if (ok) {
+    if (ok && mountedRef.current) {
       setNewLlmKey('');
       setClearLlmKey(false);
     }

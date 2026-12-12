@@ -103,6 +103,9 @@ export default function App(): React.ReactElement {
   const [selectedQuestionIdx, setSelectedQuestionIdx] = useState(0);
   const [analytics, setAnalytics] = useState<AnalyticsResponse | null>(null);
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null);
+  const runtimeSettingsRef = useRef<RuntimeSettings | null>(null);
+  runtimeSettingsRef.current = runtimeSettings;
+  const aiProbeSeqRef = useRef(0);
   const [logDrawerOpen, setLogDrawerOpen] = useState(false);
   const [uploadLogs, setUploadLogs] = useState<UploadLogItem[]>([]);
   // 上传进度：currentFile/total 为 1-based 整数文件序号，percent 为整体百分比
@@ -143,9 +146,11 @@ export default function App(): React.ReactElement {
     : `AI 服务未连通（${aiStatus.detail || '请先在引擎设置检查服务地址'}），已暂停 AI 操作`;
 
   const probeAiConnectivity = useCallback(async () => {
+    const seq = ++aiProbeSeqRef.current;
     setAiStatus((prev) => ({ ...prev, checking: true }));
     try {
       const probe = await fetchAiStatus();
+      if (seq !== aiProbeSeqRef.current || !mountedRef.current) return;
       setAiStatus({
         checked: true,
         checking: false,
@@ -154,6 +159,7 @@ export default function App(): React.ReactElement {
         endpoint: probe?.endpoint || '',
       });
     } catch (err) {
+      if (seq !== aiProbeSeqRef.current || !mountedRef.current) return;
       setAiStatus({
         checked: true,
         checking: false,
@@ -231,6 +237,7 @@ export default function App(): React.ReactElement {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      inflightAbortRef.current?.abort();
       if (gradeClearTimerRef.current !== null) window.clearTimeout(gradeClearTimerRef.current);
       if (uploadClearTimerRef.current !== null) window.clearTimeout(uploadClearTimerRef.current);
     };
@@ -1162,13 +1169,15 @@ export default function App(): React.ReactElement {
 
   // 连通性探测不动全局 busy，避免整页表单被禁用造成闪烁；按钮自身的加载态由 SettingsPage 维护。
   const handleTestOcr = async (override?: ProbeOverridePayload): Promise<ConnectionProbe | null> => {
+    const seq = ++aiProbeSeqRef.current;
     try {
       const probe = await testOcrConnection(override);
+      const latestSettings = runtimeSettingsRef.current;
       const matchesCurrent =
         !override ||
-        (override.llm_api_base_url === runtimeSettings?.llm_api_base_url &&
-          (override.llm_model_name ?? '') === (runtimeSettings?.llm_model_name ?? ''));
-      if (matchesCurrent) {
+        (override.llm_api_base_url === latestSettings?.llm_api_base_url &&
+          (override.llm_model_name ?? '') === (latestSettings?.llm_model_name ?? ''));
+      if (matchesCurrent && seq === aiProbeSeqRef.current && mountedRef.current) {
         setAiStatus({
           checked: true,
           checking: false,
@@ -1187,13 +1196,15 @@ export default function App(): React.ReactElement {
   };
 
   const handleTestLlm = async (override?: ProbeOverridePayload): Promise<ConnectionProbe | null> => {
+    const seq = ++aiProbeSeqRef.current;
     try {
       const probe = await testLlmConnection(override);
+      const latestSettings = runtimeSettingsRef.current;
       const matchesCurrent =
         !override ||
-        (override.llm_api_base_url === runtimeSettings?.llm_api_base_url &&
-          (override.llm_model_name ?? '') === (runtimeSettings?.llm_model_name ?? ''));
-      if (matchesCurrent) {
+        (override.llm_api_base_url === latestSettings?.llm_api_base_url &&
+          (override.llm_model_name ?? '') === (latestSettings?.llm_model_name ?? ''));
+      if (matchesCurrent && seq === aiProbeSeqRef.current && mountedRef.current) {
         setAiStatus({
           checked: true,
           checking: false,
