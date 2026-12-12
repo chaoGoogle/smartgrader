@@ -53,9 +53,16 @@ export function StartupIntroOverlay({
 
   const onFinishRef = useRef(onFinish);
   onFinishRef.current = onFinish;
+  const finishedRef = useRef(false);
+  const skipNowRef = useRef<() => void>(() => {});
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      finishedRef.current = false;
+      skipNowRef.current = () => {};
+      return;
+    }
+    finishedRef.current = false;
 
     const overlay = overlayRef.current;
     const warpFlash = warpFlashRef.current;
@@ -91,7 +98,7 @@ export function StartupIntroOverlay({
 
     let timers: number[] = [];
     let rafIds: number[] = [];
-    let finished = false;
+    let fadingOut = false;
     let disposed = false;
 
     const clearAllScheduled = () => {
@@ -109,13 +116,21 @@ export function StartupIntroOverlay({
       return id;
     };
 
+    const emitFinishOnce = () => {
+      if (finishedRef.current || disposed) return;
+      finishedRef.current = true;
+      clearAllScheduled();
+      onFinishRef.current();
+    };
+    skipNowRef.current = emitFinishOnce;
+
     const finishBoot = () => {
-      if (finished || disposed) return;
-      finished = true;
+      if (fadingOut || finishedRef.current || disposed) return;
+      fadingOut = true;
       clearAllScheduled();
       overlay.classList.add('fade-out');
       schedule(() => {
-        onFinishRef.current();
+        emitFinishOnce();
       }, 1050);
     };
 
@@ -149,11 +164,16 @@ export function StartupIntroOverlay({
           const rootSvg = strokesStage.ownerSVGElement;
           const rootCtm = rootSvg && typeof rootSvg.getCTM === 'function' ? rootSvg.getCTM() : null;
           if (ctm && rootCtm) {
-            const rel = rootCtm.inverse().multiply(ctm);
-            const sx = pt.x * rel.a + pt.y * rel.c + rel.e;
-            const sy = pt.x * rel.b + pt.y * rel.d + rel.f;
-            penTip.setAttribute('cx', sx.toFixed(1));
-            penTip.setAttribute('cy', sy.toFixed(1));
+            try {
+              const rel = rootCtm.inverse().multiply(ctm);
+              const sx = pt.x * rel.a + pt.y * rel.c + rel.e;
+              const sy = pt.x * rel.b + pt.y * rel.d + rel.f;
+              penTip.setAttribute('cx', sx.toFixed(1));
+              penTip.setAttribute('cy', sy.toFixed(1));
+            } catch {
+              penTip.setAttribute('cx', pt.x.toFixed(1));
+              penTip.setAttribute('cy', pt.y.toFixed(1));
+            }
           } else {
             penTip.setAttribute('cx', pt.x.toFixed(1));
             penTip.setAttribute('cy', pt.y.toFixed(1));
@@ -201,7 +221,7 @@ export function StartupIntroOverlay({
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches
     ) {
-      onFinishRef.current();
+      emitFinishOnce();
       return;
     }
 
@@ -481,7 +501,8 @@ export function StartupIntroOverlay({
       </div>
       <button
         type="button"
-        onClick={() => onFinishRef.current()}
+        onClick={() => skipNowRef.current()}
+        onDoubleClick={(e) => e.stopPropagation()}
         className="fixed right-6 bottom-6 z-50 rounded-full border border-white/25 bg-black/45 px-4 py-1.5 text-xs font-medium text-white/90 backdrop-blur-md transition hover:bg-white/20"
       >
         跳过动画 (Esc)

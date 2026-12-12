@@ -31,12 +31,17 @@ export function LogDrawer({ open, onClose, isAdmin }: LogDrawerProps): React.Rea
   const [keyword, setKeyword] = useState('');
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [loading, setLoading] = useState(false);
+  const [clearing, setClearing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const lastIdRef = useRef<number>(0);
   const listRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef<boolean>(true);
-  const inFlightRef = useRef<boolean>(false);
+  const inFlightCountRef = useRef<number>(0);
+  const clearingRef = useRef<boolean>(false);
+  const reqSeqRef = useRef<number>(0);
+  const openRef = useRef<boolean>(open);
+  openRef.current = open;
   const mountedRef = useRef<boolean>(true);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -52,18 +57,19 @@ export function LogDrawer({ open, onClose, isAdmin }: LogDrawerProps): React.Rea
   }, []);
 
   const loadLogs = useCallback(async (incremental: boolean) => {
-    if (incremental && inFlightRef.current) return;
-    inFlightRef.current = true;
+    if (incremental && (inFlightCountRef.current > 0 || clearingRef.current)) return;
+    const seq = ++reqSeqRef.current;
+    inFlightCountRef.current += 1;
     try {
       if (!incremental) setLoading(true);
       const res = await fetchSystemLogs(incremental ? lastIdRef.current : 0, '', 400);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || !openRef.current || seq !== reqSeqRef.current) return;
       setErrorMsg(null);
       // 后端重启后自增 ID 重置为小于 lastIdRef：自动归零并重新全量拉取，避免日志永久停更
       if (incremental && res.last_id < lastIdRef.current) {
         lastIdRef.current = 0;
         const fresh = await fetchSystemLogs(0, '', 400);
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || !openRef.current || seq !== reqSeqRef.current) return;
         lastIdRef.current = fresh.last_id;
         setEntries(fresh.entries ?? []);
         return;
@@ -84,17 +90,21 @@ export function LogDrawer({ open, onClose, isAdmin }: LogDrawerProps): React.Rea
         });
       }
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && openRef.current && seq === reqSeqRef.current) {
         setErrorMsg(err instanceof Error ? err.message : '读取运行日志失败');
       }
     } finally {
-      inFlightRef.current = false;
-      if (!incremental && mountedRef.current) setLoading(false);
+      inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+      if (!incremental && mountedRef.current && seq === reqSeqRef.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      reqSeqRef.current += 1;
+      setLoading(false);
+      return;
+    }
     lastIdRef.current = 0;
     void loadLogs(false);
   }, [open, loadLogs]);
@@ -153,13 +163,23 @@ export function LogDrawer({ open, onClose, isAdmin }: LogDrawerProps): React.Rea
   };
 
   const handleClear = async () => {
-    if (!isAdmin) return;
+    if (!isAdmin || clearingRef.current) return;
+    clearingRef.current = true;
+    setClearing(true);
+    const seq = ++reqSeqRef.current;
     try {
       const res = await clearSystemLogs();
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      setErrorMsg(null);
       lastIdRef.current = res.last_id;
       setEntries(res.entries ?? []);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '清空日志失败');
+      if (mountedRef.current && seq === reqSeqRef.current) {
+        setErrorMsg(err instanceof Error ? err.message : '清空日志失败');
+      }
+    } finally {
+      clearingRef.current = false;
+      if (mountedRef.current) setClearing(false);
     }
   };
 
@@ -206,6 +226,7 @@ export function LogDrawer({ open, onClose, isAdmin }: LogDrawerProps): React.Rea
             <Button
               size="small"
               danger
+              loading={clearing}
               onClick={() => void handleClear()}
             >
               清空

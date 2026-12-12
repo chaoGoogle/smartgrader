@@ -150,6 +150,27 @@ export function useToasts(autoDismissMs = 4000) {
   );
 
   useEffect(() => {
+    const visibleIds = new Set(toasts.map((t) => t.id));
+    autoTimersRef.current.forEach((timer, id) => {
+      if (!visibleIds.has(id)) {
+        clearTimeout(timer);
+        autoTimersRef.current.delete(id);
+      }
+    });
+    leaveTimersRef.current.forEach((timer, id) => {
+      if (!visibleIds.has(id)) {
+        clearTimeout(timer);
+        leaveTimersRef.current.delete(id);
+      }
+    });
+    leavingRef.current.forEach((id) => {
+      if (!visibleIds.has(id)) {
+        leavingRef.current.delete(id);
+      }
+    });
+  }, [toasts]);
+
+  useEffect(() => {
     const autoTimers = autoTimersRef.current;
     const leaveTimers = leaveTimersRef.current;
     return () => {
