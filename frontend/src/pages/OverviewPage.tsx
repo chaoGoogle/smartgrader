@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Button, Card, Checkbox, Empty, Form, Input, InputNumber, Modal, Popconfirm, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { AssignmentSummary, RosterEntry } from '../api/client';
@@ -319,7 +319,9 @@ export function OverviewPage({
       <Modal
         open={modalOpen}
         title={editingId !== null ? '编辑作业任务' : '新建作业任务'}
-        onCancel={closeModal}
+        onCancel={() => {
+          if (!busy) closeModal();
+        }}
         onOk={() => void handleSubmit()}
         okText={editingId !== null ? '保存修改' : '创建任务'}
         cancelText="取消"
@@ -418,6 +420,12 @@ function OverviewFilterableTable({
     const unique = Array.from(new Set(assignments.map((a) => a.course_name).filter(Boolean)));
     return [{ value: 'ALL', label: '全部课程' }, ...unique.map((c) => ({ value: c, label: c }))];
   }, [assignments]);
+
+  useEffect(() => {
+    if (courseFilter !== 'ALL' && !courseOptions.some((o) => o.value === courseFilter)) {
+      setCourseFilter('ALL');
+    }
+  }, [courseFilter, courseOptions]);
 
   const filtered = useMemo(() => {
     const q = keyword.trim().toLowerCase();

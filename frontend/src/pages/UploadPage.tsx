@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Card, Empty, Input, Modal, Popconfirm, Progress, Select, Table, Tag, Upload } from 'antd';
 import { InboxOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
@@ -89,6 +89,7 @@ export function UploadPage({
   const [localError, setLocalError] = useState('');
   const [uploadMode, setUploadMode] = useState<UploadMode>('single');
   const [pending, setPending] = useState<PendingPhoto[]>([]);
+  const pendingSeqRef = useRef(0);
   const [rosterModalOpen, setRosterModalOpen] = useState(false);
   const [rosterDraft, setRosterDraft] = useState('');
   const [rosterDefaultGrade, setRosterDefaultGrade] = useState('');
@@ -104,7 +105,7 @@ export function UploadPage({
     onChoose: (mode: 'append' | 'replace') => void;
   } | null>(null);
 
-  // 切换作业任务时自动清空待上传队列、筛选与错误提示，防止跨作业误传
+  // 切换作业任务时自动清空待上传队列、筛选、弹窗与错误提示，防止跨作业误传
   useEffect(() => {
     setPending([]);
     setLocalError('');
@@ -112,6 +113,8 @@ export function UploadPage({
     setStudentName('');
     setSelectedGrade('all');
     setSelectedClass('all');
+    setConflictModal(null);
+    setRosterModalOpen(false);
   }, [detail?.id]);
 
   const submittedNoSet = useMemo(
@@ -334,13 +337,15 @@ export function UploadPage({
     );
   }
 
+  const effectiveAutoGrade = aiAvailable && autoGrade;
+
   const executeSingleUpload = async (
     cleanedNo: string,
     cleanedName: string,
     files: File[],
     mode: 'replace' | 'append',
   ) => {
-    const ok = await onUploadHomework(cleanedNo, cleanedName, files, autoGrade, mode);
+    const ok = await onUploadHomework(cleanedNo, cleanedName, files, effectiveAutoGrade, mode);
     if (ok) {
       setStudentNo('');
       setStudentName('');
@@ -392,7 +397,7 @@ export function UploadPage({
       for (const f of validFiles) {
         const autoNo = matchStudentNoFromFilename(f.name, knownNos);
         next.push({
-          key: `${f.name}-${f.size}-${f.lastModified}-${next.length}`,
+          key: `${f.name}-${f.size}-${f.lastModified}-${++pendingSeqRef.current}`,
           file: f,
           studentNo: autoNo,
           studentName: autoNo ? studentIndex.get(autoNo) || '' : '',
@@ -403,8 +408,10 @@ export function UploadPage({
     });
   };
 
-  const movePendingItem = (index: number, delta: -1 | 1) => {
+  const movePendingItemByKey = (itemKey: string, delta: -1 | 1) => {
     setPending((prev) => {
+      const index = prev.findIndex((x) => x.key === itemKey);
+      if (index < 0) return prev;
       const target = index + delta;
       if (target < 0 || target >= prev.length) return prev;
       const copy = [...prev];
@@ -419,7 +426,7 @@ export function UploadPage({
       ...g,
       mode: submittedNoSet.has(g.student_no.trim().toLowerCase()) ? mode : 'replace',
     }));
-    const res = await onBatchUploadHomework(payload, autoGrade);
+    const res = await onBatchUploadHomework(payload, effectiveAutoGrade);
     if (res.ok) {
       setPending([]);
     } else if (res.failedStudentNos.length > 0) {
@@ -666,6 +673,7 @@ export function UploadPage({
                                       ...x,
                                       studentNo: v ?? '',
                                       studentName: v ? studentIndex.get(v) || '' : '',
+                                      matched: false,
                                     }
                                   : x,
                               ),
@@ -693,23 +701,25 @@ export function UploadPage({
                       title: '页序 / 操作',
                       key: 'rm',
                       align: 'right',
-                      render: (_v, p, idx) => (
+                      render: (_v, p) => {
+                        const realIdx = pending.findIndex((x) => x.key === p.key);
+                        return (
                         <div className="flex items-center justify-end gap-1">
                           <Button
                             size="small"
                             type="text"
-                            disabled={busy || idx === 0}
+                            disabled={busy || realIdx <= 0}
                             aria-label={`上移 ${p.file.name}`}
-                            onClick={() => movePendingItem(idx, -1)}
+                            onClick={() => movePendingItemByKey(p.key, -1)}
                           >
                             ↑
                           </Button>
                           <Button
                             size="small"
                             type="text"
-                            disabled={busy || idx === pending.length - 1}
+                            disabled={busy || realIdx < 0 || realIdx === pending.length - 1}
                             aria-label={`下移 ${p.file.name}`}
-                            onClick={() => movePendingItem(idx, 1)}
+                            onClick={() => movePendingItemByKey(p.key, 1)}
                           >
                             ↓
                           </Button>
@@ -723,7 +733,8 @@ export function UploadPage({
                             移除
                           </Button>
                         </div>
-                      ),
+                        );
+                      },
                     },
                   ]}
                   dataSource={pending}
