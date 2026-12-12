@@ -324,11 +324,14 @@ func (c *OCRClient) resolveModelName(ctx context.Context) string {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	if json.Unmarshal(body, &mResp) == nil && len(mResp.Data) > 0 && strings.TrimSpace(mResp.Data[0].ID) != "" {
-		picked := strings.TrimSpace(mResp.Data[0].ID)
-		setCachedModelProbe(cacheKey, picked)
-		applog.Info("ocr", fmt.Sprintf("未指定 OCR 模型名，已自动选用本地已加载模型: %s", picked), modelsURL)
-		return picked
+	if json.Unmarshal(body, &mResp) == nil {
+		for _, item := range mResp.Data {
+			if picked := strings.TrimSpace(item.ID); picked != "" {
+				setCachedModelProbe(cacheKey, picked)
+				applog.Info("ocr", fmt.Sprintf("未指定 OCR 模型名，已自动选用本地已加载模型: %s", picked), modelsURL)
+				return picked
+			}
+		}
 	}
 	return ""
 }
@@ -512,12 +515,15 @@ func (c *OCRClient) postOpenAIVisionOCR(ctx context.Context, rawBytes []byte) (*
 		start := time.Now()
 		resp, doErr := c.httpClient.Do(req)
 		if doErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			diag := DiagnoseConnectError(endpoint, doErr)
 			applog.Error("ocr", fmt.Sprintf("视觉 OCR 调用失败 (attempt=%d, model=%s, 耗时=%dms)", attempt+1, modelName, time.Since(start).Milliseconds()), diag)
 			lastErr = &OCRError{Message: diag}
 			if attempt < c.Config.MaxRetries && ctx.Err() == nil {
 				if sleepErr := sleepBackoff(ctx, c.Config.RetryBackoffBase, attempt); sleepErr != nil {
-					return nil, lastErr
+					return nil, sleepErr
 				}
 				continue
 			}
@@ -527,10 +533,13 @@ func (c *OCRClient) postOpenAIVisionOCR(ctx context.Context, rawBytes []byte) (*
 		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
 		_ = resp.Body.Close()
 		if readErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			lastErr = &OCRError{HTTPStatus: resp.StatusCode, Message: fmt.Sprintf("读取视觉 OCR 响应失败: %v", readErr)}
 			if attempt < c.Config.MaxRetries && ctx.Err() == nil {
 				if sleepErr := sleepBackoff(ctx, c.Config.RetryBackoffBase, attempt); sleepErr != nil {
-					return nil, lastErr
+					return nil, sleepErr
 				}
 				continue
 			}
@@ -545,7 +554,7 @@ func (c *OCRClient) postOpenAIVisionOCR(ctx context.Context, rawBytes []byte) (*
 			}
 			if attempt < c.Config.MaxRetries && ctx.Err() == nil {
 				if sleepErr := sleepBackoff(ctx, c.Config.RetryBackoffBase, attempt); sleepErr != nil {
-					return nil, lastErr
+					return nil, sleepErr
 				}
 				continue
 			}
@@ -595,7 +604,7 @@ func (c *OCRClient) postOpenAIVisionOCR(ctx context.Context, rawBytes []byte) (*
 			applog.Warn("ocr", fmt.Sprintf("视觉 OCR 返回空文本 (attempt=%d, finish_reason=%s)", attempt+1, finishReason), modelName)
 			if attempt < c.Config.MaxRetries && ctx.Err() == nil {
 				if sleepErr := sleepBackoff(ctx, c.Config.RetryBackoffBase, attempt); sleepErr != nil {
-					return nil, lastErr
+					return nil, sleepErr
 				}
 				continue
 			}

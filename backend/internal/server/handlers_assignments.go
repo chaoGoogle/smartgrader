@@ -290,10 +290,22 @@ func (s *Server) handleImportRoster(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, msg)
 		return
 	}
-	if err := r.ParseMultipartForm(s.cfg.MaxUploadBytes()); err != nil {
+	maxUpload := s.cfg.MaxUploadBytes()
+	r.Body = http.MaxBytesReader(w, r.Body, maxUpload+(1<<20))
+	if err := r.ParseMultipartForm(maxUpload); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "名单文件体积超出上传上限")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "解析上传文件失败")
 		return
 	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "缺少上传文件字段 file")
@@ -944,10 +956,21 @@ func (s *Server) handleReverseRubric(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 
 	maxMem := s.cfg.MaxUploadBytes()
+	r.Body = http.MaxBytesReader(w, r.Body, maxMem+(1<<20))
 	if err := r.ParseMultipartForm(maxMem); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "参考图体积超出上传上限")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "解析上传表单失败")
 		return
 	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
 
 	tier := strings.TrimSpace(r.FormValue("capability_tier"))
 	if tier == "" {

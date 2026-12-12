@@ -259,7 +259,7 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 				} else {
 					note = "算术右移精确匹配"
 				}
-			} else if req.AllowCarryOverTolerance && coNextP != stdNextP && diffCo.IsExactMatch && qCoOK {
+			} else if req.AllowCarryOverTolerance && (coNextP != stdNextP || (hasStuQ && coNextQ != stdNextQ)) && diffCo.IsExactMatch && qCoOK {
 				status = StatusCarryOverExempt
 				carryExemptions++
 				earned = w

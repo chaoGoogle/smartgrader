@@ -1,6 +1,7 @@
 package verifiers
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -104,12 +105,17 @@ func normSignMagOp(raw *string) string {
 	}
 }
 
+var errProductOverflow = errors.New("product integer or sign overflow")
+
 func normProductBits(raw string) (string, string, error) {
 	s := strings.ReplaceAll(normalizeSignPrefix(raw), " ", "")
 	if strings.HasPrefix(s, "+") || strings.HasPrefix(s, "-") {
-		sb, _, frac, err := ParseSignedFraction(s)
+		sb, intPart, frac, err := ParseSignedFraction(s)
 		if err != nil {
 			return "", "", err
+		}
+		if strings.TrimLeft(intPart, "0") != "" {
+			return "", "", fmt.Errorf("%w: 期望纯小数（整数部分为 0），实际 %q", errProductOverflow, raw)
 		}
 		return strconv.Itoa(sb), frac, nil
 	}
@@ -124,7 +130,7 @@ func normProductBits(raw string) (string, string, error) {
 		}
 		// 仅允许单符号位（0/1）或一致双符号位（00/11），拒绝 01/10 溢出符号位静默截断
 		if left != "0" && left != "1" && left != "00" && left != "11" {
-			return "", "", fmt.Errorf("乘积符号位异常（疑似溢出）：%q", raw)
+			return "", "", fmt.Errorf("%w: 乘积符号位异常（疑似溢出）：%q", errProductOverflow, raw)
 		}
 		return left[:1], right, nil
 	}
@@ -303,9 +309,9 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 				Status:           StatusOCRUncertain,
 				MismatchIndices:  []int{},
 				WeightPoints:     stepWeight,
-				EarnedPoints:     0.0,
-				DeductedPoints:   stepWeight,
-				Note:             fmt.Sprintf("第 %d 轮存在非二进制 OCR 噪声字符，待人工核对", stepIdx),
+				EarnedPoints:     stepWeight,
+				DeductedPoints:   0.0,
+				Note:             fmt.Sprintf("第 %d 轮存在非二进制 OCR 噪声字符，未扣分，待人工核对", stepIdx),
 			})
 			stdP, stdQ = stdNextP, stdNextQ
 			coP, coQ = coNextP, coNextQ
@@ -450,13 +456,13 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 					Status:           StatusOCRUncertain,
 					ExpectedStandard: strPtr(expSign),
 					Actual:           strPtr(strings.TrimSpace(*req.FinalSignBit)),
-					Deducted:         true,
-					Message:          fmt.Sprintf("符号位存在非二进制 OCR 噪声字符（应为 %s），待人工核对", expSign),
+					Deducted:         false,
+					Message:          fmt.Sprintf("符号位存在非二进制 OCR 噪声字符（应为 %s），不扣分，待人工核对", expSign),
 				},
 				WeightPoints: signWeight,
-				EarnedPoints: 0.0,
+				EarnedPoints: signWeight,
 			}
-			signDeduct = signWeight
+			signDeduct = 0.0
 		} else if stuSign == expSign {
 			signCheck = WeightedFieldCheck{
 				FieldCheckResult: FieldCheckResult{
@@ -536,20 +542,37 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 	} else {
 		stuSB, stuMag, err := normProductBits(*req.FinalProduct)
 		if err != nil {
-			ocrUncertain++
-			productCheck = WeightedFieldCheck{
-				FieldCheckResult: FieldCheckResult{
-					FieldName:        "final_product",
-					Status:           StatusOCRUncertain,
-					ExpectedStandard: strPtr(expProdStr),
-					Actual:           strPtr(strings.TrimSpace(*req.FinalProduct)),
-					Deducted:         true,
-					Message:          fmt.Sprintf("最终乘积存在非二进制 OCR 噪声字符（标准答案 %s），待人工核对", expProdStr),
-				},
-				WeightPoints: prodWeight,
-				EarnedPoints: 0.0,
+			if errors.Is(err, errProductOverflow) {
+				productCheck = WeightedFieldCheck{
+					FieldCheckResult: FieldCheckResult{
+						FieldName:        "final_product",
+						Status:           StatusIndependentError,
+						ExpectedStandard: strPtr(expProdStr),
+						Actual:           strPtr(strings.TrimSpace(*req.FinalProduct)),
+						Deducted:         true,
+						Message:          fmt.Sprintf("最终乘积整数部分或符号位溢出（标准答案 %s）", expProdStr),
+					},
+					WeightPoints: prodWeight,
+					EarnedPoints: 0.0,
+				}
+				independentErrors++
+				prodDeduct = prodWeight
+			} else {
+				ocrUncertain++
+				productCheck = WeightedFieldCheck{
+					FieldCheckResult: FieldCheckResult{
+						FieldName:        "final_product",
+						Status:           StatusOCRUncertain,
+						ExpectedStandard: strPtr(expProdStr),
+						Actual:           strPtr(strings.TrimSpace(*req.FinalProduct)),
+						Deducted:         false,
+						Message:          fmt.Sprintf("最终乘积存在非二进制 OCR 噪声字符（标准答案 %s），不扣分，待人工核对", expProdStr),
+					},
+					WeightPoints: prodWeight,
+					EarnedPoints: prodWeight,
+				}
+				prodDeduct = 0.0
 			}
-			prodDeduct = prodWeight
 		} else if stuSB == expSign && stuMag == stdMag {
 			productCheck = WeightedFieldCheck{
 				FieldCheckResult: FieldCheckResult{
@@ -621,7 +644,11 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 	passed := independentErrors == 0 && prodDeduct == 0
 	attentionReason := ""
 	if !passed {
-		attentionReason = fmt.Sprintf("L2 竖式检出 %d 处错位", independentErrors)
+		if independentErrors > 0 {
+			attentionReason = fmt.Sprintf("L2 竖式检出 %d 处错位", independentErrors)
+		} else {
+			attentionReason = "L2 最终乘积受前轮偏差影响，待人工复核"
+		}
 	}
 	if ocrUncertain > 0 {
 		ocrNote := fmt.Sprintf("%d 处 OCR 未识别（未扣分）", ocrUncertain)

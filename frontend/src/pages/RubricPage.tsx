@@ -413,6 +413,7 @@ export function RubricPage({
       });
       if (res && formContextRef.current === startContext) {
         const applyAnalyzed = () => {
+          if (!mountedRef.current || formContextRef.current !== startContext) return;
           setForm((prev) =>
             prev ? { ...prev, checklist_items_json: res.checklist_items } : prev,
           );
@@ -1050,14 +1051,15 @@ export function RubricPage({
                         <InputNumber
                           className="w-full"
                           min={1}
-                          max={3}
+                          max={2}
+                          precision={0}
                           value={Number(form.verifier_params_json.guard_bits ?? 2)}
                           onChange={(v) =>
                             setForm({
                               ...form,
                               verifier_params_json: {
                                 ...form.verifier_params_json,
-                                guard_bits: v ?? 2,
+                                guard_bits: v === 1 ? 1 : 2,
                               },
                             })
                           }

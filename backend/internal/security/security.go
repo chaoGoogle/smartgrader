@@ -2,12 +2,15 @@ package security
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 var (
@@ -87,6 +90,17 @@ func ValidateOutboundURL(rawURL, fieldName string) (string, error) {
 		if err := checkIPSafety(addr, fieldName); err != nil {
 			return "", err
 		}
+	} else {
+		// 对域名执行短超时 DNS 解析，阻断指向云元数据或链路本地地址的解析结果
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if ips, lookupErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host); lookupErr == nil {
+			for _, resolved := range ips {
+				if err := checkIPSafety(resolved, fieldName); err != nil {
+					return "", err
+				}
+			}
+		}
 	}
 
 	return uStr, nil
@@ -118,7 +132,7 @@ func rejectObfuscatedIPv4Host(host, fieldName string) error {
 }
 
 func checkIPSafety(addr netip.Addr, fieldName string) error {
-	addr = addr.Unmap()
+	addr = addr.Unmap().WithZone("")
 	if addr == alibabaMetadataIP || addr == awsIPv6MetadataIP {
 		return fmt.Errorf("%s 禁止指向云元数据地址", fieldName)
 	}

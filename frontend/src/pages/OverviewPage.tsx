@@ -245,7 +245,8 @@ export function OverviewPage({
               description={`该操作将永久删除本作业的全部 ${a.question_count} 道题目与 ${a.submitted_count} 份学生答卷成绩，无法恢复。`}
               okText="确认删除"
               cancelText="取消"
-              okButtonProps={{ danger: true }}
+              disabled={busy}
+              okButtonProps={{ danger: true, disabled: busy }}
               onConfirm={() => void onDeleteAssignment(a.id, a.title)}
             >
               <Button size="small" danger disabled={busy}>

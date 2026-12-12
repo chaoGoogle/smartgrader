@@ -39,6 +39,8 @@ export function SettingsPage({
   const [modelOptions, setModelOptions] = useState<string[]>([]);
   const [lastProbe, setLastProbe] = useState<{ target: 'ocr' | 'llm'; result: ConnectionProbe } | null>(null);
   const mountedRef = useRef(true);
+  const latestSettingsRef = useRef<RuntimeSettings | null>(runtimeSettings);
+  latestSettingsRef.current = runtimeSettings;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -96,8 +98,9 @@ export function SettingsPage({
         setLastProbe({ target: 'llm', result: probe });
         const models = probe.models ?? [];
         setModelOptions(models);
-        if (!runtimeSettings.llm_model_name.trim() && models.length > 0) {
-          onChangeSettings({ ...runtimeSettings, llm_model_name: models[0] });
+        const latest = latestSettingsRef.current;
+        if (latest && !latest.llm_model_name.trim() && models.length > 0) {
+          onChangeSettings({ ...latest, llm_model_name: models[0] });
         }
       }
     } finally {

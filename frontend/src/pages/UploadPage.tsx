@@ -483,8 +483,9 @@ export function UploadPage({
           setLocalError('暂不支持 iPhone HEIC/HEIF 格式，请先转为 JPG / PNG 后上传');
           return false;
         }
+        // 保留混合批次中的 HEIC 文件交由下游 handleFiles / addPendingFiles 统一给出跳过/拦截提示，避免静默丢页
         const all = list.filter(
-          (f) => !HEIC_EXT_RE.test(f.name) && (f.type.startsWith('image/') || IMAGE_EXT_RE.test(f.name)),
+          (f) => HEIC_EXT_RE.test(f.name) || f.type.startsWith('image/') || IMAGE_EXT_RE.test(f.name),
         );
         if (all.length === 0) {
           setLocalError('未检测到支持的图片文件，请拖入 JPG / PNG / WebP 等格式图片');

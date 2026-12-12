@@ -122,10 +122,14 @@ func classifyBoxRole(label string) string {
 	if strings.Contains(s, "块内") || strings.Contains(s, "字块内") || strings.Contains(s, "offset") || strings.Contains(s, "偏移") {
 		return "offset"
 	}
+	// 优先识别「主存块号/主存字块号/主存字块标记」等主存高位标记，避免被「块号」抢先归入 index。
+	if strings.Contains(s, "主存") || strings.Contains(s, "tag") || strings.Contains(s, "区号") {
+		return "tag"
+	}
 	if strings.Contains(s, "cache") || strings.Contains(s, "行号") || strings.Contains(s, "index") || strings.Contains(s, "组号") || strings.Contains(s, "块号") || strings.Contains(s, "字块号") || strings.Contains(s, "槽号") {
 		return "index"
 	}
-	if strings.Contains(s, "主存") || strings.Contains(s, "tag") || strings.Contains(s, "标记") || strings.Contains(s, "区号") {
+	if strings.Contains(s, "标记") {
 		return "tag"
 	}
 	return "unknown"

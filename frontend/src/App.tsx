@@ -105,6 +105,7 @@ export default function App(): React.ReactElement {
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null);
   const runtimeSettingsRef = useRef<RuntimeSettings | null>(null);
   runtimeSettingsRef.current = runtimeSettings;
+  const savedSettingsRef = useRef<RuntimeSettings | null>(null);
   const aiProbeSeqRef = useRef(0);
   const [logDrawerOpen, setLogDrawerOpen] = useState(false);
   const [uploadLogs, setUploadLogs] = useState<UploadLogItem[]>([]);
@@ -201,6 +202,7 @@ export default function App(): React.ReactElement {
     setAnalytics(null);
     setReviewIdx(0);
     setSelectedQuestionIdx(0);
+    setReviewMode('paper');
   }, []);
 
   const bootstrap = useCallback(
@@ -211,6 +213,7 @@ export default function App(): React.ReactElement {
       setAuthChecked(true);
       const [list, cfg] = await Promise.all([fetchAssignments(), fetchSettings()]);
       setAssignments(list);
+      savedSettingsRef.current = cfg;
       setRuntimeSettings(cfg);
       // 启动程序时自动检测 AI 服务连通性（非阻塞，失败时锁定 AI 操作并提示）
       void probeAiConnectivity();
@@ -436,6 +439,7 @@ export default function App(): React.ReactElement {
   };
 
   const handleDeleteAssignment = async (assignmentId: number, title: string) => {
+    if (busy) return;
     setBusy(true);
     try {
       await deleteAssignment(assignmentId);
@@ -443,6 +447,9 @@ export default function App(): React.ReactElement {
       setAssignments(list);
       if (activeId === assignmentId) {
         if (list.length > 0) {
+          setReviewIdx(0);
+          setSelectedQuestionIdx(0);
+          setReviewMode('paper');
           setActiveId(list[0].id);
           await refreshActiveAssignment(list[0].id);
         } else {
@@ -614,7 +621,7 @@ export default function App(): React.ReactElement {
         // 定向同步被改判单题的分数、草稿与清单，同时保留同份答卷其他题未保存的手工编辑
         const updatedSub = q.items.find((item) => item.id === subId);
         const updatedGrade = updatedSub?.question_grades.find((g) => g.id === gradeId);
-        if (updatedGrade) {
+        if (updatedGrade && lastSyncedSubIdRef.current === subId) {
           setScoreEdits((prev) => ({ ...prev, [updatedGrade.question_id]: updatedGrade.final_score }));
           setScoreDrafts((prev) => ({ ...prev, [updatedGrade.question_id]: String(updatedGrade.final_score) }));
           if (updatedGrade.checklist_state_json?.length) {
@@ -973,9 +980,16 @@ export default function App(): React.ReactElement {
         await refreshActiveAssignment(activeId);
         setAssignments(await fetchAssignments());
         if (autoGrade) {
-          await runGradingWithProgress(activeId);
-          await refreshActiveAssignment(activeId);
-          setAssignments(await fetchAssignments());
+          try {
+            await runGradingWithProgress(activeId);
+            await refreshActiveAssignment(activeId);
+            setAssignments(await fetchAssignments());
+          } catch (gradeErr) {
+            notify(
+              `答卷已上传，但自动初评失败：${(gradeErr as Error)?.message || '请稍后手动触发一键判分'}`,
+              'error',
+            );
+          }
         }
       }
       if (failedStudentNos.length === 0) {
@@ -1155,6 +1169,7 @@ export default function App(): React.ReactElement {
         payload.llm_api_key = newLlmKey.trim();
       }
       const saved = await saveSettings(payload);
+      savedSettingsRef.current = saved;
       setRuntimeSettings(saved);
       notify('成功', 'success');
       void probeAiConnectivity();
@@ -1167,17 +1182,25 @@ export default function App(): React.ReactElement {
     }
   };
 
+  const isProbingSavedConfig = (override?: ProbeOverridePayload): boolean => {
+    if (!override) return true;
+    const saved = savedSettingsRef.current;
+    if (!saved) return false;
+    // 若携带未保存的新密钥或清空密钥标记，则属于草稿探测，不应覆盖全局已保存配置状态
+    if (override.llm_api_key !== undefined) return false;
+    return (
+      (override.llm_api_base_url ?? '').trim() === (saved.llm_api_base_url ?? '').trim() &&
+      (override.llm_model_name ?? '').trim() === (saved.llm_model_name ?? '').trim()
+    );
+  };
+
   // 连通性探测不动全局 busy，避免整页表单被禁用造成闪烁；按钮自身的加载态由 SettingsPage 维护。
   const handleTestOcr = async (override?: ProbeOverridePayload): Promise<ConnectionProbe | null> => {
-    const seq = ++aiProbeSeqRef.current;
+    const probingSaved = isProbingSavedConfig(override);
+    const seq = probingSaved ? ++aiProbeSeqRef.current : -1;
     try {
       const probe = await testOcrConnection(override);
-      const latestSettings = runtimeSettingsRef.current;
-      const matchesCurrent =
-        !override ||
-        (override.llm_api_base_url === latestSettings?.llm_api_base_url &&
-          (override.llm_model_name ?? '') === (latestSettings?.llm_model_name ?? ''));
-      if (matchesCurrent && seq === aiProbeSeqRef.current && mountedRef.current) {
+      if (probingSaved && isProbingSavedConfig(override) && seq === aiProbeSeqRef.current && mountedRef.current) {
         setAiStatus({
           checked: true,
           checking: false,
@@ -1196,15 +1219,11 @@ export default function App(): React.ReactElement {
   };
 
   const handleTestLlm = async (override?: ProbeOverridePayload): Promise<ConnectionProbe | null> => {
-    const seq = ++aiProbeSeqRef.current;
+    const probingSaved = isProbingSavedConfig(override);
+    const seq = probingSaved ? ++aiProbeSeqRef.current : -1;
     try {
       const probe = await testLlmConnection(override);
-      const latestSettings = runtimeSettingsRef.current;
-      const matchesCurrent =
-        !override ||
-        (override.llm_api_base_url === latestSettings?.llm_api_base_url &&
-          (override.llm_model_name ?? '') === (latestSettings?.llm_model_name ?? ''));
-      if (matchesCurrent && seq === aiProbeSeqRef.current && mountedRef.current) {
+      if (probingSaved && isProbingSavedConfig(override) && seq === aiProbeSeqRef.current && mountedRef.current) {
         setAiStatus({
           checked: true,
           checking: false,

@@ -69,27 +69,23 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var totalUsers int
-	if err := s.db.QueryRow(`SELECT COUNT(1) FROM teacher_users`).Scan(&totalUsers); err != nil {
-		writeError(w, http.StatusInternalServerError, "查询用户总数失败")
-		return
-	}
-	role := "teacher"
-	if totalUsers == 0 {
-		role = "admin"
-	}
-
 	hash, err := auth.HashPassword(password)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "密码加密失败")
 		return
 	}
 
-	res, err := s.db.Exec(
-		`INSERT INTO teacher_users (username, display_name, password_hash, role, is_active, created_at)
-		 VALUES (?, ?, ?, ?, 1, CURRENT_TIMESTAMP)`,
-		username, displayName, hash, role,
+	// 在单条原子 INSERT 中判定是否为首位注册用户，避免并发注册竞态产生多名管理员
+	var (
+		uid  int64
+		role string
 	)
+	err = s.db.QueryRow(
+		`INSERT INTO teacher_users (username, display_name, password_hash, role, is_active, created_at)
+		 VALUES (?, ?, ?, CASE WHEN EXISTS (SELECT 1 FROM teacher_users) THEN 'teacher' ELSE 'admin' END, 1, CURRENT_TIMESTAMP)
+		 RETURNING id, role`,
+		username, displayName, hash,
+	).Scan(&uid, &role)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			writeError(w, http.StatusConflict, "用户名已存在")
@@ -98,8 +94,6 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "创建用户失败")
 		return
 	}
-
-	uid, _ := res.LastInsertId()
 	user := &model.TeacherUser{
 		ID:          uid,
 		Username:    username,

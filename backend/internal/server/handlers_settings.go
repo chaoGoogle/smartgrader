@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"smartgrader/backend/internal/applog"
@@ -199,11 +200,23 @@ func (s *Server) applyProbeOverrides(r *http.Request, base model.RuntimeSettings
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return base, err
 	}
-	if req.LLMAPIBaseURL != nil && strings.TrimSpace(*req.LLMAPIBaseURL) != "" {
-		base.LLMAPIBaseURL = strings.TrimSpace(*req.LLMAPIBaseURL)
+	origHost := ""
+	if u, err := url.Parse(strings.TrimSpace(base.LLMAPIBaseURL)); err == nil {
+		origHost = strings.ToLower(u.Host)
+	}
+	hostChanged := false
+	if req.LLMAPIBaseURL != nil {
+		trimmedURL := strings.TrimSpace(*req.LLMAPIBaseURL)
+		base.LLMAPIBaseURL = trimmedURL
+		if u, err := url.Parse(trimmedURL); err == nil && strings.ToLower(u.Host) != origHost {
+			hostChanged = true
+		}
 	}
 	if req.LLMAPIKey != nil && !strings.Contains(*req.LLMAPIKey, "****") {
 		base.LLMAPIKey = strings.TrimSpace(*req.LLMAPIKey)
+	} else if hostChanged {
+		// 切换到不同目标主机时禁止携带旧主机已保存的凭证
+		base.LLMAPIKey = ""
 	}
 	if req.LLMModelName != nil {
 		base.LLMModelName = strings.TrimSpace(*req.LLMModelName)

@@ -796,8 +796,8 @@ func (c *LLMClient) ExtractL2VerticalSteps(ctx context.Context, pluginID string,
 		sysPrompt = "你是《计算机组成原理》补码 Booth 一位乘手写竖式抽取助手。请如实抽取学生每步计算结果（不要替学生纠错）：" +
 			`只输出一个 JSON 对象：{"steps": [{"step": 1, "after_step_p": "本步右移后部分积二进制串", "after_step_q": "本步右移后乘数寄存器二进制串"}]}。`
 	case "restoring_div":
-		sysPrompt = "你是《计算机组成原理》原码恢复/加减交替除法手写竖式抽取助手。请如实抽取学生每步商位与余数（不要替学生纠错）：" +
-			`只输出一个 JSON 对象：{"steps": [{"step": 1, "quotient_bit": "0或1", "remainder": "二进制余数串"}], "final_quotient": "+0.xxxx或-0.xxxx或空"}。`
+		sysPrompt = "你是《计算机组成原理》原码恢复/加减交替除法手写竖式抽取助手。请如实抽取学生每步商位与余数（不要替学生纠错；step 从 0 开始，step=0 为初减 |X|-|Y| 判溢出步，step=1..n 为各小数商位步）：" +
+			`只输出一个 JSON 对象：{"steps": [{"step": 0, "quotient_bit": "0", "remainder": "二进制余数串"}, {"step": 1, "quotient_bit": "0或1", "remainder": "二进制余数串"}], "final_quotient": "+0.xxxx或-0.xxxx或空"}。`
 	default:
 		return nil, false
 	}

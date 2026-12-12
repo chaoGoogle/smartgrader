@@ -603,6 +603,7 @@ export function ReviewPage({
           {nextPendingIdx >= 0 && nextPendingIdx !== safeIdx && (
             <GlassButton
               size="sm"
+              disabled={busy}
               onClick={() => onSelectReviewIdx(nextPendingIdx)}
             >
               跳到下一份待复核 →
@@ -760,6 +761,7 @@ export function ReviewPage({
                       key={s.id}
                       block
                       type="text"
+                      disabled={busy}
                       onClick={() => onSelectReviewIdx(originalIdx)}
                       className={`!h-auto !justify-start !rounded-xl !border !p-3 !text-left ${
                         selected
@@ -924,8 +926,9 @@ export function ReviewPage({
                           <Select
                             size="small"
                             style={{ minWidth: 84 }}
-                            disabled={busy || !aiAvailable}
-                            value={g.question_page_index ?? 0}
+                            placeholder="指定页码"
+                            disabled={busy || !aiAvailable || isPendingOcr || isOcrFailed}
+                            value={g.question_page_index ?? undefined}
                             options={currentSub.pages.map((p, i) => ({ value: i, label: `第 ${i + 1} 页` }))}
                             onChange={(v) => void onRegradeGrade(currentSub.id, g.id, v as number)}
                           />

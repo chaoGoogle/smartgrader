@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/google/uuid"
+
 	"smartgrader/backend/internal/applog"
 	"smartgrader/backend/internal/config"
 	"smartgrader/backend/internal/model"
@@ -964,7 +966,8 @@ func gradeL3CircuitDrawing(
 	var studentImgPath string
 	if asset != nil {
 		absStorage, _ := filepath.Abs(storageDir)
-		destAbs := filepath.Join(absStorage, "crops", fmt.Sprintf("sub_%d_q_%d.jpg", submissionID, q.ID))
+		// 每次裁切生成独立文件名，防止重评事务回滚前覆盖已提交的旧裁切图
+		destAbs := filepath.Join(absStorage, "crops", fmt.Sprintf("sub_%d_q_%d_%s.jpg", submissionID, q.ID, uuid.NewString()[:8]))
 		archiveAbs := ResolveStoragePath(storageDir, asset.ArchivePath)
 		if archiveAbs != "" {
 			if _, err := os.Stat(archiveAbs); err == nil {

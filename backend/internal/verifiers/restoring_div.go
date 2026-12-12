@@ -334,7 +334,7 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 		sClean := normalizeSignPrefix(*req.FinalQuotient)
 		var ok bool
 		if strings.HasPrefix(sClean, "+") || strings.HasPrefix(sClean, "-") {
-			fs, _, ff, err := ParseSignedFraction(sClean)
+			fs, ff, err := ParsePureFraction(sClean)
 			if err == nil {
 				if bd, err2 := DiffBits(fracQ, ff); err2 == nil {
 					ok = strconv.Itoa(fs) == expSign && bd.IsExactMatch

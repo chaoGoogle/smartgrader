@@ -228,6 +228,9 @@ func RegradeAllAssignmentsWithLockHeld(
 		SetGradeCurrent(assignmentID, sub.StudentName, "OCR 转写中")
 		pages, ocrErr := ocrSubmissionPages(ctx, conn, storageDir, ocrClient, assets, sub.StudentNo, !opts.ForceOCR)
 		if ocrErr != nil {
+			if ctx.Err() != nil {
+				return regraded, ctx.Err()
+			}
 			_ = markSubmissionOCRFailed(ctx, conn, sub, questions, ocrErr.Error())
 			SetGradeError(assignmentID, ocrErr.Error())
 			if firstErr == nil {
@@ -241,6 +244,9 @@ func RegradeAllAssignmentsWithLockHeld(
 		}
 		SetGradeCurrent(assignmentID, sub.StudentName, "AI 复测中")
 		if err := persistSubmissionGradesMultiPage(ctx, conn, sub, questions, pages, llmClient, storageDir); err != nil {
+			if ctx.Err() != nil {
+				return regraded, ctx.Err()
+			}
 			SetGradeError(assignmentID, err.Error())
 			if firstErr == nil {
 				firstErr = err

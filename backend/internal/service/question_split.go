@@ -27,7 +27,7 @@ var (
 	reQuestionSubNo     = regexp.MustCompile(`\d+(?:[.\-．]\d+)+`)
 	reQuestionNoDigits  = regexp.MustCompile(`\d+`)
 	reBlankLineSplit    = regexp.MustCompile(`\r?\n[ \t]*\r?\n+`)
-	reSubListStart      = regexp.MustCompile(`(?m)^\s*(?:[#>*_~` + "`" + `]+\s*)*0*1\s*[.、．)）]`)
+	reSubListStart      = regexp.MustCompile(`(?m)^\s*(?:[#>*_~` + "`" + `]+\s*)*0*1\s*([.、．)）])`)
 	mdLinePrefixPattern = `(?:[ \t]*(?:#{1,6}[ \t]+|>[ \t]*|\*{1,2}|_{1,2})[ \t]*)*`
 )
 
@@ -357,16 +357,21 @@ func findWeakQuestionMarkers(text, questionNo string) [][2]int {
 
 	if isSub {
 		subPat := subNoRegexPattern(key)
-		re := regexp.MustCompile(`(?m)^` + mdLinePrefixPattern + `(?:[（(]\s*` + subPat + `\s*[）)]|` + subPat + `\s*[.、．)）:：]?)` + `(?:\*{1,2}|_{1,2})?`)
-		matches := re.FindAllStringIndex(text, -1)
+		re := regexp.MustCompile(`(?m)^` + mdLinePrefixPattern + `(?:([（(])\s*` + subPat + `\s*[）)]|` + subPat + `\s*([.、．)）:：]?))` + `(?:\*{1,2}|_{1,2})?`)
+		matches := re.FindAllStringSubmatchIndex(text, -1)
 		if len(matches) == 0 {
 			return nil
 		}
 		out := make([][2]int, 0, len(matches))
 		for _, m := range matches {
 			end := m[1]
-			// 避免 "3.1" 误匹配 "3.10" 或 "3.1.2"
-			if end < len(text) && ((text[end] >= '0' && text[end] <= '9') || text[end] == '.' || text[end] == '-') {
+			isParen := m[2] != -1 && m[3] != -1
+			sep := ""
+			if m[4] != -1 && m[5] != -1 {
+				sep = text[m[4]:m[5]]
+			}
+			// 避免 "3.1" 误匹配 "3.10" 或 "3.1.2"，同时放行 "3.1：101101"、"(3.1)148K" 等紧跟数值答案的场景
+			if !isParen && (sep == "" || sep == "." || sep == "．") && end < len(text) && ((text[end] >= '0' && text[end] <= '9') || text[end] == '.' || text[end] == '-') {
 				continue
 			}
 			out = append(out, [2]int{m[0], end})
@@ -419,7 +424,23 @@ func shouldIgnoreWeakMarker(fullText string, pos int, strongHits []markerHit) bo
 	// 若强锚点正文在 pos 之前已出现 "1. ..." 子列表起始项，则 pos 属于该题内部子列表；
 	// 否则允许同一页中混用「第1题 / （二） / (4)」风格。
 	segBetween := fullText[strongHits[ownerIdx].end:pos]
-	return reSubListStart.MatchString(segBetween)
+	return hasSubListStart(segBetween)
+}
+
+func hasSubListStart(seg string) bool {
+	matches := reSubListStart.FindAllStringSubmatchIndex(seg, -1)
+	for _, m := range matches {
+		end := m[1]
+		if m[2] != -1 && m[3] != -1 {
+			sep := seg[m[2]:m[3]]
+			// 排除行首二进制/十进制小数（如 "1.0110"、"01.101"、"1.5"）被误判为 "1." 子列表起始项
+			if (sep == "." || sep == "．") && end < len(seg) && seg[end] >= '0' && seg[end] <= '9' {
+				continue
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func blockHasOtherQuestionAnchor(blockContent string, questions []model.AssignmentQuestion, selfIdx int) bool {

@@ -51,6 +51,7 @@ func asStringSlice(v any) []string {
 func findEvidenceSnippet(text string, keywords []string) string {
 	lower := strings.ToLower(text)
 	bestIdx, bestLen := -1, 0
+	bestKW := ""
 	for _, kw := range keywords {
 		k := strings.ToLower(strings.TrimSpace(kw))
 		if k == "" {
@@ -58,44 +59,46 @@ func findEvidenceSnippet(text string, keywords []string) string {
 		}
 		if idx := strings.Index(lower, k); idx >= 0 && len(k) > bestLen {
 			bestIdx, bestLen = idx, len(k)
+			bestKW = k
 		}
 	}
 	if bestIdx < 0 {
 		return ""
 	}
 
-	// 当 Unicode 大小写折叠改变 UTF-8 字节长度（如 İ / K）时，直接在 lower 上切片避免越界 panic
-	src := text
-	if len(lower) != len(text) || bestIdx > len(text) {
-		src = lower
+	// strings.ToLower 与原文保持 '\n' 一一对应，按行号定位原行，彻底规避 İ/K 长度增减抵消引发的字节偏移错位
+	lineNum := strings.Count(lower[:bestIdx], "\n")
+	rawLine := ""
+	rem := text
+	for i := 0; i <= lineNum; i++ {
+		if nl := strings.IndexByte(rem, '\n'); nl >= 0 {
+			if i == lineNum {
+				rawLine = rem[:nl]
+				break
+			}
+			rem = rem[nl+1:]
+		} else {
+			rawLine = rem
+			break
+		}
 	}
-	lineStart := strings.LastIndex(src[:bestIdx], "\n") + 1
-	rest := src[lineStart:]
-	lineEnd := len(rest)
-	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
-		lineEnd = nl
-	}
-	rawLine := rest[:lineEnd]
 	trimmed := strings.TrimSpace(rawLine)
 	const maxRunes = 80
-	if len([]rune(trimmed)) <= maxRunes {
+	runes := []rune(trimmed)
+	if len(runes) <= maxRunes {
 		return trimmed
 	}
 
-	// 以命中点为中心截断，保证证据片段覆盖判分关键词（全程按 rune 偏移，避免中文 UTF-8 字节放大）。
-	leadBytes := len(rawLine) - len(strings.TrimLeft(rawLine, " \t\r"))
-	byteOff := bestIdx - lineStart - leadBytes
-	if byteOff < 0 {
-		byteOff = 0
+	// 在裁剪空白后的行内重新定位命中关键词（兼容全角空格 U+3000 及 Unicode 大小写折叠）
+	lowerTrimmed := strings.ToLower(trimmed)
+	hitByte := strings.Index(lowerTrimmed, bestKW)
+	if hitByte < 0 {
+		hitByte = 0
 	}
-	if byteOff > len(trimmed) {
-		byteOff = len(trimmed)
+	hitRuneOff := utf8.RuneCountInString(lowerTrimmed[:hitByte])
+	if hitRuneOff > len(runes) {
+		hitRuneOff = len(runes)
 	}
-	for byteOff > 0 && byteOff < len(trimmed) && !utf8.RuneStart(trimmed[byteOff]) {
-		byteOff--
-	}
-	hitRuneOff := utf8.RuneCountInString(trimmed[:byteOff])
-	runes := []rune(trimmed)
 	start := hitRuneOff - maxRunes/2
 	if start < 0 {
 		start = 0
@@ -755,6 +758,9 @@ func reconcileOutcomeScorePoints(q *model.AssignmentQuestion, out *gradeOutcome)
 					}
 				}
 				for _, i := range posIdx {
+					if points[i].Status == ScorePointManual {
+						continue
+					}
 					if points[i].EarnedPoints >= points[i].Points-1e-6 && points[i].Points > 0 {
 						points[i].Status = ScorePointHit
 					} else if points[i].EarnedPoints > 0 {

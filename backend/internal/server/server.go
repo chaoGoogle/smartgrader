@@ -233,6 +233,7 @@ func (s *Server) securityAndCORSMiddleware(next http.Handler) http.Handler {
 	for _, o := range s.cfg.CORSOriginsList() {
 		if o == "*" {
 			allowAll = true
+			continue
 		}
 		allowedOrigins[o] = struct{}{}
 	}
@@ -246,10 +247,15 @@ func (s *Server) securityAndCORSMiddleware(next http.Handler) http.Handler {
 
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		if origin != "" {
-			if _, ok := allowedOrigins[origin]; ok || allowAll {
+			if _, ok := allowedOrigins[origin]; ok {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With")
+			} else if allowAll {
+				// 通配符模式返回字面量 "*" 且不开启 Allow-Credentials，防止任意站点携带凭据跨域
+				w.Header().Set("Access-Control-Allow-Origin", "*")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With")
 			}
@@ -463,12 +469,17 @@ func clientIP(r *http.Request) string {
 	}
 	if isTrustedProxyIP(host) {
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			if idx := strings.IndexByte(xff, ','); idx > 0 {
-				if candidate := strings.TrimSpace(xff[:idx]); candidate != "" {
-					return candidate
+			// 从右向左跳过可信代理与无效项，取最右侧非代理客户端 IP，防止伪造左侧 XFF 绕过限流
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				candidate := strings.TrimSpace(parts[i])
+				if candidate == "" || net.ParseIP(candidate) == nil {
+					continue
 				}
-			} else {
-				return xff
+				if isTrustedProxyIP(candidate) {
+					continue
+				}
+				return candidate
 			}
 		}
 	}

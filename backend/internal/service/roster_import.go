@@ -146,14 +146,11 @@ func extractRosterRows(rows [][]string) []model.RosterEntry {
 			cl := strings.ToLower(c)
 			if rowNoCol < 0 && (strings.Contains(c, "学号") || cl == "student_no") {
 				rowNoCol = j
-			}
-			if rowNameCol < 0 && (strings.Contains(c, "姓名") || strings.Contains(c, "名字") || cl == "student_name") {
+			} else if rowNameCol < 0 && (strings.Contains(c, "姓名") || strings.Contains(c, "名字") || cl == "student_name") {
 				rowNameCol = j
-			}
-			if rowGradeCol < 0 && (strings.Contains(c, "年级") || c == "届" || cl == "grade") {
+			} else if rowGradeCol < 0 && (strings.Contains(c, "年级") || c == "届" || cl == "grade") {
 				rowGradeCol = j
-			}
-			if rowClassCol < 0 && (strings.Contains(c, "班级") || strings.Contains(c, "行政班") || strings.Contains(c, "自然班") || c == "班别" || cl == "class" || cl == "class_name") {
+			} else if rowClassCol < 0 && (strings.Contains(c, "班级") || strings.Contains(c, "行政班") || strings.Contains(c, "自然班") || c == "班别" || cl == "class" || cl == "class_name") {
 				rowClassCol = j
 			}
 		}
