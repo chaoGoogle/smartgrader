@@ -587,6 +587,19 @@ func (s *Server) validateQuestionPayload(req *questionPayloadRequest, ownerID in
 	}
 	if len(req.ChecklistItemsJSON) > 0 {
 		sumPoints := 0.0
+		usedIDs := make(map[string]struct{}, len(req.ChecklistItemsJSON))
+		// 先裁剪并校验显式传入的采分点 ID，防止重复 ID 导致前端复核勾选状态串项
+		for i := range req.ChecklistItemsJSON {
+			trimmedID := strings.TrimSpace(req.ChecklistItemsJSON[i].ID)
+			req.ChecklistItemsJSON[i].ID = trimmedID
+			if trimmedID != "" {
+				if _, dup := usedIDs[trimmedID]; dup {
+					return http.StatusBadRequest, fmt.Sprintf("采分点 ID「%s」重复", trimmedID)
+				}
+				usedIDs[trimmedID] = struct{}{}
+			}
+		}
+		autoSeq := 1
 		for i := range req.ChecklistItemsJSON {
 			label := strings.TrimSpace(req.ChecklistItemsJSON[i].Label)
 			if label == "" {
@@ -594,8 +607,16 @@ func (s *Server) validateQuestionPayload(req *questionPayloadRequest, ownerID in
 			}
 			req.ChecklistItemsJSON[i].Label = label
 			req.ChecklistItemsJSON[i].Desc = strings.TrimSpace(req.ChecklistItemsJSON[i].Desc)
-			if strings.TrimSpace(req.ChecklistItemsJSON[i].ID) == "" {
-				req.ChecklistItemsJSON[i].ID = fmt.Sprintf("c%d", i+1)
+			if req.ChecklistItemsJSON[i].ID == "" {
+				for {
+					candidate := fmt.Sprintf("c%d", autoSeq)
+					autoSeq++
+					if _, exists := usedIDs[candidate]; !exists {
+						req.ChecklistItemsJSON[i].ID = candidate
+						usedIDs[candidate] = struct{}{}
+						break
+					}
+				}
 			}
 
 			pts := req.ChecklistItemsJSON[i].Points
@@ -845,6 +866,19 @@ func (s *Server) handleDeleteQuestion(w http.ResponseWriter, r *http.Request) {
 		}
 		draftSum = round1(draftSum)
 		finalSum = round1(finalSum)
+
+		// ocr_failed 答卷在 submission_question_grades 中无记录，需保留其高优先级告警分与标签
+		if sr.status == model.StatusOCRFailed {
+			_, err = tx.Exec(
+				`UPDATE submissions SET ai_draft_total = ? WHERE id = ?`,
+				draftSum, sr.id,
+			)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "更新答卷总分失败")
+				return
+			}
+			continue
+		}
 
 		// 同步重算 priority_score 与 priority_tags_json，避免删除题目后复核队列残留过期标签
 		priorityScore := 0.0

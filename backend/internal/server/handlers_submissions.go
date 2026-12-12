@@ -1324,10 +1324,27 @@ func (s *Server) handleExportExcel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	asciiFallback := sanitizeASCIIFilename(filename)
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, filename, url.PathEscape(filename)))
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, asciiFallback, url.PathEscape(filename)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(xlsxBytes)
+}
+
+// sanitizeASCIIFilename 生成符合 RFC 6266 的纯 ASCII 回退文件名，过滤双引号、控制字符与非 ASCII 字节。
+func sanitizeASCIIFilename(name string) string {
+	var b strings.Builder
+	b.Grow(len(name))
+	for _, r := range name {
+		if r >= 0x20 && r <= 0x7e && r != '"' && r != '\\' && r != ';' {
+			b.WriteRune(r)
+		}
+	}
+	res := strings.TrimSpace(b.String())
+	if res == "" || res == ".xlsx" || strings.HasPrefix(res, ".") {
+		return "smartgrader_export.xlsx"
+	}
+	return res
 }
 
 // Submission & ImageAsset DB helpers

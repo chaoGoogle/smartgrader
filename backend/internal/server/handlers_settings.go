@@ -208,6 +208,18 @@ func (s *Server) applyProbeOverrides(r *http.Request, base model.RuntimeSettings
 	if req.LLMModelName != nil {
 		base.LLMModelName = strings.TrimSpace(*req.LLMModelName)
 	}
+	if req.LLMTimeoutSeconds != nil {
+		t := *req.LLMTimeoutSeconds
+		if math.IsNaN(t) || math.IsInf(t, 0) {
+			return base, errors.New("大模型超时时间必须为有效数值")
+		}
+		if t < 10 {
+			t = 10
+		} else if t > 600 {
+			t = 600
+		}
+		base.LLMTimeoutSeconds = t
+	}
 	return base, nil
 }
 
@@ -217,11 +229,13 @@ func (s *Server) handleTestOCR(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请求参数解析失败")
 		return
 	}
-	if _, err := security.ValidateOutboundURL(rt.LLMAPIBaseURL, "OCR 服务地址"); err != nil {
+	canonical, err := security.ValidateOutboundURL(rt.LLMAPIBaseURL, "OCR 服务地址")
+	if err != nil {
 		applog.Warn("ocr", "OCR 连通性测试地址校验失败", err.Error())
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	rt.LLMAPIBaseURL = canonical
 	client := service.BuildOCRClientFromSettings(s.cfg, &rt)
 	res := client.HealthCheck(r.Context())
 	writeJSON(w, http.StatusOK, res)
@@ -231,7 +245,8 @@ func (s *Server) handleTestOCR(w http.ResponseWriter, r *http.Request) {
 // so the frontend can check connectivity on startup and gate AI-only actions when unreachable.
 func (s *Server) handleAIStatus(w http.ResponseWriter, r *http.Request) {
 	rt := s.loadRuntimeSettings(true)
-	if _, err := security.ValidateOutboundURL(rt.LLMAPIBaseURL, "大模型服务地址"); err != nil {
+	canonical, err := security.ValidateOutboundURL(rt.LLMAPIBaseURL, "大模型服务地址")
+	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":       false,
 			"endpoint": rt.LLMAPIBaseURL,
@@ -239,6 +254,7 @@ func (s *Server) handleAIStatus(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	rt.LLMAPIBaseURL = canonical
 	client := service.BuildLLMClientFromSettings(s.cfg, &rt)
 	res := client.HealthCheck(r.Context())
 	writeJSON(w, http.StatusOK, res)
@@ -250,11 +266,13 @@ func (s *Server) handleTestLLM(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请求参数解析失败")
 		return
 	}
-	if _, err := security.ValidateOutboundURL(rt.LLMAPIBaseURL, "大模型服务地址"); err != nil {
+	canonical, err := security.ValidateOutboundURL(rt.LLMAPIBaseURL, "大模型服务地址")
+	if err != nil {
 		applog.Warn("llm", "大模型连通性测试地址校验失败", err.Error())
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	rt.LLMAPIBaseURL = canonical
 	client := service.BuildLLMClientFromSettings(s.cfg, &rt)
 	res := client.HealthCheck(r.Context())
 	writeJSON(w, http.StatusOK, res)
