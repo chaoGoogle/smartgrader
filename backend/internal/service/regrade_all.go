@@ -70,7 +70,7 @@ func RegradeSubmission(
 	return RegradeSubmissionWithOptions(ctx, conn, cfg, storageDir, subID, rt, false)
 }
 
-// RegradeSubmissionWithOptions 单份一键 AI 复测（支持 forceOCR 强制跳过缓存重跑 OCR）。
+// RegradeSubmissionWithOptions 单份一键 AI 复测（自动获取单份复测并发锁，支持 forceOCR 强制跳过缓存重跑 OCR）。
 func RegradeSubmissionWithOptions(
 	ctx context.Context,
 	conn *sql.DB,
@@ -86,6 +86,24 @@ func RegradeSubmissionWithOptions(
 	).Scan(&assignmentID); err != nil {
 		return fmt.Errorf("load submission: %w", err)
 	}
+	if !TryStartSubmissionRegrade(assignmentID, subID) {
+		return fmt.Errorf("该任务或答卷正在批改或复测中，请稍候重试")
+	}
+	defer FinishSubmissionRegrade(assignmentID, subID)
+	return RegradeSubmissionWithLockHeld(ctx, conn, cfg, storageDir, assignmentID, subID, rt, forceOCR)
+}
+
+// RegradeSubmissionWithLockHeld 在调用方已持有 TryStartSubmissionRegrade 锁的前提下执行单份复测。
+func RegradeSubmissionWithLockHeld(
+	ctx context.Context,
+	conn *sql.DB,
+	cfg *config.Config,
+	storageDir string,
+	assignmentID int64,
+	subID int64,
+	rt *model.RuntimeSettings,
+	forceOCR bool,
+) error {
 	questions, err := loadAssignmentQuestions(conn, assignmentID)
 	if err != nil {
 		return err
@@ -124,6 +142,9 @@ func RegradeSubmissionWithOptions(
 	llmClient := BuildLLMClientFromSettings(cfg, rt)
 	pages, err := ocrSubmissionPages(ctx, conn, storageDir, ocrClient, assets, target.StudentNo, !forceOCR)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		_ = markSubmissionOCRFailed(ctx, conn, *target, questions, err.Error())
 		return err
 	}

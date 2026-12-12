@@ -39,6 +39,8 @@ export function SettingsPage({
   const [modelOptions, setModelOptions] = useState<string[]>([]);
   const [lastProbe, setLastProbe] = useState<{ target: 'ocr' | 'llm'; result: ConnectionProbe } | null>(null);
   const mountedRef = useRef(true);
+  const probeSeqRef = useRef(0);
+  const prevBaseUrlRef = useRef<string>(runtimeSettings?.llm_api_base_url ?? '');
   const latestSettingsRef = useRef<RuntimeSettings | null>(runtimeSettings);
   latestSettingsRef.current = runtimeSettings;
 
@@ -46,8 +48,20 @@ export function SettingsPage({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      probeSeqRef.current += 1;
     };
   }, []);
+
+  useEffect(() => {
+    const nextUrl = runtimeSettings?.llm_api_base_url ?? '';
+    if (nextUrl !== prevBaseUrlRef.current) {
+      prevBaseUrlRef.current = nextUrl;
+      probeSeqRef.current += 1;
+      setTesting(null);
+      setLastProbe(null);
+      setModelOptions([]);
+    }
+  }, [runtimeSettings?.llm_api_base_url]);
 
   if (!runtimeSettings) {
     return (
@@ -72,29 +86,43 @@ export function SettingsPage({
   });
 
   const handleTestOcrClick = async () => {
-    if (!isAdmin || testing) return;
+    if (!isAdmin || busy || testing) return;
+    const reqSeq = ++probeSeqRef.current;
+    const reqBaseUrl = runtimeSettings.llm_api_base_url;
     setTesting('ocr');
     try {
       const probe = await onTestOcr(buildProbeOverride());
-      if (probe && mountedRef.current) {
+      if (
+        probe &&
+        mountedRef.current &&
+        reqSeq === probeSeqRef.current &&
+        latestSettingsRef.current?.llm_api_base_url === reqBaseUrl
+      ) {
         setLastProbe({ target: 'ocr', result: probe });
         if (probe.models && probe.models.length > 0) {
           setModelOptions(probe.models);
         }
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && reqSeq === probeSeqRef.current) {
         setTesting(null);
       }
     }
   };
 
   const handleTestLlmClick = async () => {
-    if (!isAdmin || testing) return;
+    if (!isAdmin || busy || testing) return;
+    const reqSeq = ++probeSeqRef.current;
+    const reqBaseUrl = runtimeSettings.llm_api_base_url;
     setTesting('llm');
     try {
       const probe = await onTestLlm(buildProbeOverride());
-      if (probe && mountedRef.current) {
+      if (
+        probe &&
+        mountedRef.current &&
+        reqSeq === probeSeqRef.current &&
+        latestSettingsRef.current?.llm_api_base_url === reqBaseUrl
+      ) {
         setLastProbe({ target: 'llm', result: probe });
         const models = probe.models ?? [];
         setModelOptions(models);
@@ -104,14 +132,15 @@ export function SettingsPage({
         }
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && reqSeq === probeSeqRef.current) {
         setTesting(null);
       }
     }
   };
 
   const handleSave = async () => {
-    if (!isAdmin || busy) return;
+    if (!isAdmin || busy || testing !== null) return;
+    probeSeqRef.current += 1;
     const ok = await onSaveSettings(newLlmKey, clearLlmKey);
     if (ok && mountedRef.current) {
       setNewLlmKey('');
@@ -171,7 +200,7 @@ export function SettingsPage({
                       key={m}
                       color={m === runtimeSettings.llm_model_name ? 'indigo' : 'default'}
                       className="cursor-pointer !rounded-lg"
-                      onClick={() => isAdmin && onChangeSettings({ ...runtimeSettings, llm_model_name: m })}
+                      onClick={() => !disabled && testing === null && onChangeSettings({ ...runtimeSettings, llm_model_name: m })}
                     >
                       {m}
                     </Tag>
@@ -191,7 +220,7 @@ export function SettingsPage({
           extra={
             <GlassButton
               size="sm"
-              disabled={!isAdmin || testing !== null}
+              disabled={disabled || testing !== null}
               onClick={() => void handleTestOcrClick()}
             >
               {testing === 'ocr' ? '测试中…' : '测试 OCR 连通性'}
@@ -253,7 +282,7 @@ export function SettingsPage({
           extra={
             <GlassButton
               size="sm"
-              disabled={!isAdmin || testing !== null}
+              disabled={disabled || testing !== null}
               onClick={() => void handleTestLlmClick()}
             >
               {testing === 'llm' ? '测试中…' : '测试大模型连通性'}
@@ -435,7 +464,7 @@ export function SettingsPage({
           material="tinted"
           size="lg"
           className="bg-[#3291ff] text-white"
-          disabled={!isAdmin || busy}
+          disabled={disabled || testing !== null}
           onClick={() => void handleSave()}
         >
           {busy ? '保存中…' : '保存配置'}

@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"smartgrader/backend/internal/security"
 )
 
 // NormalizeOpenAIBaseURL normalizes an OpenAI-compatible base URL (such as LM Studio,
@@ -81,6 +83,36 @@ func dialContextIPv4First(dialer *net.Dialer) func(ctx context.Context, network,
 				return conn6, nil
 			}
 			return nil, fmt.Errorf("localhost IPv4(127.0.0.1:%s) 与 IPv6([::1]:%s) 均连接失败: %w", port, port, err4)
+		}
+		if err == nil && host != "" {
+			// 建连阶段再次校验解析后的实际 IP，阻断 DNS Rebinding 与校验期 DNS 超时绕过 SSRF 防护
+			if parsedIP, parseErr := netip.ParseAddr(host); parseErr == nil {
+				if secErr := security.CheckIPSafety(parsedIP, "出站请求地址"); secErr != nil {
+					return nil, secErr
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(parsedIP.Unmap().String(), port))
+			}
+			ips, lookupErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("无法解析目标主机 %s", host)
+			}
+			for _, ip := range ips {
+				if secErr := security.CheckIPSafety(ip, "出站请求地址"); secErr != nil {
+					return nil, secErr
+				}
+			}
+			var lastErr error
+			for _, ip := range ips {
+				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			return nil, lastErr
 		}
 		return dialer.DialContext(ctx, network, addr)
 	}

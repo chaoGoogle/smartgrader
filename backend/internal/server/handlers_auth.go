@@ -1,7 +1,9 @@
 package server
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"strings"
@@ -37,6 +39,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 
 	if !auth.ValidateUsername(username) {
 		writeError(w, http.StatusBadRequest, "用户名需为 3~64 位字母、数字或 _@.-+ 字符")
+		return
+	}
+	if strings.EqualFold(username, "teacher") {
+		writeError(w, http.StatusConflict, "该用户名为系统保留账号，请更换其他用户名")
 		return
 	}
 	if len(password) < 8 {
@@ -167,9 +173,15 @@ func (s *Server) handleLogout(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *Server) handleGuest(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleGuest(w http.ResponseWriter, r *http.Request) {
 	const guestUsername = "teacher"
 	const guestDisplayName = "默认教师"
+
+	ip := clientIP(r)
+	if !s.authRL.Allow("guest:ip:" + ip) {
+		writeError(w, http.StatusTooManyRequests, "请求过于频繁，请稍后再试")
+		return
+	}
 
 	user, err := s.findUserByUsername(guestUsername)
 	if err != nil {
@@ -180,7 +192,13 @@ func (s *Server) handleGuest(w http.ResponseWriter, _ *http.Request) {
 	if user == nil {
 		// 本地单机免密教师工作台默认授予管理员权限，避免库中存在其他管理员时访客被锁死在引擎设置页外。
 		role := "admin"
-		hash, err := auth.HashPassword("guest-teacher-default-pass")
+		// 使用高熵随机口令初始化默认教师账号，禁止硬编码默认密码登录
+		randBuf := make([]byte, 32)
+		if _, err := rand.Read(randBuf); err != nil {
+			writeError(w, http.StatusInternalServerError, "初始化默认教师账号失败")
+			return
+		}
+		hash, err := auth.HashPassword(hex.EncodeToString(randBuf))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "初始化默认教师账号失败")
 			return

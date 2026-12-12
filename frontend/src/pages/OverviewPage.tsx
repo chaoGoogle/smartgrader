@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Card, Checkbox, Empty, Form, Input, InputNumber, Modal, Popconfirm, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { AssignmentSummary, RosterEntry } from '../api/client';
@@ -70,6 +70,15 @@ export function OverviewPage({
   const [rosterText, setRosterText] = useState('');
   // 新建任务默认附带计组经典 4 题模板（CISC/RISC · Cache · 原码一位乘 · 图 3.13）
   const [withExamples, setWithExamples] = useState(true);
+  const mountedRef = useRef(true);
+  const submittingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const kpis = useMemo(() => {
     const submitted = assignments.reduce((acc, a) => acc + a.submitted_count, 0);
@@ -137,7 +146,7 @@ export function OverviewPage({
   );
 
   const handleSubmit = async () => {
-    if (busy) return;
+    if (busy || submittingRef.current) return;
     const cleanedTitle = title.trim();
     const cleanedCourse =
       (courseSelect === CUSTOM ? courseCustom.trim() : (courseSelect ?? '').trim()) || '未分类课程';
@@ -151,24 +160,29 @@ export function OverviewPage({
       return;
     }
     setFormError('');
-    const existingRoster =
-      editingId !== null
-        ? (assignments.find((a) => a.id === editingId)?.roster_json ?? [])
-        : [];
-    const roster = preserveRosterNotes(parseRosterText(rosterText), existingRoster);
-    const payload = {
-      title: cleanedTitle,
-      course_name: cleanedCourse,
-      total_score: score,
-      roster_json: roster,
-      with_examples: editingId === null ? withExamples : undefined,
-    };
-    const ok =
-      editingId !== null
-        ? await onUpdateAssignment(editingId, payload)
-        : await onCreateAssignment(payload);
-    if (ok) {
-      closeModal();
+    submittingRef.current = true;
+    try {
+      const existingRoster =
+        editingId !== null
+          ? (assignments.find((a) => a.id === editingId)?.roster_json ?? [])
+          : [];
+      const roster = preserveRosterNotes(parseRosterText(rosterText), existingRoster);
+      const payload = {
+        title: cleanedTitle,
+        course_name: cleanedCourse,
+        total_score: score,
+        roster_json: roster,
+        with_examples: editingId === null ? withExamples : undefined,
+      };
+      const ok =
+        editingId !== null
+          ? await onUpdateAssignment(editingId, payload)
+          : await onCreateAssignment(payload);
+      if (ok && mountedRef.current) {
+        closeModal();
+      }
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -231,13 +245,13 @@ export function OverviewPage({
             <Button size="small" disabled={busy} onClick={() => openEdit(a)}>
               编辑
             </Button>
-            <Button size="small" onClick={() => void onOpenAssignment(a.id, 'rubric')}>
+            <Button size="small" disabled={busy} onClick={() => void onOpenAssignment(a.id, 'rubric')}>
               配置题目
             </Button>
-            <Button size="small" onClick={() => void onOpenAssignment(a.id, 'upload')}>
+            <Button size="small" disabled={busy} onClick={() => void onOpenAssignment(a.id, 'upload')}>
               收图
             </Button>
-            <Button size="small" type="primary" onClick={() => void onOpenAssignment(a.id, 'review')}>
+            <Button size="small" type="primary" disabled={busy} onClick={() => void onOpenAssignment(a.id, 'review')}>
               复核
             </Button>
             <Popconfirm
@@ -301,6 +315,7 @@ export function OverviewPage({
                 material="tinted"
                 size="md"
                 className="bg-[#3291ff] text-white"
+                disabled={busy}
                 onClick={openCreate}
               >
                 + 新建任务

@@ -99,7 +99,7 @@ interface RubricPageProps {
   aiUnavailableReason?: string;
   imageLosslessSlimEnabled?: boolean;
   onCreateQuestion: (payload: QuestionPayload) => Promise<boolean>;
-  onUpdateQuestion: (questionId: number, payload: QuestionPayload) => Promise<void>;
+  onUpdateQuestion: (questionId: number, payload: QuestionPayload) => Promise<boolean>;
   onDeleteQuestion: (questionId: number, title: string) => Promise<void>;
   onUploadReferenceImage?: (
     file: File,
@@ -623,7 +623,20 @@ export function RubricPage({
         setCreatingNew(false);
       }
     } else if (activeQuestion) {
-      await onUpdateQuestion(activeQuestion.id, payload);
+      const ok = await onUpdateQuestion(activeQuestion.id, payload);
+      if (ok) {
+        setForm((prev) =>
+          prev
+            ? {
+                ...prev,
+                question_no: qNo,
+                title: qTitle,
+                max_score: String(maxScore),
+                checklist_items_json: normalizedItems,
+              }
+            : prev,
+        );
+      }
     }
   };
 

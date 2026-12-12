@@ -176,7 +176,7 @@ export default function App(): React.ReactElement {
   const refreshSeqRef = useRef(0);
   const inflightAbortRef = useRef<AbortController | null>(null);
 
-  const refreshActiveAssignment = useCallback(async (aid: number) => {
+  const refreshActiveAssignment = useCallback(async (aid: number): Promise<boolean> => {
     const seq = ++refreshSeqRef.current;
     inflightAbortRef.current?.abort();
     const controller = new AbortController();
@@ -187,17 +187,24 @@ export default function App(): React.ReactElement {
         fetchReviewQueue(aid, controller.signal),
         fetchAnalytics(aid, controller.signal),
       ]);
-      if (!mountedRef.current || seq !== refreshSeqRef.current || activeIdRef.current !== aid) return;
+      if (!mountedRef.current || seq !== refreshSeqRef.current || activeIdRef.current !== aid) {
+        return false;
+      }
       setDetail(d);
       setReviewQueue(q.items);
       setAnalytics(a);
+      return true;
     } catch (err) {
-      if ((err as Error).name === 'AbortError') return;
+      if ((err as Error).name === 'AbortError') return false;
       throw err;
     }
   }, []);
 
   const clearActiveWorkspace = useCallback(() => {
+    activeIdRef.current = null;
+    refreshSeqRef.current += 1;
+    inflightAbortRef.current?.abort();
+    inflightAbortRef.current = null;
     setActiveId(null);
     setDetail(null);
     setReviewQueue([]);
@@ -351,15 +358,19 @@ export default function App(): React.ReactElement {
 
   const handleSelectAssignment = useCallback(
     async (aid: number): Promise<boolean> => {
+      const prevId = activeIdRef.current;
       activeIdRef.current = aid;
       setActiveId(aid);
       setReviewIdx(0);
       setSelectedQuestionIdx(0);
       setReviewMode('paper');
       try {
-        await refreshActiveAssignment(aid);
-        return true;
+        return await refreshActiveAssignment(aid);
       } catch (err) {
+        if (activeIdRef.current === aid) {
+          activeIdRef.current = prevId;
+          setActiveId(prevId);
+        }
         notify(`切换任务失败：${(err as Error)?.message || '请稍后重试'}`, 'error');
         return false;
       }
@@ -370,7 +381,7 @@ export default function App(): React.ReactElement {
   const handleOpenAssignment = useCallback(
     async (aid: number, targetPage: PageId) => {
       const ok = await handleSelectAssignment(aid);
-      if (ok) {
+      if (ok && activeIdRef.current === aid) {
         setPage(targetPage);
       }
     },
@@ -462,6 +473,7 @@ export default function App(): React.ReactElement {
           setReviewIdx(0);
           setSelectedQuestionIdx(0);
           setReviewMode('paper');
+          activeIdRef.current = list[0].id;
           setActiveId(list[0].id);
           await refreshActiveAssignment(list[0].id);
         } else {
@@ -497,16 +509,18 @@ export default function App(): React.ReactElement {
     }
   };
 
-  const handleUpdateQuestion = async (questionId: number, payload: QuestionPayload) => {
-    if (!activeId) return;
+  const handleUpdateQuestion = async (questionId: number, payload: QuestionPayload): Promise<boolean> => {
+    if (!activeId) return false;
     setBusy(true);
     try {
       await updateQuestion(questionId, payload);
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
       notify('成功', 'success');
+      return true;
     } catch (err) {
       notify(`保存题目失败：${(err as Error)?.message || '请稍后重试'}`, 'error');
+      return false;
     } finally {
       setBusy(false);
     }
@@ -938,10 +952,12 @@ export default function App(): React.ReactElement {
       setUploadProgress({ currentFile: files.length, total: files.length, percent: 100 });
       await createSubmission(activeId, studentNo, studentName, assetIds, mode);
       setUploadLogs((prev) => [...newLogs, ...prev]);
+      lastSyncedSubIdRef.current = null;
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
       if (autoGrade) {
         await runGradingWithProgress(activeId);
+        lastSyncedSubIdRef.current = null;
         await refreshActiveAssignment(activeId);
         setAssignments(await fetchAssignments());
       }
@@ -995,11 +1011,13 @@ export default function App(): React.ReactElement {
         setUploadLogs((prev) => [...newLogs, ...prev]);
       }
       if (succeededCount > 0) {
+        lastSyncedSubIdRef.current = null;
         await refreshActiveAssignment(activeId);
         setAssignments(await fetchAssignments());
         if (autoGrade) {
           try {
             await runGradingWithProgress(activeId);
+            lastSyncedSubIdRef.current = null;
             await refreshActiveAssignment(activeId);
             setAssignments(await fetchAssignments());
           } catch (gradeErr) {
@@ -1066,6 +1084,7 @@ export default function App(): React.ReactElement {
     setBusy(true);
     try {
       const finalProgress = await runGradingWithProgress(activeId);
+      lastSyncedSubIdRef.current = null;
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
       if ((finalProgress?.failed ?? 0) > 0) {

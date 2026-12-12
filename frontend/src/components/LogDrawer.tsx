@@ -170,6 +170,8 @@ export function LogDrawer({ open, onClose, isAdmin }: LogDrawerProps): React.Rea
     clearingRef.current = true;
     setClearing(true);
     const seq = ++reqSeqRef.current;
+    // 清空请求抢占在途刷新序号时同步复位 loading，避免刷新按钮永久卡死
+    setLoading(false);
     try {
       const res = await clearSystemLogs();
       if (!mountedRef.current || seq !== reqSeqRef.current) return;

@@ -166,10 +166,17 @@ export function matchStudentNoFromFilename(
   const stem = filename.replace(/\.[^.]+$/, '');
   const upperStem = stem.toUpperCase();
 
+  const upperToCanonical = new Map<string, string>();
   if (typeof (knownStudentNos as Iterable<string>)[Symbol.iterator] === 'function') {
     const sorted = [...(knownStudentNos as Iterable<string>)]
       .filter((s) => s.trim().length > 0)
       .sort((a, b) => b.length - a.length);
+    for (const no of sorted) {
+      const upper = no.toUpperCase();
+      if (!upperToCanonical.has(upper)) {
+        upperToCanonical.set(upper, no);
+      }
+    }
     const isAlnum = (ch: string) => /^[A-Z0-9]$/.test(ch);
     for (const no of sorted) {
       const upperNo = no.toUpperCase();
@@ -191,12 +198,22 @@ export function matchStudentNoFromFilename(
   const matches = stem.match(/[A-Za-z]*\d{3,}/g);
   if (!matches) return '';
   for (const candidate of matches) {
+    const canonical = upperToCanonical.get(candidate.toUpperCase());
+    if (canonical) {
+      return canonical;
+    }
     if (knownStudentNos.has(candidate)) {
       return candidate;
     }
     const digitsOnly = candidate.replace(/^[A-Za-z]+/, '');
-    if (digitsOnly.length >= 3 && knownStudentNos.has(digitsOnly)) {
-      return digitsOnly;
+    if (digitsOnly.length >= 3) {
+      const digitsCanonical = upperToCanonical.get(digitsOnly.toUpperCase());
+      if (digitsCanonical) {
+        return digitsCanonical;
+      }
+      if (knownStudentNos.has(digitsOnly)) {
+        return digitsOnly;
+      }
     }
   }
   return '';

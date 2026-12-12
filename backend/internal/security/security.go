@@ -3,10 +3,12 @@ package security
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -131,6 +133,11 @@ func rejectObfuscatedIPv4Host(host, fieldName string) error {
 	return nil
 }
 
+// CheckIPSafety 校验目标 IP 是否属于云元数据、链路本地、多播或未指定保留地址。
+func CheckIPSafety(addr netip.Addr, fieldName string) error {
+	return checkIPSafety(addr, fieldName)
+}
+
 func checkIPSafety(addr netip.Addr, fieldName string) error {
 	addr = addr.Unmap().WithZone("")
 	if addr == alibabaMetadataIP || addr == awsIPv6MetadataIP {
@@ -168,7 +175,36 @@ func IsValidImageMagic(head []byte) bool {
 	return false
 }
 
-// AssertSafeStoragePath ensures target resolves strictly inside storageRoot.
+// resolvePathWithSymlinks 解析路径中的符号链接；若目标尚不存在，则解析最近已存在的祖先目录再拼接相对后缀。
+func resolvePathWithSymlinks(absPath string) (string, error) {
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		return resolved, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	cur := absPath
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return absPath, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...), nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	}
+}
+
+// AssertSafeStoragePath ensures target resolves strictly inside storageRoot (resolving symlinks and rejecting root itself).
 func AssertSafeStoragePath(target, storageRoot string) (string, error) {
 	absRoot, err := filepath.Abs(storageRoot)
 	if err != nil {
@@ -178,11 +214,19 @@ func AssertSafeStoragePath(target, storageRoot string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("非法文件路径访问")
 	}
-	rel, err := filepath.Rel(absRoot, absTarget)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+	realRoot, err := resolvePathWithSymlinks(absRoot)
+	if err != nil {
+		return "", fmt.Errorf("非法存储根目录")
+	}
+	realTarget, err := resolvePathWithSymlinks(absTarget)
+	if err != nil {
 		return "", fmt.Errorf("非法文件路径访问")
 	}
-	return absTarget, nil
+	rel, err := filepath.Rel(realRoot, realTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("非法文件路径访问")
+	}
+	return realTarget, nil
 }
 
 // SanitizeExcelCell prefixes potentially dangerous Excel/CSV formula strings with a single quote.

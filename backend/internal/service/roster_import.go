@@ -36,8 +36,14 @@ func ParseRosterFile(filename string, data []byte) ([]model.RosterEntry, error) 
 	}
 }
 
+const maxRosterExcelRows = 10_000
+
 func parseRosterExcelRows(data []byte) ([][]string, error) {
-	f, err := excelize.OpenReader(bytes.NewReader(data))
+	// 限制解压体积与单 XML 体积，防范恶意 .xlsx 解压炸弹导致内存耗尽
+	f, err := excelize.OpenReader(bytes.NewReader(data), excelize.Options{
+		UnzipSizeLimit:    32 << 20,
+		UnzipXMLSizeLimit: 8 << 20,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("解析 Excel 失败：%w", err)
 	}
@@ -46,9 +52,21 @@ func parseRosterExcelRows(data []byte) ([][]string, error) {
 	if len(sheets) == 0 {
 		return nil, fmt.Errorf("Excel 中没有工作表")
 	}
-	rows, err := f.GetRows(sheets[0])
+	iter, err := f.Rows(sheets[0])
 	if err != nil {
 		return nil, fmt.Errorf("读取工作表 %q 失败：%w", sheets[0], err)
+	}
+	defer func() { _ = iter.Close() }()
+	var rows [][]string
+	for iter.Next() {
+		if len(rows) >= maxRosterExcelRows {
+			break
+		}
+		cols, rowErr := iter.Columns()
+		if rowErr != nil {
+			return nil, fmt.Errorf("读取工作表 %q 行数据失败：%w", sheets[0], rowErr)
+		}
+		rows = append(rows, cols)
 	}
 	return rows, nil
 }
@@ -83,19 +101,58 @@ func decodeRosterCSVBytes(data []byte) string {
 	return string(data)
 }
 
-// parseRosterCSVRows 解析 CSV 文本为二维数组（兼容逗号 / 中文逗号 / Tab 分隔）。
+// sniffCSVDelimiter 根据前若干非空行嗅探主分隔符，避免分号/制表符分隔的 CSV 遇字段内逗号时整行错位。
+func sniffCSVDelimiter(text string) rune {
+	counts := map[rune]int{',': 0, ';': 0, '\t': 0, '，': 0}
+	sampled := 0
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(strings.TrimRight(line, "\r"))
+		if line == "" {
+			continue
+		}
+		inQuote := false
+		for _, rn := range line {
+			if rn == '"' {
+				inQuote = !inQuote
+				continue
+			}
+			if !inQuote {
+				if _, ok := counts[rn]; ok {
+					counts[rn]++
+				}
+			}
+		}
+		sampled++
+		if sampled >= 10 {
+			break
+		}
+	}
+	best := ','
+	bestCount := counts[',']
+	for _, cand := range []rune{'\t', ';', '，'} {
+		if counts[cand] > bestCount {
+			best = cand
+			bestCount = counts[cand]
+		}
+	}
+	return best
+}
+
+// parseRosterCSVRows 解析 CSV 文本为二维数组（兼容逗号 / 分号 / 中文逗号 / Tab 分隔）。
 func parseRosterCSVRows(data []byte) [][]string {
 	text := strings.TrimPrefix(decodeRosterCSVBytes(data), "\ufeff")
+	delim := sniffCSVDelimiter(text)
+	if delim == '，' {
+		return fallbackSplitCSVLines(text)
+	}
 	r := csv.NewReader(strings.NewReader(text))
-	r.Comma = ','
+	r.Comma = delim
 	r.FieldsPerRecord = -1
 	r.LazyQuotes = true
 	records, err := r.ReadAll()
 	if err != nil {
 		return fallbackSplitCSVLines(text)
 	}
-	// 当 CSV 实际以 Tab 或中文逗号分隔时，csv.NewReader 会返回单列且 err==nil；
-	// 逐行检测单列含 \t 或中文逗号时主动拆分，避免整行粘连为学号。
 	out := make([][]string, 0, len(records))
 	for _, row := range records {
 		if len(row) == 1 && (strings.ContainsRune(row[0], '\t') || strings.ContainsRune(row[0], '，') || strings.ContainsRune(row[0], ';')) {

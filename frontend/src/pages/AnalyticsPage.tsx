@@ -37,6 +37,9 @@ export function AnalyticsPage({
   const mountedRef = useRef(true);
   const scopeReqSeqRef = useRef(0);
   const scopeAbortRef = useRef<AbortController | null>(null);
+  const exportSeqRef = useRef(0);
+  const activeDetailIdRef = useRef<number | undefined>(detail?.id);
+  activeDetailIdRef.current = detail?.id;
 
   useEffect(() => {
     // 切换作业或刷新学情数据时取消在途的口径切换请求，避免过期响应覆盖当前数据
@@ -49,6 +52,12 @@ export function AnalyticsPage({
   }, [analytics]);
 
   useEffect(() => {
+    // 切换作业时重置导出状态、搜索与筛选条件，避免上一份作业的错误或筛选残留
+    exportSeqRef.current += 1;
+    setExporting(null);
+    setExportError(null);
+    setStudentSearch('');
+    setStudentStatusFilter('all');
     setSelectedGrade('all');
     setSelectedClass('all');
   }, [detail?.id]);
@@ -80,6 +89,7 @@ export function AnalyticsPage({
     return () => {
       mountedRef.current = false;
       scopeReqSeqRef.current += 1;
+      exportSeqRef.current += 1;
       scopeAbortRef.current?.abort();
       scopeAbortRef.current = null;
     };
@@ -302,16 +312,26 @@ export function AnalyticsPage({
   const totalScoreMismatch = questionMaxSum > 0 && Math.abs(questionMaxSum - summary.total_score) > 0.05;
 
   const handleExport = async (official: boolean) => {
+    const reqSeq = ++exportSeqRef.current;
+    const reqAssignmentId = summary.id;
     setExportError(null);
     setExporting(official ? 'official' : 'draft');
     try {
-      await downloadAssignmentExcel(summary.id, official);
+      await downloadAssignmentExcel(reqAssignmentId, official);
     } catch (err) {
-      if (mountedRef.current) {
+      if (
+        mountedRef.current &&
+        reqSeq === exportSeqRef.current &&
+        activeDetailIdRef.current === reqAssignmentId
+      ) {
         setExportError((err as Error)?.message || '导出成绩表失败，请重试');
       }
     } finally {
-      if (mountedRef.current) {
+      if (
+        mountedRef.current &&
+        reqSeq === exportSeqRef.current &&
+        activeDetailIdRef.current === reqAssignmentId
+      ) {
         setExporting(null);
       }
     }

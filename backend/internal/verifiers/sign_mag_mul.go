@@ -31,7 +31,7 @@ type SignMagMulRequest struct {
 	GuardBits               int     `json:"guard_bits"`
 	MaxScore                float64 `json:"max_score"`
 	AllowCarryOverTolerance bool    `json:"allow_carry_over_tolerance"`
-	AllowOmitDroppedBit     bool    `json:"allow_omit_dropped_bit"`
+	AllowOmitDroppedBit     *bool   `json:"allow_omit_dropped_bit,omitempty"`
 	// AssumeMissingIsOCRUncertain 为 true 时，缺失的轮次/符号位/乘积视为 OCR 未识别，
 	// 不扣分但标记待人工确认（避免一行 OCR 识别失败导致整题 0 分）。
 	AssumeMissingIsOCRUncertain bool                  `json:"assume_missing_is_ocr_uncertain"`
@@ -45,7 +45,6 @@ func defaultSignMagMulRequest() SignMagMulRequest {
 		GuardBits:               2,
 		MaxScore:                30.0,
 		AllowCarryOverTolerance: true,
-		AllowOmitDroppedBit:     true,
 	}
 }
 
@@ -243,7 +242,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 					Note:             fmt.Sprintf("第 %d 轮 OCR 未识别到，不扣分，请人工确认", stepIdx),
 				})
 				stdP, stdQ = stdNextP, stdNextQ
-				coP, coQ = stdNextP, stdNextQ
+				coP, coQ = coNextP, coNextQ
 				continue
 			}
 			independentErrors++
@@ -263,7 +262,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 				Note:             fmt.Sprintf("第 %d 轮作答缺失", stepIdx),
 			})
 			stdP, stdQ = stdNextP, stdNextQ
-			coP, coQ = stdNextP, stdNextQ
+			coP, coQ = coNextP, coNextQ
 			continue
 		}
 
@@ -295,6 +294,9 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 					auxStdOK = auxStdOK && stuDrop == stdDrop
 					auxCoOK = auxCoOK && stuDrop == coQ[len(coQ)-1:]
 				}
+			} else if auxErr == nil && req.AllowOmitDroppedBit != nil && !*req.AllowOmitDroppedBit {
+				auxStdOK = false
+				auxCoOK = false
 			}
 		}
 		if pErr != nil || qErr != nil || auxErr != nil {

@@ -589,11 +589,20 @@ func (c *OCRClient) postOpenAIVisionOCR(ctx context.Context, rawBytes []byte) (*
 			finishReason = strings.TrimSpace(data.Choices[0].FinishReason)
 		}
 		normText := strings.ReplaceAll(strings.ReplaceAll(rawText, "\r\n", "\n"), "\r", "\n")
+		// 保留段落间单个空行（折叠连续空行并去首尾空行），确保无题号时的空行分段切题可用
 		cleanedLines := make([]string, 0)
+		prevBlank := true
 		for _, ln := range strings.Split(normText, "\n") {
 			if t := strings.TrimSpace(ln); t != "" {
 				cleanedLines = append(cleanedLines, t)
+				prevBlank = false
+			} else if !prevBlank {
+				cleanedLines = append(cleanedLines, "")
+				prevBlank = true
 			}
+		}
+		for len(cleanedLines) > 0 && cleanedLines[len(cleanedLines)-1] == "" {
+			cleanedLines = cleanedLines[:len(cleanedLines)-1]
 		}
 		fullText := strings.Join(cleanedLines, "\n")
 		if fullText == "" {

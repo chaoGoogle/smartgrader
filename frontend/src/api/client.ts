@@ -227,23 +227,34 @@ export function setUnauthorizedHandler(cb: (() => void) | null): void {
 function parseHttpErrorMessage(text: string, fallback: string): string {
   if (!text) return fallback;
   try {
-    const parsed = JSON.parse(text) as { detail?: unknown };
-    if (typeof parsed.detail === 'string' && parsed.detail) {
-      return parsed.detail;
-    }
-    if (Array.isArray(parsed.detail)) {
-      const joined = parsed.detail
-        .map((item) => {
-          const rec = item as { loc?: unknown[]; msg?: unknown };
-          const field = Array.isArray(rec.loc)
-            ? rec.loc.filter((x) => x !== 'body').join('.')
-            : '';
-          const msg = String(rec.msg ?? '');
-          return field ? `${field}: ${msg}` : msg;
-        })
-        .filter(Boolean)
-        .join('；');
-      if (joined) return joined;
+    const raw: unknown = JSON.parse(text);
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const parsed = raw as { detail?: unknown; error?: unknown; message?: unknown };
+      if (typeof parsed.detail === 'string' && parsed.detail.trim()) {
+        return parsed.detail.trim();
+      }
+      if (Array.isArray(parsed.detail)) {
+        const joined = parsed.detail
+          .map((item) => {
+            if (typeof item === 'string') return item.trim();
+            if (!item || typeof item !== 'object') return '';
+            const rec = item as { loc?: unknown[]; msg?: unknown };
+            const field = Array.isArray(rec.loc)
+              ? rec.loc.filter((x) => x !== 'body').join('.')
+              : '';
+            const msg = typeof rec.msg === 'string' ? rec.msg.trim() : '';
+            return field && msg ? `${field}: ${msg}` : msg;
+          })
+          .filter(Boolean)
+          .join('；');
+        if (joined) return joined;
+      }
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        return parsed.error.trim();
+      }
+      if (typeof parsed.message === 'string' && parsed.message.trim()) {
+        return parsed.message.trim();
+      }
     }
   } catch {
     const plain = text
@@ -778,10 +789,25 @@ export function clearSystemLogs(): Promise<SystemLogsResponse> {
 
 /** 查询当前登录教师身份（未登录时返回 null）。 */
 export async function fetchCurrentUser(): Promise<TeacherProfile | null> {
-  const resp = await fetch('/api/auth/me', { credentials: 'same-origin' });
+  let resp: Response;
+  try {
+    resp = await fetch('/api/auth/me', { credentials: 'same-origin' });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw err;
+    }
+    throw new Error('网络连接失败或后端服务未响应，请确认 SmartGrader 服务已启动后重试');
+  }
   if (resp.status === 401) return null;
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-  return (await resp.json()) as TeacherProfile;
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => '');
+    throw new Error(parseHttpErrorMessage(text, `HTTP ${resp.status}`));
+  }
+  try {
+    return (await resp.json()) as TeacherProfile;
+  } catch {
+    throw new Error('后端返回了无法解析的响应数据');
+  }
 }
 
 /** 幂等访客会话：前端免登录/注册直进工作台（首进创建默认教师账号）。 */

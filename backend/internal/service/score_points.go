@@ -376,6 +376,13 @@ func mapScorePoints(checksAny any) []ScorePoint {
 		} else if spStatus == ScorePointHit {
 			earned = pts
 		}
+		if spStatus == ScorePointMiss && earned > 0 && pts > 0 {
+			if earned >= pts-1e-6 {
+				spStatus = ScorePointHit
+			} else {
+				spStatus = ScorePointPartial
+			}
+		}
 		sp := ScorePoint{
 			Label:        label,
 			Points:       pts,
@@ -606,7 +613,7 @@ func reconcileOutcomeScorePoints(q *model.AssignmentQuestion, out *gradeOutcome)
 	if math.IsNaN(out.Score) || math.IsInf(out.Score, 0) || out.Score < 0 {
 		out.Score = 0
 	}
-	if maxScore > 0 && out.Score > maxScore {
+	if q != nil && out.Score > maxScore {
 		out.Score = maxScore
 	}
 	out.Score = round1Service(out.Score)

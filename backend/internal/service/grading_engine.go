@@ -430,9 +430,9 @@ var (
 	reCacheTag        = regexp.MustCompile(`(?i)(?:主存字块标记|主存标记|块标记|Tag)[^\d\n]{0,10}(\d+)`)
 	reCacheIdx        = regexp.MustCompile(`(?i)(?:Cache字块标记|Cache行号|Cache块号|组号|Index)[^\d\n]{0,10}(\d+)`)
 	reCacheOff        = regexp.MustCompile(`(?i)(?:字块内地址|块内地址|块内偏移|字节偏移|字内地址|Offset)[^\d\n]{0,10}(\d+)`)
-	reCacheEntryLine  = regexp.MustCompile(`标记项[^\n，。,；;]{0,60}`)
+	reCacheEntryLine  = regexp.MustCompile(`标记项[^\n，,。；;]{0,60}`)
 	reCacheEntryNum   = regexp.MustCompile(`(\d+)\s*位`)
-	reCacheCapLine    = regexp.MustCompile(`总容量[^\n，。,；;]{0,80}`)
+	reCacheCapLine    = regexp.MustCompile(`总容量[^\n，,。；;]{0,80}`)
 	reCacheCapVal     = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?\s*[KkMmGg]?(?:位|bit|bits|KB|MB|B|b))`)
 )
 
@@ -1844,6 +1844,40 @@ func matchQuestionsToPages(ctx context.Context, questions []model.AssignmentQues
 		return out
 	}
 
+	// 单题多页答卷直接按页序合并所有非空页，避免第 2..N 页被误判为独立锚点页而丢弃续写内容
+	if len(questions) == 1 {
+		primaryP := 0
+		foundPrimary := false
+		parts := make([]string, 0, len(pages))
+		var primaryBBox []float64
+		for p := range pages {
+			if !pages[p].OK && strings.TrimSpace(pages[p].FullText) == "" {
+				continue
+			}
+			if !foundPrimary {
+				primaryP = p
+				foundPrimary = true
+				if len(pages[p].Blocks) > 0 {
+					primaryBBox = pages[p].Blocks[0].BlockBBox
+				}
+			}
+			if t := strings.TrimSpace(pages[p].FullText); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		mergedText := strings.Join(parts, "\n")
+		out[0] = matchedQuestionPage{
+			pageArrayIdx: primaryP,
+			pageIndex:    pages[primaryP].PageIndex,
+			slice: questionTextSlice{
+				Text:    mergedText,
+				BBox:    primaryBBox,
+				Matched: mergedText != "",
+			},
+		}
+		return out
+	}
+
 	pageSlices := make([][]questionTextSlice, len(pages))
 	pageHasAnyAnchor := make([]bool, len(pages))
 	for p := range pages {
@@ -1884,11 +1918,16 @@ func matchQuestionsToPages(ctx context.Context, questions []model.AssignmentQues
 					bestSlice = sl
 				}
 			} else if !pageHasAnyAnchor[p] && strings.TrimSpace(pages[p].FullText) != "" {
+				rawSc := scoreCandidateForQuestion(q, pages[p].FullText, false, pages[p].Blocks)
+				// 若前一页有题号锚点且当前无锚点页与本题缺乏明显相关性，留给下方续写拼接逻辑归属前页末题，避免被未作答题目抢占
+				if p > 0 && pageHasAnyAnchor[p-1] && rawSc <= 10 {
+					continue
+				}
 				var bbox []float64
 				if len(pages[p].Blocks) > 0 {
 					bbox = pages[p].Blocks[0].BlockBBox
 				}
-				sc := scoreCandidateForQuestion(q, pages[p].FullText, false, pages[p].Blocks) + 50
+				sc := rawSc + 50
 				if sc > bestScore {
 					bestScore = sc
 					bestP = p

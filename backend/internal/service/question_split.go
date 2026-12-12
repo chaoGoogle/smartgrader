@@ -45,7 +45,54 @@ func extractQuestionNumberKey(questionNo string) (string, bool) {
 	if num := reQuestionNoDigits.FindString(trimmed); num != "" {
 		return num, false
 	}
+	if zhNum, ok := parseChineseQuestionNum(trimmed); ok {
+		return strconv.Itoa(zhNum), false
+	}
 	return "", false
+}
+
+// parseChineseQuestionNum 从题号（如 "一"、"第十二题"、"二十三、"）提取 1..99 的中文数字。
+func parseChineseQuestionNum(s string) (int, bool) {
+	digitMap := map[rune]int{
+		'一': 1, '二': 2, '三': 3, '四': 4, '五': 5,
+		'六': 6, '七': 7, '八': 8, '九': 9,
+	}
+	var seq []rune
+	for _, r := range s {
+		if r == '十' || digitMap[r] > 0 {
+			seq = append(seq, r)
+		} else if len(seq) > 0 {
+			break
+		}
+	}
+	if len(seq) == 0 || len(seq) > 3 {
+		return 0, false
+	}
+	val := 0
+	tensIdx := -1
+	for i, r := range seq {
+		if r == '十' {
+			if tensIdx >= 0 {
+				return 0, false
+			}
+			tensIdx = i
+		}
+	}
+	if tensIdx == -1 {
+		if len(seq) != 1 {
+			return 0, false
+		}
+		return digitMap[seq[0]], true
+	}
+	if tensIdx == 0 {
+		val = 10
+	} else {
+		val = digitMap[seq[0]] * 10
+	}
+	if tensIdx+1 < len(seq) {
+		val += digitMap[seq[tensIdx+1]]
+	}
+	return val, val > 0 && val < 100
 }
 
 var zhDigits = []string{"", "一", "二", "三", "四", "五", "六", "七", "八", "九"}
@@ -249,7 +296,7 @@ func findStrongQuestionMarker(text, questionNo string) (int, int, bool) {
 	}
 	key, isSub := extractQuestionNumberKey(trimmed)
 	if key == "" {
-		re := regexp.MustCompile(`(?m)` + mdLinePrefixPattern + regexp.QuoteMeta(trimmed))
+		re := regexp.MustCompile(`(?m)^` + mdLinePrefixPattern + regexp.QuoteMeta(trimmed) + `(?:\*{1,2}|_{1,2})?(?:\s*[：:、.．)）\]】]|\s|$)`)
 		if loc := re.FindStringIndex(text); loc != nil {
 			return loc[0], loc[1], true
 		}

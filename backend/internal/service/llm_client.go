@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -806,22 +807,63 @@ func (c *LLMClient) ExtractL2VerticalSteps(ctx context.Context, pluginID string,
 	if !ok {
 		return nil, false
 	}
+	stringifyScalar := func(v any) (string, bool) {
+		switch t := v.(type) {
+		case string:
+			return strings.TrimSpace(t), true
+		case float64:
+			return strings.TrimSpace(strconv.FormatFloat(t, 'f', -1, 64)), true
+		case int:
+			return strconv.Itoa(t), true
+		case int64:
+			return strconv.FormatInt(t, 10), true
+		case json.Number:
+			return strings.TrimSpace(t.String()), true
+		default:
+			return "", false
+		}
+	}
+	stepStringFields := []string{
+		"quotient_bit", "remainder", "after_step_p", "after_step_q",
+		"operation", "sum_after_add", "shifted_partial_product",
+		"shifted_multiplier_low", "dropped_bit", "multiplier_bit",
+	}
 	ext := &L2VerticalExtract{}
 	if rawSteps, ok := parsed["steps"].([]any); ok {
 		for _, item := range rawSteps {
-			if m, ok := item.(map[string]any); ok {
-				ext.Steps = append(ext.Steps, m)
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
 			}
+			cleaned := make(map[string]any, len(m))
+			for k, v := range m {
+				cleaned[k] = v
+			}
+			if rawStep, hasStep := m["step"]; hasStep {
+				if s, ok := stringifyScalar(rawStep); ok {
+					if f, err := strconv.ParseFloat(s, 64); err == nil {
+						cleaned["step"] = int(f)
+					}
+				}
+			}
+			for _, f := range stepStringFields {
+				if rawVal, exists := m[f]; exists && rawVal != nil {
+					if s, ok := stringifyScalar(rawVal); ok {
+						cleaned[f] = s
+					}
+				}
+			}
+			ext.Steps = append(ext.Steps, cleaned)
 		}
 	}
-	if s, ok := parsed["final_sign_bit"].(string); ok {
-		ext.FinalSignBit = strings.TrimSpace(s)
+	if s, ok := stringifyScalar(parsed["final_sign_bit"]); ok {
+		ext.FinalSignBit = s
 	}
-	if s, ok := parsed["final_product"].(string); ok {
-		ext.FinalProduct = strings.TrimSpace(s)
+	if s, ok := stringifyScalar(parsed["final_product"]); ok {
+		ext.FinalProduct = s
 	}
-	if s, ok := parsed["final_quotient"].(string); ok {
-		ext.FinalQuotient = strings.TrimSpace(s)
+	if s, ok := stringifyScalar(parsed["final_quotient"]); ok {
+		ext.FinalQuotient = s
 	}
 	hasAny := len(ext.Steps) > 0 || ext.FinalProduct != "" || ext.FinalQuotient != ""
 	return ext, hasAny

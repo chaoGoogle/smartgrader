@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	_ "golang.org/x/image/bmp"
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 
@@ -426,6 +427,13 @@ func saveJPEGAtomic(img image.Image, quality int, destPath string) (int64, error
 
 // PrepareVisionJPEG EXIF-transposes rawBytes, scales long edge to <= maxSide, and encodes as JPEG.
 func PrepareVisionJPEG(rawBytes []byte, maxSide int, quality int) ([]byte, int, int, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(rawBytes))
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("图片尺寸解析失败: %w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > defaultMaxImagePixels {
+		return nil, 0, 0, fmt.Errorf("图片像素尺寸(%dx%d)超出安全上限", cfg.Width, cfg.Height)
+	}
 	orient := ReadJPEGExifOrientation(rawBytes)
 	img, _, err := image.Decode(bytes.NewReader(rawBytes))
 	if err != nil {
@@ -889,89 +897,111 @@ func CleanupOrphanImages(conn *sql.DB, storageDir string, candidateAssetIDs []in
 	if conn == nil {
 		return 0
 	}
-	// 1. Collect all still-referenced image_asset IDs from assignment_questions and submissions.
-	// 任一引用表查询失败时跳过资产清理，防止误删仍在使用的图片。
+	// 1. 在单个事务内原子扫描引用、检查多教师共享归属并删除孤儿 image_assets，提交后再删盘，消除 TOCTOU 竞态。
 	removed := 0
 	if len(candidateAssetIDs) > 0 {
-		referenced := make(map[int64]bool)
-		refsComplete := true
-		if qRows, err := conn.Query(`SELECT reference_image_id FROM assignment_questions WHERE reference_image_id IS NOT NULL`); err == nil {
-			for qRows.Next() {
-				var id int64
-				if qRows.Scan(&id) == nil && id > 0 {
-					referenced[id] = true
+		type assetDiskPaths struct {
+			paths [4]string
+		}
+		var toDeleteDisk []assetDiskPaths
+		if tx, err := conn.Begin(); err == nil {
+			referenced := make(map[int64]bool)
+			refsComplete := true
+			if qRows, qErr := tx.Query(`SELECT reference_image_id FROM assignment_questions WHERE reference_image_id IS NOT NULL`); qErr == nil {
+				for qRows.Next() {
+					var id int64
+					if qRows.Scan(&id) == nil && id > 0 {
+						referenced[id] = true
+					}
 				}
-			}
-			if qRows.Err() != nil {
+				if qRows.Err() != nil {
+					refsComplete = false
+				}
+				qRows.Close()
+			} else {
 				refsComplete = false
 			}
-			qRows.Close()
-		} else {
-			refsComplete = false
-		}
-		if refsComplete {
-			if sRows, err := conn.Query(`SELECT page_image_ids_json FROM submissions`); err == nil {
-				for sRows.Next() {
-					var raw string
-					if sRows.Scan(&raw) == nil {
-						var ids []int64
-						if json.Unmarshal([]byte(raw), &ids) == nil {
-							for _, id := range ids {
-								if id > 0 {
-									referenced[id] = true
+			if refsComplete {
+				if sRows, sErr := tx.Query(`SELECT page_image_ids_json FROM submissions`); sErr == nil {
+					for sRows.Next() {
+						var raw string
+						if sRows.Scan(&raw) == nil {
+							var ids []int64
+							if json.Unmarshal([]byte(raw), &ids) == nil {
+								for _, id := range ids {
+									if id > 0 {
+										referenced[id] = true
+									}
 								}
 							}
 						}
 					}
-				}
-				if sRows.Err() != nil {
+					if sRows.Err() != nil {
+						refsComplete = false
+					}
+					sRows.Close()
+				} else {
 					refsComplete = false
 				}
-				sRows.Close()
-			} else {
-				refsComplete = false
 			}
-		}
-		if refsComplete {
-			seenAsset := make(map[int64]bool, len(candidateAssetIDs))
-			for _, assetID := range candidateAssetIDs {
-				if assetID <= 0 || seenAsset[assetID] || referenced[assetID] {
-					continue
-				}
-				seenAsset[assetID] = true
-				asset, err := findImageAssetByID(conn, assetID)
-				if err != nil || asset == nil {
-					continue
-				}
-				if _, err := conn.Exec(`DELETE FROM image_assets WHERE id = ?`, assetID); err != nil {
-					continue
-				}
-				removed++
-				// Remove on-disk files for this asset (confined strictly inside storageDir/assets/)
-				var assetDir string
-				for _, p := range []string{asset.ArchivePath, asset.OCRPath, asset.PreviewPath, asset.ThumbPath} {
-					if p == "" {
+			if refsComplete {
+				seenAsset := make(map[int64]bool, len(candidateAssetIDs))
+				for _, assetID := range candidateAssetIDs {
+					if assetID <= 0 || seenAsset[assetID] || referenced[assetID] {
 						continue
 					}
-					full := ResolveStoragePath(storageDir, p)
-					if full == "" {
+					seenAsset[assetID] = true
+					var archivePath, ocrPath, previewPath, thumbPath, ownersRaw string
+					qErr := tx.QueryRow(
+						`SELECT archive_path, ocr_path, preview_path, thumb_path, allowed_owner_ids_json FROM image_assets WHERE id = ?`,
+						assetID,
+					).Scan(&archivePath, &ocrPath, &previewPath, &thumbPath, &ownersRaw)
+					if qErr != nil {
 						continue
 					}
-					rel := NormalizeStorageRelPath(storageDir, full)
-					if !strings.HasPrefix(rel, "assets/") {
+					// 若资产被多名教师通过 SHA-256 去重共享，避免因单一教师删除作业误删他人刚上传的资产
+					var owners []int64
+					if json.Unmarshal([]byte(ownersRaw), &owners) == nil && len(owners) > 1 {
 						continue
 					}
-					_ = os.Remove(full)
-					if assetDir == "" {
-						assetDir = filepath.Dir(full)
+					if _, delErr := tx.Exec(`DELETE FROM image_assets WHERE id = ?`, assetID); delErr != nil {
+						continue
+					}
+					toDeleteDisk = append(toDeleteDisk, assetDiskPaths{
+						paths: [4]string{archivePath, ocrPath, previewPath, thumbPath},
+					})
+				}
+			}
+			if commitErr := tx.Commit(); commitErr == nil {
+				removed += len(toDeleteDisk)
+				for _, item := range toDeleteDisk {
+					var assetDir string
+					for _, p := range item.paths {
+						if p == "" {
+							continue
+						}
+						full := ResolveStoragePath(storageDir, p)
+						if full == "" {
+							continue
+						}
+						rel := NormalizeStorageRelPath(storageDir, full)
+						if !strings.HasPrefix(rel, "assets/") {
+							continue
+						}
+						_ = os.Remove(full)
+						if assetDir == "" {
+							assetDir = filepath.Dir(full)
+						}
+					}
+					if assetDir != "" {
+						dirRel := NormalizeStorageRelPath(storageDir, assetDir)
+						if strings.HasPrefix(dirRel, "assets/") {
+							_ = os.Remove(assetDir)
+						}
 					}
 				}
-				if assetDir != "" {
-					dirRel := NormalizeStorageRelPath(storageDir, assetDir)
-					if strings.HasPrefix(dirRel, "assets/") {
-						_ = os.Remove(assetDir)
-					}
-				}
+			} else {
+				_ = tx.Rollback()
 			}
 		}
 	}

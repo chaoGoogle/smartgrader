@@ -141,7 +141,8 @@ export function findIndexIgnoreSpaces(
   if (!needle) return null;
   const safeFrom = Math.max(0, Math.min(fromIndex, haystack.length));
   const direct = haystack.indexOf(needle, safeFrom);
-  if (direct >= 0) {
+  // 仅当精确命中恰好位于起始位置时短路，避免跳过更靠前的全半角/大小写/空白归一化匹配
+  if (direct === safeFrom) {
     return { start: direct, end: direct + needle.length };
   }
   const needleClean = needle.normalize('NFKC').toLowerCase().replace(/\s+/g, '');

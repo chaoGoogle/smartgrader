@@ -1029,7 +1029,12 @@ func (s *Server) handleConfirmSubmission(w http.ResponseWriter, r *http.Request)
 		sc := gm.aiDraftScore
 		if gm.finalScore != nil {
 			sc = *gm.finalScore
-		} else {
+		}
+		if math.IsNaN(sc) || math.IsInf(sc, 0) || sc < 0 || sc > gm.maxScore+1e-9 {
+			writeError(w, http.StatusConflict, "存在超出当前题目满分上限的旧分记录，请重新核分或复测后再终审")
+			return
+		}
+		if gm.finalScore == nil {
 			execRes, err := tx.Exec(
 				`UPDATE submission_question_grades SET final_score = ? WHERE id = ?`,
 				sc, gm.gradeID,
@@ -1185,7 +1190,7 @@ func (s *Server) handleRegradeSubmission(w http.ResponseWriter, r *http.Request)
 	}
 	defer service.FinishSubmissionRegrade(assignmentID, subID)
 	rt := s.loadRuntimeSettings(true)
-	if err := service.RegradeSubmissionWithOptions(r.Context(), s.db, s.cfg, s.storageDir, subID, &rt, req.ForceOCR); err != nil {
+	if err := service.RegradeSubmissionWithLockHeld(r.Context(), s.db, s.cfg, s.storageDir, assignmentID, subID, &rt, req.ForceOCR); err != nil {
 		var ocrErr *service.OCRError
 		if errors.As(err, &ocrErr) && ocrErr.HTTPStatus >= 400 && ocrErr.HTTPStatus < 600 {
 			writeError(w, ocrErr.HTTPStatus, ocrErr.Message)

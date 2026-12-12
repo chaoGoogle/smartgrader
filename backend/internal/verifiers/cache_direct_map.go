@@ -60,7 +60,7 @@ type WeightedFieldCheck struct {
 
 func scaleWeights(nominals []float64, maxScore float64) []float64 {
 	out := make([]float64, len(nominals))
-	if len(nominals) == 0 || maxScore <= 0 {
+	if len(nominals) == 0 || math.IsNaN(maxScore) || math.IsInf(maxScore, 0) || maxScore <= 0 {
 		return out
 	}
 	totalNominal := 0.0
@@ -152,6 +152,12 @@ func formatBoxesActual(boxes []CacheBoxItem) string {
 
 // VerifyCacheDirectMap verifies Cache direct-mapping address bit widths, 3-box diagram, tag entry width, and total capacity.
 func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, error) {
+	if math.IsNaN(req.MaxScore) || math.IsInf(req.MaxScore, 0) || req.MaxScore < 0 {
+		req.MaxScore = 0
+	}
+	if req.MainMemAddrBits <= 0 || req.MainMemAddrBits > 64 {
+		return nil, fmt.Errorf("主存地址位宽(%d)必须为 1~64 之间的正整数", req.MainMemAddrBits)
+	}
 	if req.WordsPerBlock <= 0 || req.WordSizeBits <= 0 || req.CacheDataWords <= 0 {
 		return nil, fmt.Errorf("Cache 块大小、字长与总字数必须为正整数")
 	}

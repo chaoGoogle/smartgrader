@@ -184,7 +184,7 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 
 		w := stepWeights[stepIdx-1]
 		stu, exists := stepMap[stepIdx]
-		if !exists {
+		if !exists || strings.TrimSpace(stu.AfterStepP) == "" {
 			independentErrors++
 			stepDiffs = append(stepDiffs, BoothStepDiff{
 				Step:            stepIdx,

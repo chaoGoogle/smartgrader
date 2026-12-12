@@ -30,7 +30,19 @@ type storedEngineConfig struct {
 	ImageLosslessSlimEnabled *bool    `json:"image_lossless_slim_enabled,omitempty"`
 }
 
-func (s *Server) loadRuntimeSettings(includeSecrets bool) model.RuntimeSettings {
+// sameSecretOrigin 判断新旧接口地址是否属于同一协议与主机，防止跨主机或 HTTPS 降级 HTTP 时泄露旧凭证。
+func sameSecretOrigin(oldRaw, newRaw string) bool {
+	oldTrim := strings.TrimSpace(oldRaw)
+	newTrim := strings.TrimSpace(newRaw)
+	uOld, errOld := url.Parse(oldTrim)
+	uNew, errNew := url.Parse(newTrim)
+	if errOld != nil || errNew != nil || uOld.Scheme == "" || uOld.Host == "" || uNew.Scheme == "" || uNew.Host == "" {
+		return strings.EqualFold(oldTrim, newTrim)
+	}
+	return strings.EqualFold(uOld.Scheme, uNew.Scheme) && strings.EqualFold(uOld.Host, uNew.Host)
+}
+
+func (s *Server) loadRuntimeSettingsChecked(includeSecrets bool) (model.RuntimeSettings, error) {
 	rt := model.RuntimeSettings{
 		LLMAPIBaseURL:              s.cfg.LLMAPIBaseURL,
 		LLMAPIKey:                  s.cfg.LLMAPIKey,
@@ -43,9 +55,12 @@ func (s *Server) loadRuntimeSettings(includeSecrets bool) model.RuntimeSettings 
 
 	var raw string
 	err := s.db.QueryRow(`SELECT value_json FROM system_settings WHERE key = ?`, settingsKeyEngineConfig).Scan(&raw)
-	if err == nil && strings.TrimSpace(raw) != "" {
-		var saved storedEngineConfig
-		if json.Unmarshal([]byte(raw), &saved) == nil {
+	if err == nil {
+		if strings.TrimSpace(raw) != "" {
+			var saved storedEngineConfig
+			if uErr := json.Unmarshal([]byte(raw), &saved); uErr != nil {
+				return rt, uErr
+			}
 			if saved.OcrPrompt != nil {
 				rt.OcrPrompt = *saved.OcrPrompt
 			}
@@ -72,7 +87,7 @@ func (s *Server) loadRuntimeSettings(includeSecrets bool) model.RuntimeSettings 
 			}
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
-		// Keep config defaults on unexpected DB error.
+		return rt, err
 	}
 
 	rt.MandatoryHumanReviewLocked = true
@@ -90,6 +105,11 @@ func (s *Server) loadRuntimeSettings(includeSecrets bool) model.RuntimeSettings 
 	if !includeSecrets {
 		rt.LLMAPIKey = security.MaskSecret(rt.LLMAPIKey)
 	}
+	return rt, nil
+}
+
+func (s *Server) loadRuntimeSettings(includeSecrets bool) model.RuntimeSettings {
+	rt, _ := s.loadRuntimeSettingsChecked(includeSecrets)
 	return rt
 }
 
@@ -104,19 +124,32 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cur := s.loadRuntimeSettings(true)
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
 
+	cur, err := s.loadRuntimeSettingsChecked(true)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取当前引擎设置失败")
+		return
+	}
+
+	origBaseURL := cur.LLMAPIBaseURL
+	originChanged := false
 	if req.LLMAPIBaseURL != nil {
 		canonical, err := security.ValidateOutboundURL(*req.LLMAPIBaseURL, "大模型服务地址")
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		originChanged = !sameSecretOrigin(origBaseURL, canonical)
 		cur.LLMAPIBaseURL = canonical
 	}
 
 	if req.LLMAPIKey != nil && !strings.Contains(*req.LLMAPIKey, "****") {
 		cur.LLMAPIKey = strings.TrimSpace(*req.LLMAPIKey)
+	} else if originChanged {
+		// 切换目标主机或降级协议时，清空旧地址已保存的凭证，避免误发到新目标
+		cur.LLMAPIKey = ""
 	}
 
 	if req.OcrPrompt != nil {
@@ -200,22 +233,17 @@ func (s *Server) applyProbeOverrides(r *http.Request, base model.RuntimeSettings
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return base, err
 	}
-	origHost := ""
-	if u, err := url.Parse(strings.TrimSpace(base.LLMAPIBaseURL)); err == nil {
-		origHost = strings.ToLower(u.Host)
-	}
-	hostChanged := false
+	origBaseURL := base.LLMAPIBaseURL
+	originChanged := false
 	if req.LLMAPIBaseURL != nil {
 		trimmedURL := strings.TrimSpace(*req.LLMAPIBaseURL)
 		base.LLMAPIBaseURL = trimmedURL
-		if u, err := url.Parse(trimmedURL); err == nil && strings.ToLower(u.Host) != origHost {
-			hostChanged = true
-		}
+		originChanged = !sameSecretOrigin(origBaseURL, trimmedURL)
 	}
 	if req.LLMAPIKey != nil && !strings.Contains(*req.LLMAPIKey, "****") {
 		base.LLMAPIKey = strings.TrimSpace(*req.LLMAPIKey)
-	} else if hostChanged {
-		// 切换到不同目标主机时禁止携带旧主机已保存的凭证
+	} else if originChanged {
+		// 切换到不同目标主机或降级协议时禁止携带旧地址已保存的凭证
 		base.LLMAPIKey = ""
 	}
 	if req.LLMModelName != nil {

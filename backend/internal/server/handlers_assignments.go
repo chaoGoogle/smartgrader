@@ -768,13 +768,27 @@ func (s *Server) handleUpdateQuestion(w http.ResponseWriter, r *http.Request) {
 	if req.DiagramAsScoringPoint {
 		diagInt = 1
 	}
-	var oldRefID sql.NullInt64
-	_ = s.db.QueryRow(`SELECT reference_image_id FROM assignment_questions WHERE id = ?`, questionID).Scan(&oldRefID)
-
 	paramsBytes, _ := json.Marshal(req.VerifierParamsJSON)
 	checklistBytes, _ := json.Marshal(req.ChecklistItemsJSON)
 
-	_, err = s.db.Exec(
+	tx, err := s.db.Begin()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "开启题目更新事务失败")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var oldRefID sql.NullInt64
+	var oldMaxScore float64
+	if err := tx.QueryRow(
+		`SELECT reference_image_id, max_score FROM assignment_questions WHERE id = ?`,
+		questionID,
+	).Scan(&oldRefID, &oldMaxScore); err != nil {
+		writeError(w, http.StatusInternalServerError, "读取原题目信息失败")
+		return
+	}
+
+	_, err = tx.Exec(
 		`UPDATE assignment_questions
 		    SET order_index = ?, question_no = ?, title = ?, capability_tier = ?,
 		        max_score = ?, reference_image_id = ?, diagram_as_scoring_point = ?,
@@ -788,6 +802,24 @@ func (s *Server) handleUpdateQuestion(w http.ResponseWriter, r *http.Request) {
 	)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "更新题目失败")
+		return
+	}
+
+	// 若题目满分下调，将已终审答卷降级回待复核并清空终审总分，防止超满分成绩进入正式导出
+	if req.MaxScore < oldMaxScore-1e-9 {
+		if _, err := tx.Exec(
+			`UPDATE submissions
+			    SET review_status = ?, final_total = NULL, confirmed_at = NULL
+			  WHERE assignment_id = ? AND review_status = ?`,
+			model.StatusAIDraft, assignmentID, model.StatusTeacherConfirmed,
+		); err != nil {
+			writeError(w, http.StatusInternalServerError, "同步重置终审状态失败")
+			return
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		writeError(w, http.StatusInternalServerError, "提交题目更新失败")
 		return
 	}
 

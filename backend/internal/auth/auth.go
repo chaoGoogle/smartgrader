@@ -73,6 +73,9 @@ func DecodeAccessToken(tokenStr, secret string) (int64, string, error) {
 	if strings.TrimSpace(tokenStr) == "" {
 		return 0, "", errors.New("empty token")
 	}
+	if strings.TrimSpace(secret) == "" {
+		return 0, "", errors.New("empty secret")
+	}
 	claims := &tokenClaims{}
 	parsed, err := jwt.ParseWithClaims(
 		tokenStr,
@@ -84,12 +87,13 @@ func DecodeAccessToken(tokenStr, secret string) (int64, string, error) {
 			return []byte(secret), nil
 		},
 		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithExpirationRequired(),
 	)
 	if err != nil || !parsed.Valid {
 		return 0, "", fmt.Errorf("invalid token: %w", err)
 	}
 	uid, err := strconv.ParseInt(claims.Subject, 10, 64)
-	if err != nil {
+	if err != nil || uid <= 0 {
 		return 0, "", fmt.Errorf("invalid subject in token: %w", err)
 	}
 	return uid, claims.Role, nil
@@ -154,6 +158,7 @@ type RateLimiter struct {
 	maxAttempts    int
 	window         time.Duration
 	maxTrackedKeys int
+	lastCleanup    time.Time
 	records        map[string][]time.Time
 }
 
@@ -181,11 +186,18 @@ func (rl *RateLimiter) Allow(key string) bool {
 	now := time.Now()
 	cutoff := now.Add(-rl.window)
 
-	if len(rl.records) > rl.maxTrackedKeys {
-		for k, ts := range rl.records {
-			if len(ts) == 0 || ts[len(ts)-1].Before(cutoff) {
-				delete(rl.records, k)
+	if len(rl.records) >= rl.maxTrackedKeys {
+		if rl.lastCleanup.IsZero() || now.Sub(rl.lastCleanup) >= time.Second {
+			for k, ts := range rl.records {
+				if len(ts) == 0 || ts[len(ts)-1].Before(cutoff) {
+					delete(rl.records, k)
+				}
 			}
+			rl.lastCleanup = now
+		}
+		if _, exists := rl.records[key]; !exists && len(rl.records) >= rl.maxTrackedKeys {
+			// 达到活跃键上限时直接拒绝新键，防止随机键洪泛导致内存无界膨胀与频繁全表扫描
+			return false
 		}
 	}
 

@@ -19,6 +19,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"smartgrader/backend/internal/applog"
@@ -53,6 +54,7 @@ type Server struct {
 	storageDir string
 	spaDir     string
 	authRL     *auth.RateLimiter
+	settingsMu sync.Mutex
 	handler    http.Handler
 }
 
@@ -467,19 +469,28 @@ func clientIP(r *http.Request) string {
 	if err != nil || host == "" {
 		host = strings.TrimSpace(r.RemoteAddr)
 	}
+	if parsedHost := net.ParseIP(host); parsedHost != nil {
+		host = parsedHost.String()
+	}
 	if isTrustedProxyIP(host) {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			// 从右向左跳过可信代理与无效项，取最右侧非代理客户端 IP，防止伪造左侧 XFF 绕过限流
+		// 合并所有 X-Forwarded-For 请求头，避免反向代理追加第二个 XFF 头被 Get() 忽略
+		if xff := strings.TrimSpace(strings.Join(r.Header.Values("X-Forwarded-For"), ",")); xff != "" {
+			// 从右向左跳过可信代理与无效项，并对客户端 IP 做规范化（统一 IPv6/IPv4-mapped 表示）
 			parts := strings.Split(xff, ",")
 			for i := len(parts) - 1; i >= 0; i-- {
 				candidate := strings.TrimSpace(parts[i])
-				if candidate == "" || net.ParseIP(candidate) == nil {
+				if candidate == "" {
 					continue
 				}
-				if isTrustedProxyIP(candidate) {
+				parsed := net.ParseIP(candidate)
+				if parsed == nil {
 					continue
 				}
-				return candidate
+				canonical := parsed.String()
+				if isTrustedProxyIP(canonical) {
+					continue
+				}
+				return canonical
 			}
 		}
 	}
