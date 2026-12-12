@@ -35,8 +35,15 @@ export function AnalyticsPage({
   const [scopedStats, setScopedStats] = useState<AnalyticsResponse['question_stats'] | null>(null);
   const [scopeLoading, setScopeLoading] = useState(false);
   const mountedRef = useRef(true);
+  const scopeReqSeqRef = useRef(0);
+  const scopeAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    // 切换作业或刷新学情数据时取消在途的口径切换请求，避免过期响应覆盖当前数据
+    scopeReqSeqRef.current += 1;
+    scopeAbortRef.current?.abort();
+    scopeAbortRef.current = null;
+    setScopeLoading(false);
     setStatsScope(analytics?.stats_scope ?? 'all');
     setScopedStats(null);
   }, [analytics]);
@@ -72,6 +79,9 @@ export function AnalyticsPage({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      scopeReqSeqRef.current += 1;
+      scopeAbortRef.current?.abort();
+      scopeAbortRef.current = null;
     };
   }, []);
 
@@ -312,23 +322,38 @@ export function AnalyticsPage({
       : 0;
 
   const handleScopeChange = async (nextScope: 'all' | 'confirmed') => {
+    const prevScope = statsScope;
+    const reqSeq = ++scopeReqSeqRef.current;
+    scopeAbortRef.current?.abort();
+    scopeAbortRef.current = null;
+
     setStatsScope(nextScope);
     if (nextScope === (analytics.stats_scope ?? 'all')) {
       setScopedStats(null);
+      setScopeLoading(false);
       return;
     }
+
+    const controller = new AbortController();
+    scopeAbortRef.current = controller;
     setScopeLoading(true);
     try {
-      const res = await fetchAnalytics(summary.id, undefined, nextScope);
-      if (mountedRef.current) {
+      const res = await fetchAnalytics(summary.id, controller.signal, nextScope);
+      if (mountedRef.current && reqSeq === scopeReqSeqRef.current) {
         setScopedStats(res.question_stats);
       }
     } catch (err) {
-      if (mountedRef.current) {
-        setExportError((err as Error)?.message || '切换统计口径失败，请重试');
+      if (controller.signal.aborted || !mountedRef.current || reqSeq !== scopeReqSeqRef.current) {
+        return;
       }
+      // 请求失败时回滚口径显示，避免标签/选择器与实际表格数据口径不一致
+      setStatsScope(prevScope);
+      setExportError((err as Error)?.message || '切换统计口径失败，请重试');
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && reqSeq === scopeReqSeqRef.current) {
+        if (scopeAbortRef.current === controller) {
+          scopeAbortRef.current = null;
+        }
         setScopeLoading(false);
       }
     }

@@ -508,6 +508,8 @@ export function ReviewPage({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (reviewMode !== 'paper' || !canConfirm || busy) return;
+      if (e.isComposing || e.keyCode === 229 || e.repeat) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
       const el = e.target as HTMLElement | null;
       const tag = el?.tagName;
       if (
@@ -515,15 +517,21 @@ export function ReviewPage({
         tag === 'TEXTAREA' ||
         tag === 'SELECT' ||
         tag === 'BUTTON' ||
-        el?.isContentEditable
+        tag === 'A' ||
+        el?.isContentEditable ||
+        Boolean(
+          el?.closest(
+            '[role="button"], [role="combobox"], [role="listbox"], [role="option"], [role="menu"], [role="menuitem"]',
+          ),
+        )
       ) {
         return;
       }
       if (e.key === 'Enter') {
-        // 有弹窗、抽屉或气泡确认打开时，不拦截 Enter 误触发终审确认
+        // 有弹窗、抽屉、下拉菜单或气泡确认打开时，不拦截 Enter 误触发终审确认
         if (
           document.querySelector(
-            '.ant-modal-wrap:not([style*="display: none"]), .ant-drawer-open, .ant-popover:not(.ant-popover-hidden)',
+            '.ant-modal-wrap:not([style*="display: none"]), .ant-drawer-open, .ant-popover:not(.ant-popover-hidden), .ant-select-dropdown:not(.ant-select-dropdown-hidden)',
           )
         ) {
           return;
@@ -1038,11 +1046,11 @@ export function ReviewPage({
                         max={g.max_score}
                         step="0.5"
                         aria-label={`${g.question_no}得分`}
-                        value={scoreDrafts[g.question_id] ?? String(g.final_score)}
+                        value={scoreDrafts[g.question_id] ?? String(qScore)}
                         onChange={(e) =>
                           onScoreDraftChange(g.question_id, g.max_score, e.target.value)
                         }
-                        onBlur={() => onScoreDraftBlur(g.question_id, g.final_score)}
+                        onBlur={() => onScoreDraftBlur(g.question_id, qScore)}
                         className={`!w-20 text-center font-semibold ${qStyle.textClass}`}
                       />
                       <span className={qStyle.textClass}>/ {g.max_score}</span>
@@ -1135,7 +1143,7 @@ export function ReviewPage({
                   >
                     {currentTotal}
                   </strong>{' '}
-                  / {detail.total_score}
+                  / {totalMaxScore}
                 </div>
                 <div className="flex items-center gap-2.5">
                   <GlassButton
@@ -1267,7 +1275,7 @@ export function ReviewPage({
                 />
               ) : (
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 font-mono text-sm text-slate-700">
-                  {activeL3Grade?.extracted_content_json.ocr_text || '暂无裁切图像'}
+                  {activeL3Grade?.extracted_content_json?.ocr_text || '暂无裁切图像'}
                 </div>
               )}
             </div>
