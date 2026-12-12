@@ -43,13 +43,18 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "密码长度至少需要 8 位")
 		return
 	}
+	if len([]byte(password)) > 72 {
+		writeError(w, http.StatusBadRequest, "密码长度不能超过 72 字节")
+		return
+	}
 	if displayName == "" {
 		writeError(w, http.StatusBadRequest, "显示名称不能为空")
 		return
 	}
 
-	rlKey := "reg:" + clientIP(r) + ":" + strings.ToLower(username)
-	if !s.authRL.Allow(rlKey) {
+	ip := clientIP(r)
+	rlKey := "reg:" + ip + ":" + strings.ToLower(username)
+	if !s.authRL.Allow("reg:ip:"+ip) || !s.authRL.Allow(rlKey) {
 		writeError(w, http.StatusTooManyRequests, "请求过于频繁，请稍后再试")
 		return
 	}
@@ -129,8 +134,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	username := strings.TrimSpace(req.Username)
-	rlKey := "login:" + clientIP(r) + ":" + strings.ToLower(username)
-	if !s.authRL.Allow(rlKey) {
+	ip := clientIP(r)
+	rlKey := "login:" + ip + ":" + strings.ToLower(username)
+	if !s.authRL.Allow("login:ip:"+ip) || !s.authRL.Allow(rlKey) {
 		writeError(w, http.StatusTooManyRequests, "登录尝试过于频繁，请稍后再试")
 		return
 	}
@@ -163,7 +169,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, _ *http.Request) {
-	auth.ClearSessionCookie(w)
+	auth.ClearSessionCookieWithOptions(w, s.cfg.CookieSecure)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

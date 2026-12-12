@@ -3,6 +3,8 @@ package config
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -106,6 +108,20 @@ func Load() *Config {
 		maxTokens = 32768
 	}
 
+	llmTimeout := getEnvFloat("LLM_TIMEOUT_SECONDS", DefaultLLMTimeoutSeconds)
+	if llmTimeout < 10 {
+		llmTimeout = 10
+	} else if llmTimeout > 600 {
+		llmTimeout = 600
+	}
+
+	maxImagePixels := getEnvInt("MAX_IMAGE_PIXELS", defaultMaxImagePixels)
+	if maxImagePixels < 1_000_000 {
+		maxImagePixels = 1_000_000
+	} else if maxImagePixels > 200_000_000 {
+		maxImagePixels = 200_000_000
+	}
+
 	return &Config{
 		Host:               host,
 		Port:               port,
@@ -116,13 +132,13 @@ func Load() *Config {
 		CookieSecure:       getEnvBool("COOKIE_SECURE", false),
 		CORSAllowOrigins:   getEnvString("CORS_ALLOW_ORIGINS", defaultCORS),
 		MaxUploadMB:        maxUploadMB,
-		MaxImagePixels:     getEnvInt("MAX_IMAGE_PIXELS", defaultMaxImagePixels),
+		MaxImagePixels:     maxImagePixels,
 		GradingConcurrency: concurrency,
 
 		LLMAPIBaseURL:     getEnvString("LLM_API_BASE_URL", DefaultLLMAPIBaseURL),
 		LLMAPIKey:         getEnvString("LLM_API_KEY", ""),
 		LLMModelName:      getEnvString("LLM_MODEL_NAME", DefaultLLMModelName),
-		LLMTimeoutSeconds: getEnvFloat("LLM_TIMEOUT_SECONDS", DefaultLLMTimeoutSeconds),
+		LLMTimeoutSeconds: llmTimeout,
 		LLMMaxTokens:      maxTokens,
 
 		ImageArchiveMaxEdge: getEnvInt("IMAGE_ARCHIVE_MAX_EDGE", 2560),
@@ -145,7 +161,7 @@ func (c *Config) ListenAddr() string {
 	if host == "" {
 		return ":" + port
 	}
-	return host + ":" + port
+	return net.JoinHostPort(strings.Trim(host, "[]"), port)
 }
 
 // LocalAccessURL returns the browser-accessible loopback URL (always http://127.0.0.1:<port> when bound to wildcard).
@@ -158,7 +174,7 @@ func (c *Config) LocalAccessURL() string {
 	if host == "" || host == "0.0.0.0" || host == "::" || host == "[::]" {
 		return "http://127.0.0.1:" + port
 	}
-	return "http://" + host + ":" + port
+	return "http://" + net.JoinHostPort(strings.Trim(host, "[]"), port)
 }
 
 // MaxUploadBytes returns the maximum allowed upload size in bytes.
@@ -242,7 +258,7 @@ func getEnvFloat(key string, def float64) float64 {
 		return def
 	}
 	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-	if err != nil {
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 		return def
 	}
 	return f

@@ -115,12 +115,19 @@ func SetSessionCookieWithOptions(w http.ResponseWriter, token string, maxAgeSec 
 
 // ClearSessionCookie expires the session cookie immediately.
 func ClearSessionCookie(w http.ResponseWriter) {
+	ClearSessionCookieWithOptions(w, false)
+}
+
+// ClearSessionCookieWithOptions expires the session cookie immediately with configurable Secure flag.
+func ClearSessionCookieWithOptions(w http.ResponseWriter, secure bool) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     CookieName,
 		Value:    "",
 		Path:     "/",
 		MaxAge:   -1,
+		Expires:  time.Unix(0, 0),
 		HttpOnly: true,
+		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,
 	})
 }

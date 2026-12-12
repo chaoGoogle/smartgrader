@@ -97,13 +97,11 @@ func InitFileLogger(path string) error {
 
 func appendLogFile(line string) {
 	fileMu.Lock()
+	defer fileMu.Unlock()
 	p := logFilePath
-	fileMu.Unlock()
 	if p == "" {
 		return
 	}
-	fileMu.Lock()
-	defer fileMu.Unlock()
 	if st, err := os.Stat(p); err == nil && st.Size() >= logFileMax {
 		_ = os.Rename(p, p+".1")
 	}
@@ -202,7 +200,7 @@ func (b *Buffer) Clear() {
 func emit(level Level, source, message, detail string) Entry {
 	e := globalBuf.Append(level, source, message, detail)
 	var line string
-	if detail != "" {
+	if e.Detail != "" {
 		line = fmt.Sprintf("[%s][%s] %s | %s", e.Level, e.Source, e.Message, e.Detail)
 	} else {
 		line = fmt.Sprintf("[%s][%s] %s", e.Level, e.Source, e.Message)
