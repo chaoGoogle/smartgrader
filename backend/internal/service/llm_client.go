@@ -109,7 +109,8 @@ func (c *LLMClient) resolveModelName(ctx context.Context) string {
 		return m
 	}
 	modelsURL := c.Config.ModelsURL()
-	if cached, ok := getCachedModelProbe(modelsURL); ok {
+	cacheKey := modelProbeCacheKey(modelsURL, c.Config.APIKey)
+	if cached, ok := getCachedModelProbe(cacheKey); ok {
 		return cached
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -136,7 +137,7 @@ func (c *LLMClient) resolveModelName(ctx context.Context) string {
 	}
 	if json.Unmarshal(body, &mResp) == nil && len(mResp.Data) > 0 && strings.TrimSpace(mResp.Data[0].ID) != "" {
 		picked := strings.TrimSpace(mResp.Data[0].ID)
-		setCachedModelProbe(modelsURL, picked)
+		setCachedModelProbe(cacheKey, picked)
 		applog.Info("llm", fmt.Sprintf("未指定模型名，已自动选用本地已加载模型: %s", picked), modelsURL)
 		return picked
 	}

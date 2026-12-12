@@ -578,6 +578,8 @@ var (
 	reDivQBit    = regexp.MustCompile(`(?i)(?:商位|商|q)\s*[=：:]?\s*([01])`)
 	reDivRem     = regexp.MustCompile(`(?i)(?:余数|余|r)\s*[=：:]?\s*([01]{2,})`)
 	reDivFinalQ  = regexp.MustCompile(`(?i)(?:X\s*/\s*Y|最终商|商|Q)\s*[=：:]\s*([+-]?0\.[01]+)`)
+	reDivPipe    = regexp.MustCompile(`([01])\s*\|\s*([01]{2,})`)
+	reDivTailBit = regexp.MustCompile(`\b([01])\s*$`)
 )
 
 func parseL2StepNumber(line string, m []int) int {
@@ -693,10 +695,10 @@ func parseRestoringDiv(text string) ([]map[string]any, string) {
 		rem := ""
 		if qm := reDivQBit.FindStringSubmatch(rest); len(qm) == 2 {
 			qBit = qm[1]
-		} else if pm := regexp.MustCompile(`([01])\s*\|\s*([01]{2,})`).FindStringSubmatch(rest); len(pm) == 3 {
+		} else if pm := reDivPipe.FindStringSubmatch(rest); len(pm) == 3 {
 			qBit = pm[1]
 			rem = pm[2]
-		} else if tm := regexp.MustCompile(`\b([01])\s*$`).FindStringSubmatch(rest); len(tm) == 2 {
+		} else if tm := reDivTailBit.FindStringSubmatch(rest); len(tm) == 2 {
 			qBit = tm[1]
 		}
 		if qBit == "" {
@@ -754,10 +756,23 @@ func gradeL2LLMFallback(ctx context.Context, q *model.AssignmentQuestion, text s
 		fallbackDiff["matched_dimensions"] = alignedMatched
 		fallbackDiff["missed_dimensions"] = alignedMissed
 	}
+	needsAttn := s < q.MaxScore || !res.Relevant || res.Uncertain
+	attnReason := ""
+	switch {
+	case !res.Relevant:
+		attnReason = "LLM 语义判定：疑似答非所问（作答与本题不匹配）"
+	case res.Uncertain:
+		attnReason = "LLM 语义复核不确定，待教师人工核验"
+	case s < q.MaxScore:
+		attnReason = "L2 语义兜底部分得分，待人工核对"
+	}
+	if res.Uncertain {
+		fallbackDiff["llm_uncertain"] = true
+	}
 	return gradeOutcome{
 		Score:           s,
-		NeedsAttention:  s < q.MaxScore || !res.Relevant,
-		AttentionReason: "",
+		NeedsAttention:  needsAttn,
+		AttentionReason: attnReason,
 		Feedback:        res.Feedback,
 		Diff:            fallbackDiff,
 	}, true
@@ -2126,6 +2141,21 @@ func persistSubmissionGradesMultiPage(
 		})
 	}
 
+	// 预先收集旧裁切图路径，待事务提交后回收不再被引用的孤立文件
+	var oldCropPaths []string
+	if cropRows, cErr := conn.Query(
+		`SELECT cropped_diagram_path FROM submission_question_grades WHERE submission_id = ? AND cropped_diagram_path IS NOT NULL AND cropped_diagram_path != ''`,
+		sub.ID,
+	); cErr == nil {
+		for cropRows.Next() {
+			var p string
+			if cropRows.Scan(&p) == nil && strings.TrimSpace(p) != "" {
+				oldCropPaths = append(oldCropPaths, strings.TrimSpace(p))
+			}
+		}
+		_ = cropRows.Close()
+	}
+
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin grading tx: %w", err)
@@ -2243,6 +2273,25 @@ func persistSubmissionGradesMultiPage(
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit grading tx: %w", err)
+	}
+	if len(oldCropPaths) > 0 {
+		newCropSet := make(map[string]struct{}, len(prepared))
+		for _, pg := range prepared {
+			if pg.outcome.CroppedDiagramPath != nil {
+				if p := strings.TrimSpace(*pg.outcome.CroppedDiagramPath); p != "" {
+					newCropSet[p] = struct{}{}
+				}
+			}
+		}
+		staleCrops := make([]string, 0, len(oldCropPaths))
+		for _, p := range oldCropPaths {
+			if _, kept := newCropSet[p]; !kept {
+				staleCrops = append(staleCrops, p)
+			}
+		}
+		if len(staleCrops) > 0 {
+			CleanupOrphanImages(conn, storageDir, nil, staleCrops)
+		}
 	}
 	return nil
 }

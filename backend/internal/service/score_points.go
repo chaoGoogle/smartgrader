@@ -64,8 +64,13 @@ func findEvidenceSnippet(text string, keywords []string) string {
 		return ""
 	}
 
-	lineStart := strings.LastIndex(text[:bestIdx], "\n") + 1
-	rest := text[lineStart:]
+	// 当 Unicode 大小写折叠改变 UTF-8 字节长度（如 İ / K）时，直接在 lower 上切片避免越界 panic
+	src := text
+	if len(lower) != len(text) || bestIdx > len(text) {
+		src = lower
+	}
+	lineStart := strings.LastIndex(src[:bestIdx], "\n") + 1
+	rest := src[lineStart:]
 	lineEnd := len(rest)
 	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
 		lineEnd = nl
