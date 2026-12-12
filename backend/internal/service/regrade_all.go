@@ -168,8 +168,13 @@ func RegradeAllAssignmentsWithLockHeld(
 	assignmentID int64,
 	rt *model.RuntimeSettings,
 	opts RegradeOptions,
-) (int, error) {
-	defer FinishGradeProgress(assignmentID)
+) (retRegraded int, retErr error) {
+	defer func() {
+		if retErr != nil {
+			SetGradeError(assignmentID, retErr.Error())
+		}
+		FinishGradeProgress(assignmentID)
+	}()
 
 	questions, err := loadAssignmentQuestions(conn, assignmentID)
 	if err != nil {

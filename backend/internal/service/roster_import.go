@@ -83,15 +83,26 @@ func parseRosterCSVRows(data []byte) [][]string {
 	out := make([][]string, 0, len(records))
 	for _, row := range records {
 		if len(row) == 1 && (strings.ContainsRune(row[0], '\t') || strings.ContainsRune(row[0], '，')) {
-			cells := strings.FieldsFunc(row[0], func(rn rune) bool {
-				return rn == '\t' || rn == '，' || rn == ','
-			})
-			out = append(out, cells)
+			out = append(out, splitRosterLinePreserveEmpty(row[0]))
 		} else {
 			out = append(out, row)
 		}
 	}
 	return out
+}
+
+// splitRosterLinePreserveEmpty 按逗号、中文逗号或制表符逐个切分单行，保留连续分隔符之间的空列，防止年级/班级错位。
+func splitRosterLinePreserveEmpty(line string) []string {
+	var cells []string
+	start := 0
+	for i, rn := range line {
+		if rn == '\t' || rn == '，' || rn == ',' {
+			cells = append(cells, line[start:i])
+			start = i + len(string(rn))
+		}
+	}
+	cells = append(cells, line[start:])
+	return cells
 }
 
 func fallbackSplitCSVLines(text string) [][]string {
@@ -101,10 +112,7 @@ func fallbackSplitCSVLines(text string) [][]string {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		cells := strings.FieldsFunc(line, func(rn rune) bool {
-			return rn == ',' || rn == '，' || rn == '\t'
-		})
-		out = append(out, cells)
+		out = append(out, splitRosterLinePreserveEmpty(line))
 	}
 	return out
 }

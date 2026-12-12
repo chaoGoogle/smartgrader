@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 
+	"smartgrader/backend/internal/applog"
 	"smartgrader/backend/internal/model"
 	"smartgrader/backend/internal/security"
 	"smartgrader/backend/internal/service"
@@ -555,11 +556,17 @@ func (s *Server) handleGradeAssignment(w http.ResponseWriter, r *http.Request) {
 
 	// 默认后台异步执行，立即返回 202 Accepted，前端通过 /grade-progress 轮询实时进度与结果
 	go func(rtCopy model.RuntimeSettings) {
-		if _, err := service.GradeAssignmentWithLockHeld(
+		defer func() {
+			if rec := recover(); rec != nil {
+				msg := fmt.Sprintf("后台批量初评异常中断：%v", rec)
+				applog.Error("grading", "后台批量初评 panic", msg)
+				service.SetGradeError(assignmentID, msg)
+				service.FinishGradeProgress(assignmentID)
+			}
+		}()
+		_, _ = service.GradeAssignmentWithLockHeld(
 			context.Background(), s.db, s.cfg, s.storageDir, assignmentID, &rtCopy, nil, nil,
-		); err != nil {
-			service.SetGradeError(assignmentID, err.Error())
-		}
+		)
 	}(rt)
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
@@ -637,11 +644,17 @@ func (s *Server) handleRegradeAll(w http.ResponseWriter, r *http.Request) {
 	}
 
 	go func(rtCopy model.RuntimeSettings, o service.RegradeOptions) {
-		if _, err := service.RegradeAllAssignmentsWithLockHeld(
+		defer func() {
+			if rec := recover(); rec != nil {
+				msg := fmt.Sprintf("后台全班复测异常中断：%v", rec)
+				applog.Error("grading", "后台全班复测 panic", msg)
+				service.SetGradeError(assignmentID, msg)
+				service.FinishGradeProgress(assignmentID)
+			}
+		}()
+		_, _ = service.RegradeAllAssignmentsWithLockHeld(
 			context.Background(), s.db, s.cfg, s.storageDir, assignmentID, &rtCopy, o,
-		); err != nil {
-			service.SetGradeError(assignmentID, err.Error())
-		}
+		)
 	}(rt, opts)
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
@@ -1058,18 +1071,6 @@ func (s *Server) handleRegradeGrade(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, msg)
 		return
 	}
-	if service.IsGrading(assignmentID) {
-		writeError(w, http.StatusConflict, "该任务正在批量初评中，请稍候查看进度")
-		return
-	}
-	var gradeSubID int64
-	if err := s.db.QueryRow(
-		`SELECT submission_id FROM submission_question_grades WHERE id = ?`, gid,
-	).Scan(&gradeSubID); err != nil || gradeSubID != subID {
-		writeError(w, http.StatusNotFound, "未找到该答卷对应的题目评分记录")
-		return
-	}
-
 	var req regradeGradeRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -1077,6 +1078,19 @@ func (s *Server) handleRegradeGrade(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.PageIndex < 0 {
 		writeError(w, http.StatusBadRequest, "page_index 不能为负数")
+		return
+	}
+	if !service.TryStartSubmissionRegrade(assignmentID, subID) {
+		writeError(w, http.StatusConflict, "该任务或答卷正在批改/复测中，请稍候重试")
+		return
+	}
+	defer service.FinishSubmissionRegrade(assignmentID, subID)
+
+	var gradeSubID int64
+	if err := s.db.QueryRow(
+		`SELECT submission_id FROM submission_question_grades WHERE id = ?`, gid,
+	).Scan(&gradeSubID); err != nil || gradeSubID != subID {
+		writeError(w, http.StatusNotFound, "未找到该答卷对应的题目评分记录")
 		return
 	}
 	var sub model.Submission
@@ -1118,19 +1132,23 @@ func (s *Server) handleRegradeSubmission(w http.ResponseWriter, r *http.Request)
 		writeError(w, status, msg)
 		return
 	}
-	if service.IsGrading(assignmentID) {
-		writeError(w, http.StatusConflict, "该任务正在批量初评中，请稍候查看进度")
-		return
-	}
 	var req struct {
 		ForceOCR bool `json:"force_ocr"`
 	}
 	if r.Body != nil {
 		raw, _ := io.ReadAll(io.LimitReader(r.Body, 16*1024))
 		if len(strings.TrimSpace(string(raw))) > 0 {
-			_ = json.Unmarshal(raw, &req)
+			if err := json.Unmarshal(raw, &req); err != nil {
+				writeError(w, http.StatusBadRequest, "请求参数解析失败")
+				return
+			}
 		}
 	}
+	if !service.TryStartSubmissionRegrade(assignmentID, subID) {
+		writeError(w, http.StatusConflict, "该任务或答卷正在批改/复测中，请稍候重试")
+		return
+	}
+	defer service.FinishSubmissionRegrade(assignmentID, subID)
 	rt := s.loadRuntimeSettings(true)
 	if err := service.RegradeSubmissionWithOptions(r.Context(), s.db, s.cfg, s.storageDir, subID, &rt, req.ForceOCR); err != nil {
 		var ocrErr *service.OCRError

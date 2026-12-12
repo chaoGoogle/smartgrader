@@ -451,18 +451,28 @@ func parsePathID(r *http.Request, name string) (int64, error) {
 	return id, nil
 }
 
+func isTrustedProxyIP(host string) bool {
+	ip := net.ParseIP(strings.TrimSpace(host))
+	return ip != nil && ip.IsLoopback()
+}
+
 func clientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		if idx := strings.IndexByte(xff, ','); idx > 0 {
-			return strings.TrimSpace(xff[:idx])
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil || host == "" {
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	if isTrustedProxyIP(host) {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			if idx := strings.IndexByte(xff, ','); idx > 0 {
+				if candidate := strings.TrimSpace(xff[:idx]); candidate != "" {
+					return candidate
+				}
+			} else {
+				return xff
+			}
 		}
-		return xff
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil && host != "" {
-		return host
-	}
-	return r.RemoteAddr
+	return host
 }
 
 func round1(v float64) float64 {

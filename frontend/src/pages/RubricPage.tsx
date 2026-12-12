@@ -97,6 +97,7 @@ interface RubricPageProps {
   busy: boolean;
   aiAvailable?: boolean;
   aiUnavailableReason?: string;
+  imageLosslessSlimEnabled?: boolean;
   onCreateQuestion: (payload: QuestionPayload) => Promise<boolean>;
   onUpdateQuestion: (questionId: number, payload: QuestionPayload) => Promise<void>;
   onDeleteQuestion: (questionId: number, title: string) => Promise<void>;
@@ -174,6 +175,7 @@ export function RubricPage({
   busy,
   aiAvailable = true,
   aiUnavailableReason = 'AI 服务未连通，请先在引擎设置检查连通性',
+  imageLosslessSlimEnabled = true,
   onCreateQuestion,
   onUpdateQuestion,
   onDeleteQuestion,
@@ -431,11 +433,13 @@ export function RubricPage({
         res = await onUploadReferenceImage(file, reportProgress, targetQuestion);
       } else {
         let uploadFile = file;
-        try {
-          const slim = await slimImageBeforeUpload(file, 2560);
-          uploadFile = slim.file;
-        } catch {
-          uploadFile = file;
+        if (imageLosslessSlimEnabled) {
+          try {
+            const slim = await slimImageBeforeUpload(file, 2560);
+            uploadFile = slim.file;
+          } catch {
+            uploadFile = file;
+          }
         }
         const uploaded = await uploadHomeworkImage(uploadFile, reportProgress);
         res = { asset_id: uploaded.asset_id, preview_url: uploaded.preview_url };

@@ -835,91 +835,115 @@ func CleanupOrphanImages(conn *sql.DB, storageDir string, candidateAssetIDs []in
 		return 0
 	}
 	// 1. Collect all still-referenced image_asset IDs from assignment_questions and submissions.
-	referenced := make(map[int64]bool)
-	if qRows, err := conn.Query(`SELECT reference_image_id FROM assignment_questions WHERE reference_image_id IS NOT NULL`); err == nil {
-		for qRows.Next() {
-			var id int64
-			if qRows.Scan(&id) == nil && id > 0 {
-				referenced[id] = true
+	// 任一引用表查询失败时跳过资产清理，防止误删仍在使用的图片。
+	removed := 0
+	if len(candidateAssetIDs) > 0 {
+		referenced := make(map[int64]bool)
+		refsComplete := true
+		if qRows, err := conn.Query(`SELECT reference_image_id FROM assignment_questions WHERE reference_image_id IS NOT NULL`); err == nil {
+			for qRows.Next() {
+				var id int64
+				if qRows.Scan(&id) == nil && id > 0 {
+					referenced[id] = true
+				}
 			}
+			if qRows.Err() != nil {
+				refsComplete = false
+			}
+			qRows.Close()
+		} else {
+			refsComplete = false
 		}
-		qRows.Close()
-	}
-	if sRows, err := conn.Query(`SELECT page_image_ids_json FROM submissions`); err == nil {
-		for sRows.Next() {
-			var raw string
-			if sRows.Scan(&raw) == nil {
-				var ids []int64
-				if json.Unmarshal([]byte(raw), &ids) == nil {
-					for _, id := range ids {
-						if id > 0 {
-							referenced[id] = true
+		if refsComplete {
+			if sRows, err := conn.Query(`SELECT page_image_ids_json FROM submissions`); err == nil {
+				for sRows.Next() {
+					var raw string
+					if sRows.Scan(&raw) == nil {
+						var ids []int64
+						if json.Unmarshal([]byte(raw), &ids) == nil {
+							for _, id := range ids {
+								if id > 0 {
+									referenced[id] = true
+								}
+							}
 						}
 					}
 				}
+				if sRows.Err() != nil {
+					refsComplete = false
+				}
+				sRows.Close()
+			} else {
+				refsComplete = false
 			}
 		}
-		sRows.Close()
-	}
-
-	removed := 0
-	seenAsset := make(map[int64]bool, len(candidateAssetIDs))
-	for _, assetID := range candidateAssetIDs {
-		if assetID <= 0 || seenAsset[assetID] || referenced[assetID] {
-			continue
-		}
-		seenAsset[assetID] = true
-		asset, err := findImageAssetByID(conn, assetID)
-		if err != nil || asset == nil {
-			continue
-		}
-		if _, err := conn.Exec(`DELETE FROM image_assets WHERE id = ?`, assetID); err != nil {
-			continue
-		}
-		removed++
-		// Remove on-disk files for this asset
-		var assetDir string
-		for _, p := range []string{asset.ArchivePath, asset.OCRPath, asset.PreviewPath, asset.ThumbPath} {
-			if p == "" {
-				continue
-			}
-			full := ResolveStoragePath(storageDir, p)
-			if full != "" {
-				_ = os.Remove(full)
-				if assetDir == "" {
-					assetDir = filepath.Dir(full)
+		if refsComplete {
+			seenAsset := make(map[int64]bool, len(candidateAssetIDs))
+			for _, assetID := range candidateAssetIDs {
+				if assetID <= 0 || seenAsset[assetID] || referenced[assetID] {
+					continue
+				}
+				seenAsset[assetID] = true
+				asset, err := findImageAssetByID(conn, assetID)
+				if err != nil || asset == nil {
+					continue
+				}
+				if _, err := conn.Exec(`DELETE FROM image_assets WHERE id = ?`, assetID); err != nil {
+					continue
+				}
+				removed++
+				// Remove on-disk files for this asset
+				var assetDir string
+				for _, p := range []string{asset.ArchivePath, asset.OCRPath, asset.PreviewPath, asset.ThumbPath} {
+					if p == "" {
+						continue
+					}
+					full := ResolveStoragePath(storageDir, p)
+					if full != "" {
+						_ = os.Remove(full)
+						if assetDir == "" {
+							assetDir = filepath.Dir(full)
+						}
+					}
+				}
+				if assetDir != "" {
+					_ = os.Remove(assetDir)
 				}
 			}
-		}
-		if assetDir != "" {
-			_ = os.Remove(assetDir)
 		}
 	}
 
 	// 2. Clean up orphaned crop files not referenced by any submission_question_grades row.
 	if len(candidateCropPaths) > 0 {
 		refCrops := make(map[string]bool)
+		cropsComplete := false
 		if cRows, err := conn.Query(`SELECT cropped_diagram_path FROM submission_question_grades WHERE cropped_diagram_path IS NOT NULL AND cropped_diagram_path != ''`); err == nil {
+			cropsComplete = true
 			for cRows.Next() {
 				var p string
 				if cRows.Scan(&p) == nil && p != "" {
 					refCrops[ResolveStoragePath(storageDir, p)] = true
 				}
 			}
+			if cRows.Err() != nil {
+				cropsComplete = false
+			}
 			cRows.Close()
 		}
-		seenCrop := make(map[string]bool, len(candidateCropPaths))
-		for _, cp := range candidateCropPaths {
-			full := ResolveStoragePath(storageDir, cp)
-			if full == "" || seenCrop[full] || refCrops[full] {
-				continue
-			}
-			seenCrop[full] = true
-			// Only remove files inside storageDir/crops/ so we never delete an asset's preview.jpg
-			rel := NormalizeStorageRelPath(storageDir, full)
-			if strings.HasPrefix(rel, "crops/") {
-				if os.Remove(full) == nil {
-					removed++
+		if cropsComplete {
+			seenCrop := make(map[string]bool, len(candidateCropPaths))
+			for _, cp := range candidateCropPaths {
+				full := ResolveStoragePath(storageDir, cp)
+				if full == "" || seenCrop[full] || refCrops[full] {
+					continue
+				}
+				seenCrop[full] = true
+				// Only remove files inside storageDir/crops/ so we never delete an asset's preview.jpg
+				rel := NormalizeStorageRelPath(storageDir, full)
+				if strings.HasPrefix(rel, "crops/") {
+					if os.Remove(full) == nil {
+						removed++
+					}
 				}
 			}
 		}

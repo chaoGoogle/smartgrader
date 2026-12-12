@@ -714,6 +714,9 @@ func (s *Server) handleUpdateQuestion(w http.ResponseWriter, r *http.Request) {
 	if req.DiagramAsScoringPoint {
 		diagInt = 1
 	}
+	var oldRefID sql.NullInt64
+	_ = s.db.QueryRow(`SELECT reference_image_id FROM assignment_questions WHERE id = ?`, questionID).Scan(&oldRefID)
+
 	paramsBytes, _ := json.Marshal(req.VerifierParamsJSON)
 	checklistBytes, _ := json.Marshal(req.ChecklistItemsJSON)
 
@@ -732,6 +735,14 @@ func (s *Server) handleUpdateQuestion(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "更新题目失败")
 		return
+	}
+
+	newRefID := int64(0)
+	if req.ReferenceImageID != nil {
+		newRefID = *req.ReferenceImageID
+	}
+	if oldRefID.Valid && oldRefID.Int64 > 0 && oldRefID.Int64 != newRefID {
+		service.CleanupOrphanImages(s.db, s.storageDir, []int64{oldRefID.Int64}, nil)
 	}
 
 	q, err := s.getQuestionItem(questionID)
@@ -926,9 +937,16 @@ func (s *Server) handleReverseRubric(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	asset, _, err := service.IngestImage(s.db, user.ID, s.storageDir, rawBytes, header.Filename, s.cfg.MaxUploadBytes())
+	asset, _, err := service.IngestImageWithOptions(
+		s.db, user.ID, s.storageDir, rawBytes, header.Filename,
+		s.cfg.MaxUploadBytes(), service.ImageIngestOptionsFromConfig(s.cfg),
+	)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		if errors.Is(err, service.ErrInvalidImageInput) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "图片入库失败："+err.Error())
 		return
 	}
 

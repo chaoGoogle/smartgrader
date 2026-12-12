@@ -22,8 +22,14 @@ type GradeProgress struct {
 
 var gradeProgressStore = struct {
 	sync.Mutex
-	items map[int64]*GradeProgress
-}{items: make(map[int64]*GradeProgress)}
+	items                map[int64]*GradeProgress
+	activeSingleRegrades map[int64]int
+	activeSubmissions    map[int64]bool
+}{
+	items:                make(map[int64]*GradeProgress),
+	activeSingleRegrades: make(map[int64]int),
+	activeSubmissions:    make(map[int64]bool),
+}
 
 // StartGradeProgress 标记某任务开始批量初评。
 func StartGradeProgress(assignmentID int64, total int) {
@@ -46,6 +52,9 @@ func TryStartGradeProgress(assignmentID int64, total int) bool {
 	gradeProgressStore.Lock()
 	defer gradeProgressStore.Unlock()
 	if cur, ok := gradeProgressStore.items[assignmentID]; ok && cur.Running {
+		return false
+	}
+	if gradeProgressStore.activeSingleRegrades[assignmentID] > 0 {
 		return false
 	}
 	gradeProgressStore.items[assignmentID] = &GradeProgress{
@@ -145,10 +154,40 @@ func GetGradeProgress(assignmentID int64) GradeProgress {
 	return GradeProgress{AssignmentID: assignmentID, Running: false}
 }
 
-// IsGrading 判断某任务是否正在批量初评。
+// TryStartSubmissionRegrade 原子占位单份答卷/逐题改判锁，防止与批量任务或同份答卷并发覆写。
+func TryStartSubmissionRegrade(assignmentID, submissionID int64) bool {
+	gradeProgressStore.Lock()
+	defer gradeProgressStore.Unlock()
+	if cur, ok := gradeProgressStore.items[assignmentID]; ok && cur.Running {
+		return false
+	}
+	if gradeProgressStore.activeSubmissions[submissionID] {
+		return false
+	}
+	gradeProgressStore.activeSubmissions[submissionID] = true
+	gradeProgressStore.activeSingleRegrades[assignmentID]++
+	return true
+}
+
+// FinishSubmissionRegrade 释放单份答卷/逐题改判锁。
+func FinishSubmissionRegrade(assignmentID, submissionID int64) {
+	gradeProgressStore.Lock()
+	defer gradeProgressStore.Unlock()
+	if !gradeProgressStore.activeSubmissions[submissionID] {
+		return
+	}
+	delete(gradeProgressStore.activeSubmissions, submissionID)
+	if gradeProgressStore.activeSingleRegrades[assignmentID] > 1 {
+		gradeProgressStore.activeSingleRegrades[assignmentID]--
+	} else {
+		delete(gradeProgressStore.activeSingleRegrades, assignmentID)
+	}
+}
+
+// IsGrading 判断某任务是否正在批量初评/复测或存在进行中的单份改判。
 func IsGrading(assignmentID int64) bool {
 	gradeProgressStore.Lock()
 	defer gradeProgressStore.Unlock()
 	p, ok := gradeProgressStore.items[assignmentID]
-	return ok && p.Running
+	return (ok && p.Running) || gradeProgressStore.activeSingleRegrades[assignmentID] > 0
 }

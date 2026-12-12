@@ -541,7 +541,7 @@ export default function App(): React.ReactElement {
     setBusy(true);
     try {
       let count = 0;
-      await runAsyncGradeJob(targetAid, async () => {
+      const finalProgress = await runAsyncGradeJob(targetAid, async () => {
         const res = await regradeAllAssignment(targetAid, { include_confirmed: false, force_ocr: false });
         if (typeof res?.regraded_count === 'number') count = res.regraded_count;
         return Boolean(res?.accepted);
@@ -565,7 +565,12 @@ export default function App(): React.ReactElement {
         setAnalytics(a);
         setAssignments(list);
       }
-      notify(`AI 复测完成 ${count} 份（已终审成绩已自动保护）`, 'success');
+      if ((finalProgress?.failed ?? 0) > 0) {
+        const reason = finalProgress?.last_error ? `（${finalProgress.last_error}）` : '';
+        notify(`AI 复测部分完成：成功 ${count} 份，失败 ${finalProgress?.failed} 份${reason}`, 'error');
+      } else {
+        notify(`AI 复测完成 ${count} 份（已终审成绩已自动保护）`, 'success');
+      }
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
       notify((err as Error)?.message || 'AI 复测失败', 'error');
@@ -695,11 +700,13 @@ export default function App(): React.ReactElement {
     setBusy(true);
     try {
       let uploadFile = file;
-      try {
-        const slim = await slimImageBeforeUpload(file, 2560);
-        uploadFile = slim.file;
-      } catch {
-        uploadFile = file;
+      if (runtimeSettings?.image_lossless_slim_enabled !== false) {
+        try {
+          const slim = await slimImageBeforeUpload(file, 2560);
+          uploadFile = slim.file;
+        } catch {
+          uploadFile = file;
+        }
       }
       const uploaded = await uploadHomeworkImage(uploadFile, onProgress);
       if (persistQuestion && activeId) {
@@ -813,17 +820,17 @@ export default function App(): React.ReactElement {
           }, 1200);
         }
       }
+      return finalProgress;
     },
     [],
   );
 
   const runGradingWithProgress = useCallback(
-    async (aid: number) => {
-      await runAsyncGradeJob(aid, async () => {
+    async (aid: number): Promise<GradeProgress | null> =>
+      runAsyncGradeJob(aid, async () => {
         const res = await triggerGrading(aid);
         return Boolean(res?.accepted);
-      });
-    },
+      }),
     [runAsyncGradeJob],
   );
 
@@ -1019,10 +1026,15 @@ export default function App(): React.ReactElement {
     }
     setBusy(true);
     try {
-      await runGradingWithProgress(activeId);
+      const finalProgress = await runGradingWithProgress(activeId);
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
-      notify('成功', 'success');
+      if ((finalProgress?.failed ?? 0) > 0) {
+        const reason = finalProgress?.last_error ? `（${finalProgress.last_error}）` : '';
+        notify(`批量初评部分完成：成功 ${finalProgress?.succeeded ?? 0} 份，失败 ${finalProgress?.failed} 份${reason}`, 'error');
+      } else {
+        notify('成功', 'success');
+      }
     } catch (err) {
       notify(`批量初评失败：${(err as Error)?.message || '请稍后重试'}`, 'error');
     } finally {
@@ -1350,6 +1362,7 @@ export default function App(): React.ReactElement {
               onUploadReferenceImage={handleUploadReferenceImage}
               onAnalyzeRubric={handleAnalyzeRubric}
               onClearReferenceImage={handleClearReferenceImage}
+              imageLosslessSlimEnabled={runtimeSettings?.image_lossless_slim_enabled !== false}
               onGoOverview={() => setPage('overview')}
             />
           )}

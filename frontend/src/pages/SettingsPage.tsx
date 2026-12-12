@@ -53,7 +53,11 @@ export function SettingsPage({
   const buildProbeOverride = (): ProbeOverridePayload => ({
     llm_api_base_url: runtimeSettings.llm_api_base_url,
     llm_model_name: runtimeSettings.llm_model_name,
-    ...(newLlmKey.trim() ? { llm_api_key: newLlmKey.trim() } : {}),
+    ...(clearLlmKey
+      ? { llm_api_key: '' }
+      : newLlmKey.trim()
+        ? { llm_api_key: newLlmKey.trim() }
+        : {}),
   });
 
   const handleTestOcrClick = async () => {

@@ -1162,8 +1162,13 @@ func GradeAssignmentWithLockHeld(
 	rt *model.RuntimeSettings,
 	ocrClient *OCRClient,
 	llmClient *LLMClient,
-) (int, error) {
-	defer FinishGradeProgress(assignmentID)
+) (retGraded int, retErr error) {
+	defer func() {
+		if retErr != nil {
+			SetGradeError(assignmentID, retErr.Error())
+		}
+		FinishGradeProgress(assignmentID)
+	}()
 
 	questions, err := loadAssignmentQuestions(conn, assignmentID)
 	if err != nil {
