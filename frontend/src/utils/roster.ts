@@ -170,16 +170,20 @@ export function matchStudentNoFromFilename(
     const sorted = [...(knownStudentNos as Iterable<string>)]
       .filter((s) => s.trim().length > 0)
       .sort((a, b) => b.length - a.length);
+    const isAlnum = (ch: string) => /^[A-Z0-9]$/.test(ch);
     for (const no of sorted) {
       const upperNo = no.toUpperCase();
-      const idx = upperStem.indexOf(upperNo);
-      if (idx === -1) continue;
-      // 避免短学号误命中长数字串中间（如 "202601" 命中 "20260199"）
-      const before = idx > 0 ? upperStem[idx - 1] : '';
-      const after = idx + upperNo.length < upperStem.length ? upperStem[idx + upperNo.length] : '';
-      const isAlnum = (ch: string) => /^[A-Z0-9]$/.test(ch);
-      if (!isAlnum(before) && !isAlnum(after)) {
-        return no;
+      // 循环扫描全部出现位置，避免日期时间戳前缀（如 20260412_202604_张三.jpg）首处撞边界后直接跳过
+      let searchFrom = 0;
+      while (searchFrom <= upperStem.length - upperNo.length) {
+        const idx = upperStem.indexOf(upperNo, searchFrom);
+        if (idx === -1) break;
+        const before = idx > 0 ? upperStem[idx - 1] : '';
+        const after = idx + upperNo.length < upperStem.length ? upperStem[idx + upperNo.length] : '';
+        if (!isAlnum(before) && !isAlnum(after)) {
+          return no;
+        }
+        searchFrom = idx + 1;
       }
     }
   }

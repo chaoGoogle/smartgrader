@@ -223,7 +223,43 @@ export function setUnauthorizedHandler(cb: (() => void) | null): void {
   onUnauthorizedCb = cb;
 }
 
-/** 统一 JSON 请求辅助函数（自动解析 FastAPI 错误明细并处理会话过期 401）。 */
+/** 从非 2xx 响应体中提取可读错误文案（支持 JSON detail / 422 数组 / HTML 网关错误页清洗）。 */
+function parseHttpErrorMessage(text: string, fallback: string): string {
+  if (!text) return fallback;
+  try {
+    const parsed = JSON.parse(text) as { detail?: unknown };
+    if (typeof parsed.detail === 'string' && parsed.detail) {
+      return parsed.detail;
+    }
+    if (Array.isArray(parsed.detail)) {
+      const joined = parsed.detail
+        .map((item) => {
+          const rec = item as { loc?: unknown[]; msg?: unknown };
+          const field = Array.isArray(rec.loc)
+            ? rec.loc.filter((x) => x !== 'body').join('.')
+            : '';
+          const msg = String(rec.msg ?? '');
+          return field ? `${field}: ${msg}` : msg;
+        })
+        .filter(Boolean)
+        .join('；');
+      if (joined) return joined;
+    }
+  } catch {
+    const plain = text
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (plain) {
+      return plain.length > 180 ? `${plain.slice(0, 180)}…` : plain;
+    }
+  }
+  return fallback;
+}
+
+/** 统一 JSON 请求辅助函数（自动解析后端错误明细并处理会话过期 401）。 */
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   let resp: Response;
   try {
@@ -239,41 +275,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       onUnauthorizedCb?.();
     }
     const text = await resp.text();
-    let message = `HTTP ${resp.status}`;
-    if (text) {
-      try {
-        const parsed = JSON.parse(text) as { detail?: unknown };
-        if (typeof parsed.detail === 'string' && parsed.detail) {
-          message = parsed.detail;
-        } else if (Array.isArray(parsed.detail)) {
-          // 422 校验错误数组：逐条拼「字段: msg」，不再把整坨 JSON 甩给用户
-          const joined = parsed.detail
-            .map((item) => {
-              const rec = item as { loc?: unknown[]; msg?: unknown };
-              const field = Array.isArray(rec.loc)
-                ? rec.loc.filter((x) => x !== 'body').join('.')
-                : '';
-              const msg = String(rec.msg ?? '');
-              return field ? `${field}: ${msg}` : msg;
-            })
-            .filter(Boolean)
-            .join('；');
-          if (joined) message = joined;
-        }
-      } catch {
-        // 非 JSON 响应（如网关 502/504 HTML 错误页）：剥离 HTML 标签并截断，避免撑爆提示框
-        const plain = text
-          .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-          .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-          .replace(/<[^>]+>/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-        if (plain) {
-          message = plain.length > 180 ? `${plain.slice(0, 180)}…` : plain;
-        }
-      }
-    }
-    throw new Error(message);
+    throw new Error(parseHttpErrorMessage(text, `HTTP ${resp.status}`));
   }
   if (resp.status === 204) {
     return undefined as T;
@@ -389,17 +391,11 @@ export function uploadHomeworkImage(
       if (xhr.status === 401) {
         onUnauthorizedCb?.();
       }
-      let message = text || `HTTP ${xhr.status}`;
-      try {
-        const parsed = JSON.parse(text) as { detail?: unknown };
-        if (typeof parsed.detail === 'string' && parsed.detail) message = parsed.detail;
-      } catch {
-        // 非 JSON 响应保持原文本
-      }
-      reject(new Error(message));
+      reject(new Error(parseHttpErrorMessage(text, `HTTP ${xhr.status}`)));
     };
     xhr.onerror = () => reject(new Error('上传请求失败，请检查网络'));
     xhr.ontimeout = () => reject(new Error('上传超时，请重试'));
+    xhr.onabort = () => reject(new Error('上传已取消'));
     const fd = new FormData();
     fd.append('file', file);
     xhr.send(fd);
@@ -519,17 +515,11 @@ export function reverseRubricImage(
       if (xhr.status === 401) {
         onUnauthorizedCb?.();
       }
-      let message = text || `HTTP ${xhr.status}`;
-      try {
-        const parsed = JSON.parse(text) as { detail?: unknown };
-        if (typeof parsed.detail === 'string' && parsed.detail) message = parsed.detail;
-      } catch {
-        // 非 JSON 响应保持原文本
-      }
-      reject(new Error(message));
+      reject(new Error(parseHttpErrorMessage(text, `HTTP ${xhr.status}`)));
     };
     xhr.onerror = () => reject(new Error('上传请求失败，请检查网络'));
     xhr.ontimeout = () => reject(new Error('上传超时，请重试'));
+    xhr.onabort = () => reject(new Error('上传已取消'));
     const fd = new FormData();
     fd.append('capability_tier', capabilityTier);
     fd.append('file', file);
@@ -573,20 +563,18 @@ export function fetchAnalytics(
 /** 通过 fetch 下载成绩单 Excel（非 2xx 留在当前页抛出具体错误，避免 401/409/500 跳离 SPA 展示裸 JSON）。 */
 export async function downloadAssignmentExcel(assignmentId: number, official: boolean): Promise<void> {
   const url = `/api/assignments/${assignmentId}/export?official=${official ? 'true' : 'false'}`;
-  const resp = await fetch(url, { credentials: 'same-origin' });
+  let resp: Response;
+  try {
+    resp = await fetch(url, { credentials: 'same-origin' });
+  } catch {
+    throw new Error('网络连接失败或后端服务未响应，无法导出成绩单');
+  }
   if (!resp.ok) {
     if (resp.status === 401) {
       onUnauthorizedCb?.();
     }
     const text = await resp.text().catch(() => '');
-    let msg = text || `导出失败 (HTTP ${resp.status})`;
-    try {
-      const parsed = JSON.parse(text) as { detail?: unknown };
-      if (typeof parsed.detail === 'string' && parsed.detail) msg = parsed.detail;
-    } catch {
-      // keep raw text
-    }
-    throw new Error(msg);
+    throw new Error(parseHttpErrorMessage(text, `导出失败 (HTTP ${resp.status})`));
   }
   const blob = await resp.blob();
   const cd = resp.headers.get('Content-Disposition') || '';
@@ -603,16 +591,14 @@ export async function downloadAssignmentExcel(assignmentId: number, official: bo
     filename = asciiMatch[1];
   }
   const objUrl = URL.createObjectURL(blob);
-  try {
-    const a = document.createElement('a');
-    a.href = objUrl;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-  } finally {
-    URL.revokeObjectURL(objUrl);
-  }
+  const a = document.createElement('a');
+  a.href = objUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  // 延迟释放 Blob URL，避免部分浏览器在触发下载前即失效
+  window.setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
 }
 
 /** 读取与更新OCR 转写服务 产线及大模型设置。 */
@@ -645,6 +631,7 @@ export interface ProbeOverridePayload {
   llm_api_base_url?: string;
   llm_api_key?: string;
   llm_model_name?: string;
+  llm_timeout_seconds?: number;
 }
 
 export interface SystemLogEntry {
@@ -710,7 +697,7 @@ export function regradeSubmission(
 export function importRoster(
   assignmentId: number,
   file: File,
-): Promise<{ roster_json: Array<{ student_no: string; student_name: string }>; count: number }> {
+): Promise<{ roster_json: RosterEntry[]; count: number }> {
   const fd = new FormData();
   fd.append('file', file);
   return requestJson(`/api/assignments/${assignmentId}/import-roster`, {

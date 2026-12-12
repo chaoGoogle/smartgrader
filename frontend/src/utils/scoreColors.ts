@@ -148,23 +148,28 @@ export function findIndexIgnoreSpaces(
   if (!needleClean) return null;
 
   let hayClean = '';
-  const positions: number[] = [];
-  for (let i = safeFrom; i < haystack.length; i += 1) {
-    const ch = haystack[i];
-    if (/\s/.test(ch)) continue;
-    const norm = ch.normalize('NFKC').toLowerCase();
-    for (let k = 0; k < norm.length; k += 1) {
-      if (/\s/.test(norm[k])) continue;
-      positions.push(i);
-      hayClean += norm[k];
+  const spans: Array<{ start: number; end: number }> = [];
+  for (let i = safeFrom; i < haystack.length; ) {
+    const cp = haystack.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = haystack.slice(i, i + step);
+    const nextIdx = i + step;
+    if (!/\s/.test(ch)) {
+      const norm = ch.normalize('NFKC').toLowerCase();
+      for (let k = 0; k < norm.length; k += 1) {
+        if (/\s/.test(norm[k])) continue;
+        spans.push({ start: i, end: nextIdx });
+        hayClean += norm[k];
+      }
     }
+    i = nextIdx;
   }
 
   const idx = hayClean.indexOf(needleClean);
   if (idx < 0) return null;
 
-  const start = positions[idx];
-  const end = positions[idx + needleClean.length - 1] + 1;
+  const start = spans[idx].start;
+  const end = spans[idx + needleClean.length - 1].end;
   return { start, end };
 }
 

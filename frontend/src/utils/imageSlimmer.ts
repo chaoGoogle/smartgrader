@@ -138,9 +138,13 @@ export async function slimImageBeforeUpload(
     // 不再对 HTMLImageElement 二次施加 EXIF 旋转，避免手机竖拍照片倒置/横置毁 OCR。
     const rawW = bitmap ? bitmap.width : fallbackImg!.naturalWidth;
     const rawH = bitmap ? bitmap.height : fallbackImg!.naturalHeight;
+    if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW <= 0 || rawH <= 0) {
+      throw new Error(`图片尺寸无效: ${file.name}`);
+    }
+    const safeMaxEdge = Number.isFinite(maxLongEdge) && maxLongEdge > 0 ? maxLongEdge : DEFAULT_MAX_LONG_EDGE;
     const longEdge = Math.max(rawW, rawH);
-    const resized = longEdge > maxLongEdge;
-    const scale = resized ? maxLongEdge / longEdge : 1;
+    const resized = longEdge > safeMaxEdge;
+    const scale = resized ? safeMaxEdge / longEdge : 1;
     const targetW = resized ? Math.max(1, Math.round(rawW * scale)) : rawW;
     const targetH = resized ? Math.max(1, Math.round(rawH * scale)) : rawH;
 
@@ -164,7 +168,7 @@ export async function slimImageBeforeUpload(
 
     const buf = await blob.arrayBuffer();
     const sha256 = await computeSha256Hex(buf);
-    const baseName = file.name.replace(/\.[^.]+$/, '');
+    const baseName = file.name.replace(/\.[^.]+$/, '').trim() || 'homework';
     const ext = mimeType === 'image/webp' ? '.webp' : '.jpg';
     const slimmedFile = new File([blob], `${baseName}${ext}`, { type: mimeType });
     const ratio = file.size > 0 ? Math.max(0, (file.size - slimmedFile.size) / file.size) : 0;
