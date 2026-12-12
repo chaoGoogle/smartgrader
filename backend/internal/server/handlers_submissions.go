@@ -364,7 +364,7 @@ func (s *Server) handleUpsertSubmission(w http.ResponseWriter, r *http.Request) 
 	var oldCropPaths []string
 	var subID int64
 	err = tx.QueryRow(
-		`SELECT id FROM submissions WHERE assignment_id = ? AND student_no = ?`,
+		`SELECT id FROM submissions WHERE assignment_id = ? AND LOWER(TRIM(student_no)) = LOWER(?)`,
 		assignmentID, studentNo,
 	).Scan(&subID)
 
@@ -407,11 +407,12 @@ func (s *Server) handleUpsertSubmission(w http.ResponseWriter, r *http.Request) 
 				}
 			}
 			mergedBytes, _ := json.Marshal(merged)
-			// 追加页保留旧页不触发孤儿回收；重置为 pending_ocr 待补评（保留评语不清空）
+			// 追加页保留旧页不触发孤儿回收；重置为 pending_ocr 待补评（清理旧终审总分与确认时间，保留评语）
 			oldAssetIDs = nil
 			_, err := tx.Exec(
 				`UPDATE submissions
-				    SET student_name = ?, page_image_ids_json = ?, review_status = ?
+				    SET student_name = ?, page_image_ids_json = ?, review_status = ?,
+				        final_total = NULL, confirmed_at = NULL
 				  WHERE id = ?`,
 				studentName, string(mergedBytes), model.StatusPendingOCR, subID,
 			)

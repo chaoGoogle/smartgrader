@@ -32,4 +32,17 @@ func TestParseRosterFileWithGradeAndClass(t *testing.T) {
 	if entries2[0].Grade != "2025级" || entries2[0].ClassName != "计科3班" {
 		t.Fatalf("unexpected no-header entry: %+v", entries2[0])
 	}
+
+	// 学号大小写不敏感去重 (#134)
+	caseDup := []byte("学号,姓名,年级,班级\nCS202501,甲,2025级,计科1班\ncs202501,甲改,2025级,计科2班\n")
+	entries3, err := ParseRosterFile("case.csv", caseDup)
+	if err != nil {
+		t.Fatalf("ParseRosterFile caseDup returned error: %v", err)
+	}
+	if len(entries3) != 1 {
+		t.Fatalf("expected 1 deduplicated entry, got %d: %+v", len(entries3), entries3)
+	}
+	if entries3[0].StudentNo != "CS202501" || entries3[0].StudentName != "甲" || entries3[0].ClassName != "计科1班" {
+		t.Fatalf("expected first case-insensitive entry to be preserved, got %+v", entries3[0])
+	}
 }

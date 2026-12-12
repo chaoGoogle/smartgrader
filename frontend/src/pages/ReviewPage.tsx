@@ -463,6 +463,15 @@ export function ReviewPage({
     setSelectedClass('all');
   }, [detail?.id]);
 
+  useEffect(() => {
+    if (selectedGrade !== 'all' && !gradeClassTree.grades.includes(selectedGrade)) {
+      setSelectedGrade('all');
+      setSelectedClass('all');
+    } else if (selectedClass !== 'all' && !availableClasses.includes(selectedClass)) {
+      setSelectedClass('all');
+    }
+  }, [gradeClassTree.grades, availableClasses, selectedGrade, selectedClass]);
+
   const filteredQueue = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return reviewQueue
@@ -474,17 +483,22 @@ export function ReviewPage({
         if (queueFilter === 'confirmed' && item.review_status !== 'teacher_confirmed') {
           return false;
         }
+        const entry = rosterMap.get(item.student_no.trim().toLowerCase());
         if (selectedGrade !== 'all' || selectedClass !== 'all') {
-          const entry = rosterMap.get(item.student_no.trim().toLowerCase());
           if (selectedGrade !== 'all' && (entry?.grade ?? '').trim() !== selectedGrade) return false;
           if (selectedClass !== 'all' && (entry?.class_name ?? '').trim() !== selectedClass) return false;
         }
-        if (
-          q &&
-          !item.student_no.toLowerCase().includes(q) &&
-          !item.student_name.toLowerCase().includes(q)
-        ) {
-          return false;
+        if (q) {
+          const gradeStr = (entry?.grade ?? '').toLowerCase();
+          const classStr = (entry?.class_name ?? '').toLowerCase();
+          if (
+            !item.student_no.toLowerCase().includes(q) &&
+            !item.student_name.toLowerCase().includes(q) &&
+            !gradeStr.includes(q) &&
+            !classStr.includes(q)
+          ) {
+            return false;
+          }
         }
         return true;
       });

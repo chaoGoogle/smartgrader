@@ -12,6 +12,8 @@ import (
 
 	"smartgrader/backend/internal/model"
 	"smartgrader/backend/internal/service"
+
+	"github.com/xuri/excelize/v2"
 )
 
 // TestIssue13And14_ServerRegressions 覆盖服务端关键回归：
@@ -179,5 +181,164 @@ func TestIssue13And14_ServerRegressions(t *testing.T) {
 	}
 	if _, err := os.Stat(archiveAbs); !os.IsNotExist(err) {
 		t.Fatalf("expected orphan archive file removed after submission delete, err=%v", err)
+	}
+}
+
+// TestIssues134To137_Regressions 覆盖 #134/#135/#136/#137 核心后端回归：
+// 1. 学号大小写不敏感匹配既有提交 (#134)
+// 2. append 模式重置 pending_ocr 时清空 final_total 与 confirmed_at (#135)
+// 3. ExportAssignmentExcel 草案导出不将 pending_ocr/ocr_failed 误写为 0.0，且生成「年级班级对比」Sheet (#136)
+// 4. 删除题目时回收孤儿参考图磁盘文件 (#137)
+func TestIssues134To137_Regressions(t *testing.T) {
+	srv := newTestServer(t)
+	tok, _ := registerUser(t, srv, "reg134_admin", "回归管理员", "password123")
+	asg := createDemoAssignment(t, srv, tok)
+
+	// 写入带年级/班级的花名册，便于验证 Excel「年级班级对比」Sheet
+	rosterRec := doJSON(t, srv, http.MethodPatch, fmt.Sprintf("/api/assignments/%d", asg.ID), tok, map[string]any{
+		"roster_json": []map[string]any{
+			{"student_no": "CS202601", "student_name": "张一", "grade": "2026级", "class_name": "计科1班"},
+			{"student_no": "CS202602", "student_name": "李二", "grade": "2026级", "class_name": "计科2班"},
+		},
+	})
+	if rosterRec.Code != http.StatusOK {
+		t.Fatalf("update roster = %d: %s", rosterRec.Code, rosterRec.Body.String())
+	}
+
+	uploadImg := func(name string) int64 {
+		up := doMultipartUpload(t, srv, "/api/images/upload", tok, name, makeTestPNG(t, 100, 100, 2), nil)
+		if up.Code != http.StatusOK && up.Code != http.StatusCreated {
+			t.Fatalf("upload %s = %d: %s", name, up.Code, up.Body.String())
+		}
+		var res struct {
+			AssetID int64 `json:"asset_id"`
+		}
+		_ = json.Unmarshal(up.Body.Bytes(), &res)
+		return res.AssetID
+	}
+
+	img1 := uploadImg("p1.png")
+	img2 := uploadImg("p2.png")
+	img3 := uploadImg("p3.png")
+
+	// 1. 先用大写 CS202601 创建提交，再直接置为 teacher_confirmed（带 final_total 和 confirmed_at）
+	sub1Rec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/submissions", asg.ID), tok, map[string]any{
+		"student_no": "CS202601", "student_name": "张一", "page_image_ids": []int64{img1},
+	})
+	if sub1Rec.Code != http.StatusOK && sub1Rec.Code != http.StatusCreated {
+		t.Fatalf("create sub1 = %d: %s", sub1Rec.Code, sub1Rec.Body.String())
+	}
+	var sub1 SubmissionDetail
+	_ = json.Unmarshal(sub1Rec.Body.Bytes(), &sub1)
+
+	if _, err := srv.db.Exec(
+		`UPDATE submissions SET review_status = ?, final_total = 19.0, confirmed_at = '2026-12-01 10:00:00' WHERE id = ?`,
+		model.StatusTeacherConfirmed, sub1.ID,
+	); err != nil {
+		t.Fatalf("seed confirmed sub1: %v", err)
+	}
+
+	// 2. 用小写 cs202601 以 append 模式追加页：必须命中同一条提交，且清空 final_total 与 confirmed_at (#134 #135)
+	sub1Append := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/submissions", asg.ID), tok, map[string]any{
+		"student_no": "cs202601", "student_name": "张一", "page_image_ids": []int64{img2}, "mode": "append",
+	})
+	if sub1Append.Code != http.StatusOK && sub1Append.Code != http.StatusCreated {
+		t.Fatalf("append sub1 = %d: %s", sub1Append.Code, sub1Append.Body.String())
+	}
+	var sub1After SubmissionDetail
+	_ = json.Unmarshal(sub1Append.Body.Bytes(), &sub1After)
+	if sub1After.ID != sub1.ID {
+		t.Fatalf("expected case-insensitive upsert to reuse submission id=%d, got id=%d", sub1.ID, sub1After.ID)
+	}
+	var subCount int
+	_ = srv.db.QueryRow(`SELECT COUNT(*) FROM submissions WHERE assignment_id = ?`, asg.ID).Scan(&subCount)
+	if subCount != 1 {
+		t.Fatalf("expected 1 submission after case-insensitive append, got %d", subCount)
+	}
+	var status string
+	var finalTotal *float64
+	var confirmedAt *string
+	_ = srv.db.QueryRow(`SELECT review_status, final_total, confirmed_at FROM submissions WHERE id = ?`, sub1.ID).Scan(&status, &finalTotal, &confirmedAt)
+	if status != model.StatusPendingOCR || finalTotal != nil || confirmedAt != nil {
+		t.Fatalf("expected append to reset pending_ocr and clear final_total/confirmed_at, got status=%s final_total=%v confirmed_at=%v", status, finalTotal, confirmedAt)
+	}
+
+	// 3. 新增 CS202602 为 ocr_failed，验证草案 Excel 导出标记「待批改」「OCR失败」并包含「年级班级对比」Sheet (#136)
+	sub2Rec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/submissions", asg.ID), tok, map[string]any{
+		"student_no": "CS202602", "student_name": "李二", "page_image_ids": []int64{img3},
+	})
+	var sub2 SubmissionDetail
+	_ = json.Unmarshal(sub2Rec.Body.Bytes(), &sub2)
+	_, _ = srv.db.Exec(`UPDATE submissions SET review_status = ? WHERE id = ?`, model.StatusOCRFailed, sub2.ID)
+
+	xlsxBytes, _, err := service.ExportAssignmentExcel(srv.db, asg.ID, false)
+	if err != nil {
+		t.Fatalf("ExportAssignmentExcel draft failed: %v", err)
+	}
+	f, err := excelize.OpenReader(bytes.NewReader(xlsxBytes))
+	if err != nil {
+		t.Fatalf("open exported excel: %v", err)
+	}
+	defer f.Close()
+
+	rows, err := f.GetRows(f.GetSheetName(0))
+	if err != nil {
+		t.Fatalf("read primary sheet: %v", err)
+	}
+	foundPending, foundOCRFailed := false, false
+	for _, r := range rows {
+		joined := strings.Join(r, "|")
+		if strings.Contains(joined, "CS202601") && strings.Contains(joined, "待批改") {
+			foundPending = true
+		}
+		if strings.Contains(joined, "CS202602") && strings.Contains(joined, "OCR失败") {
+			foundOCRFailed = true
+		}
+	}
+	if !foundPending || !foundOCRFailed {
+		t.Fatalf("expected 待批改 and OCR失败 cells in draft excel, got rows=%v", rows)
+	}
+	if idx, err := f.GetSheetIndex("年级班级对比"); err != nil || idx < 0 {
+		t.Fatalf("expected 年级班级对比 sheet in excel, idx=%d err=%v", idx, err)
+	}
+
+	// 4. 新建带独立参考图的题目后删除，应回收孤儿参考图磁盘文件 (#137)
+	refUp := doMultipartUpload(t, srv, "/api/images/upload", tok, "ref.png", makeTestPNG(t, 120, 120, 99), nil)
+	if refUp.Code != http.StatusOK && refUp.Code != http.StatusCreated {
+		t.Fatalf("upload ref.png = %d: %s", refUp.Code, refUp.Body.String())
+	}
+	var refUpRes struct {
+		AssetID int64 `json:"asset_id"`
+	}
+	_ = json.Unmarshal(refUp.Body.Bytes(), &refUpRes)
+	refImgID := refUpRes.AssetID
+	var refRel string
+	_ = srv.db.QueryRow(`SELECT archive_path FROM image_assets WHERE id = ?`, refImgID).Scan(&refRel)
+	refAbs := service.ResolveStoragePath(srv.storageDir, refRel)
+	if _, err := os.Stat(refAbs); err != nil {
+		t.Fatalf("expected ref image on disk before delete: %v", err)
+	}
+	qCreateRec := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/assignments/%d/questions", asg.ID), tok, map[string]any{
+		"question_no":        "Q99",
+		"order_index":        99,
+		"title":              "测试参考图回收题",
+		"capability_tier":    "L1_TEXT",
+		"max_score":          10,
+		"reference_image_id": refImgID,
+	})
+	if qCreateRec.Code != http.StatusOK && qCreateRec.Code != http.StatusCreated {
+		t.Fatalf("create question with ref image = %d: %s", qCreateRec.Code, qCreateRec.Body.String())
+	}
+	var createdQ struct {
+		ID int64 `json:"id"`
+	}
+	_ = json.Unmarshal(qCreateRec.Body.Bytes(), &createdQ)
+
+	qDelRec := doJSON(t, srv, http.MethodDelete, fmt.Sprintf("/api/questions/%d", createdQ.ID), tok, nil)
+	if qDelRec.Code != http.StatusOK {
+		t.Fatalf("delete question = %d: %s", qDelRec.Code, qDelRec.Body.String())
+	}
+	if _, err := os.Stat(refAbs); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan question reference image removed on delete, err=%v", err)
 	}
 }

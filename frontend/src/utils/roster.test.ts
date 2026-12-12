@@ -5,6 +5,7 @@ import {
   formatRosterText,
   formatStudentClassLabel,
   parseRosterText,
+  preserveRosterNotes,
 } from './roster';
 
 describe('roster 年级与同年级多班级分类工具', () => {
@@ -51,5 +52,29 @@ describe('roster 年级与同年级多班级分类工具', () => {
     const map = buildRosterMap(parseRosterText(text));
     expect(formatStudentClassLabel(map.get('202401'))).toBe('2024级 · 计科1班');
     expect(formatStudentClassLabel(map.get('202402'))).toBe('');
+  });
+
+  it('parseRosterText 按学号大小写不敏感去重，preserveRosterNotes 保留已有备注 (#133 #134)', () => {
+    const raw = [
+      'CS202401,张小明,2024级,计科1班',
+      'cs202401,张小明更新,2024级,计科2班',
+      '202402,李思远',
+    ].join('\n');
+    const parsed = parseRosterText(raw);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]).toEqual({
+      student_no: 'cs202401',
+      student_name: '张小明更新',
+      grade: '2024级',
+      class_name: '计科2班',
+    });
+
+    const existing = [
+      { student_no: 'CS202401', student_name: '张小明', note: '缓考复核' },
+      { student_no: '202402', student_name: '李思远', note: '转专业' },
+    ];
+    const preserved = preserveRosterNotes(parsed, existing);
+    expect(preserved[0].note).toBe('缓考复核');
+    expect(preserved[1].note).toBe('转专业');
   });
 });

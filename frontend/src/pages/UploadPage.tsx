@@ -20,6 +20,7 @@ import {
   formatStudentClassLabel,
   matchStudentNoFromFilename,
   parseRosterText,
+  preserveRosterNotes,
 } from '../utils/roster';
 
 const IMAGE_EXT_RE = /\.(jpe?g|png|webp|bmp|gif)$/i;
@@ -113,7 +114,10 @@ export function UploadPage({
     setSelectedClass('all');
   }, [detail?.id]);
 
-  const submittedNoSet = useMemo(() => new Set(submissions.map((s) => s.student_no)), [submissions]);
+  const submittedNoSet = useMemo(
+    () => new Set(submissions.map((s) => s.student_no.trim().toLowerCase())),
+    [submissions],
+  );
 
   const rosterMap = useMemo(
     () => buildRosterMap(detail?.roster_json ?? []),
@@ -127,6 +131,15 @@ export function UploadPage({
     if (selectedGrade === 'all') return gradeClassTree.allClasses;
     return gradeClassTree.classesByGrade[selectedGrade] ?? [];
   }, [gradeClassTree, selectedGrade]);
+
+  useEffect(() => {
+    if (selectedGrade !== 'all' && !gradeClassTree.grades.includes(selectedGrade)) {
+      setSelectedGrade('all');
+      setSelectedClass('all');
+    } else if (selectedClass !== 'all' && !availableClasses.includes(selectedClass)) {
+      setSelectedClass('all');
+    }
+  }, [gradeClassTree.grades, availableClasses, selectedGrade, selectedClass]);
 
   const handleGradeFilterChange = (nextGrade: string) => {
     setSelectedGrade(nextGrade);
@@ -148,17 +161,20 @@ export function UploadPage({
     return true;
   };
 
-  // 学生索引：已提交 > 名单/缺交，供搜索选择与批量绑定；同名学号以已提交姓名为准。
+  // 学生索引：已提交 > 名单/缺交，供搜索选择与批量绑定；按学号大小写归一化去重，同名学号以已提交姓名为准。
   const studentIndex = useMemo(() => {
     const map = new Map<string, string>();
+    const seenLower = new Set<string>();
     if (!detail) return map;
-    for (const s of submissions) map.set(s.student_no, s.student_name);
-    for (const m of detail.missing_students) {
-      if (!map.has(m.student_no)) map.set(m.student_no, m.student_name);
-    }
-    for (const r of detail.roster_json) {
-      if (!map.has(r.student_no)) map.set(r.student_no, r.student_name);
-    }
+    const add = (no: string, name: string) => {
+      const norm = no.trim().toLowerCase();
+      if (!norm || seenLower.has(norm)) return;
+      seenLower.add(norm);
+      map.set(no, name);
+    };
+    for (const s of submissions) add(s.student_no, s.student_name);
+    for (const m of detail.missing_students) add(m.student_no, m.student_name);
+    for (const r of detail.roster_json) add(r.student_no, r.student_name);
     return map;
   }, [detail, submissions]);
 
@@ -236,6 +252,77 @@ export function UploadPage({
   }, [pending]);
   const unboundCount = pending.filter((p) => !p.studentNo).length;
 
+  const columns = useMemo<ColumnsType<SubmissionDetail>>(
+    () => [
+      { title: '学号', dataIndex: 'student_no', key: 'student_no', render: (v: string) => <span className="font-mono">{v}</span> },
+      { title: '姓名', dataIndex: 'student_name', key: 'student_name', render: (v: string) => <span className="font-medium text-slate-900">{v}</span> },
+      ...(gradeClassTree.hasClassification
+        ? [
+            {
+              title: '年级 / 班级',
+              key: 'grade_class',
+              render: (_v: unknown, s: SubmissionDetail) => {
+                const lbl = formatStudentClassLabel(rosterMap.get(s.student_no.trim().toLowerCase()));
+                return lbl ? (
+                  <Tag color="geekblue" className="!mr-0">
+                    {lbl}
+                  </Tag>
+                ) : (
+                  <span className="text-xs text-slate-400">未分类</span>
+                );
+              },
+            },
+          ]
+        : []),
+      { title: '页数', key: 'pages', render: (_v, s) => `${s.pages.length} 页` },
+      {
+        title: '状态',
+        key: 'status',
+        render: (_v, s) => {
+          if (s.review_status === 'teacher_confirmed') return <Tag color="success">已终审</Tag>;
+          if (s.review_status === 'ai_draft') return <Tag color="warning">待复核</Tag>;
+          if (s.review_status === 'ocr_failed') return <Tag color="error">OCR 失败</Tag>;
+          return <Tag color="default">待初评</Tag>;
+        },
+      },
+      {
+        title: '初评 / 终审分',
+        key: 'score',
+        render: (_v, s) =>
+          s.review_status === 'teacher_confirmed' && s.final_total !== null
+            ? `${s.final_total} 分`
+            : s.review_status === 'pending_ocr' || s.review_status === 'ocr_failed'
+              ? '--'
+              : `${s.ai_draft_total} 分（初评）`,
+      },
+      {
+        title: '操作',
+        key: 'actions',
+        align: 'right',
+        render: (_v, s) => (
+          <div className="flex items-center justify-end gap-2">
+            <Button size="small" onClick={() => onOpenReviewForStudent(s.id)}>
+              查看复核
+            </Button>
+            <Popconfirm
+              title={`确认删除「${s.student_name}」的答卷？`}
+              description="删除后将同时清空该生的所有分题评分与评语，且无法恢复。"
+              okText="确认删除"
+              cancelText="取消"
+              okButtonProps={{ danger: true }}
+              onConfirm={() => void onDeleteSubmission(s.id, s.student_name)}
+            >
+              <Button size="small" danger disabled={busy}>
+                删除
+              </Button>
+            </Popconfirm>
+          </div>
+        ),
+      },
+    ],
+    [busy, gradeClassTree.hasClassification, onDeleteSubmission, onOpenReviewForStudent, rosterMap],
+  );
+
   if (!detail) {
     return (
       <EmptyState
@@ -274,7 +361,7 @@ export function UploadPage({
     }
     setLocalError('');
     const sorted = [...files].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-    if (submittedNoSet.has(cleanedNo)) {
+    if (submittedNoSet.has(cleanedNo.toLowerCase())) {
       setConflictModal({
         kind: 'single',
         studentLabels: [`${cleanedName} (${cleanedNo})`],
@@ -330,7 +417,7 @@ export function UploadPage({
   const executeBatchUpload = async (mode: 'replace' | 'append') => {
     const payload = batchGroups.map((g) => ({
       ...g,
-      mode: submittedNoSet.has(g.student_no) ? mode : 'replace',
+      mode: submittedNoSet.has(g.student_no.trim().toLowerCase()) ? mode : 'replace',
     }));
     const res = await onBatchUploadHomework(payload, autoGrade);
     if (res.ok) {
@@ -358,14 +445,14 @@ export function UploadPage({
       const defGrade = rosterDefaultGrade.trim();
       const defClass = rosterDefaultClass.trim();
       const map = new Map<string, RosterEntry>();
-      for (const r of parseRosterText(rosterDraft)) map.set(r.student_no, r);
+      for (const r of parseRosterText(rosterDraft)) map.set(r.student_no.trim().toLowerCase(), r);
       for (const r of imported) {
         const merged: RosterEntry = {
           ...r,
           grade: (r.grade ?? '').trim() || defGrade || undefined,
           class_name: (r.class_name ?? '').trim() || defClass || undefined,
         };
-        map.set(r.student_no, merged);
+        map.set(r.student_no.trim().toLowerCase(), merged);
       }
       setRosterDraft(formatRosterText([...map.values()]));
     } catch (err) {
@@ -374,72 +461,6 @@ export function UploadPage({
       setRosterImporting(false);
     }
   };
-
-  const statusTag = (s: SubmissionDetail) => {
-    if (s.review_status === 'teacher_confirmed') return <Tag color="success">已终审</Tag>;
-    if (s.review_status === 'ai_draft') return <Tag color="warning">待复核</Tag>;
-    if (s.review_status === 'ocr_failed') return <Tag color="error">OCR 失败</Tag>;
-    return <Tag color="default">待初评</Tag>;
-  };
-
-  const columns: ColumnsType<SubmissionDetail> = [
-    { title: '学号', dataIndex: 'student_no', key: 'student_no', render: (v: string) => <span className="font-mono">{v}</span> },
-    { title: '姓名', dataIndex: 'student_name', key: 'student_name', render: (v: string) => <span className="font-medium text-slate-900">{v}</span> },
-    ...(gradeClassTree.hasClassification
-      ? [
-          {
-            title: '年级 / 班级',
-            key: 'grade_class',
-            render: (_v: unknown, s: SubmissionDetail) => {
-              const lbl = formatStudentClassLabel(rosterMap.get(s.student_no.trim().toLowerCase()));
-              return lbl ? (
-                <Tag color="geekblue" className="!mr-0">
-                  {lbl}
-                </Tag>
-              ) : (
-                <span className="text-xs text-slate-400">未分类</span>
-              );
-            },
-          },
-        ]
-      : []),
-    { title: '页数', key: 'pages', render: (_v, s) => `${s.pages.length} 页` },
-    { title: '状态', key: 'status', render: (_v, s) => statusTag(s) },
-    {
-      title: '初评 / 终审分',
-      key: 'score',
-      render: (_v, s) =>
-        s.review_status === 'teacher_confirmed' && s.final_total !== null
-          ? `${s.final_total} 分`
-          : s.review_status === 'pending_ocr' || s.review_status === 'ocr_failed'
-            ? '--'
-            : `${s.ai_draft_total} 分（初评）`,
-    },
-    {
-      title: '操作',
-      key: 'actions',
-      align: 'right',
-      render: (_v, s) => (
-        <div className="flex items-center justify-end gap-2">
-          <Button size="small" onClick={() => onOpenReviewForStudent(s.id)}>
-            查看复核
-          </Button>
-          <Popconfirm
-            title={`确认删除「${s.student_name}」的答卷？`}
-            description="删除后将同时清空该生的所有分题评分与评语，且无法恢复。"
-            okText="确认删除"
-            cancelText="取消"
-            okButtonProps={{ danger: true }}
-            onConfirm={() => void onDeleteSubmission(s.id, s.student_name)}
-          >
-            <Button size="small" danger disabled={busy}>
-              删除
-            </Button>
-          </Popconfirm>
-        </div>
-      ),
-    },
-  ];
 
   const draggerBody = (onFiles: (files: File[]) => void, tip: string) => (
     <Upload.Dragger
@@ -588,7 +609,7 @@ export function UploadPage({
                       disabled={busy || unboundCount > 0}
                       loading={busy}
                       onClick={() => {
-                        const existing = batchGroups.filter((g) => submittedNoSet.has(g.student_no));
+                        const existing = batchGroups.filter((g) => submittedNoSet.has(g.student_no.trim().toLowerCase()));
                         if (existing.length > 0) {
                           setConflictModal({
                             kind: 'batch',
@@ -840,14 +861,26 @@ export function UploadPage({
           setRosterError('');
         }}
         onOk={async () => {
-          const parsed = parseRosterText(rosterDraft, {
-            grade: rosterDefaultGrade,
-            class_name: rosterDefaultClass,
-          });
-          if (parsed.length === 0) {
+          const defGrade = rosterDefaultGrade.trim();
+          const defClass = rosterDefaultClass.trim();
+          const rawParsed = parseRosterText(rosterDraft);
+          if (rawParsed.length === 0) {
             setRosterError('请至少填写一行「学号,姓名」');
             return;
           }
+          // 仅对本次新增行补齐默认年级/班级，不覆写原本已存在且未分类的学生；同时保留既有备注 note。
+          const existingNos = new Set(detail.roster_json.map((r) => r.student_no.trim().toLowerCase()));
+          const withDefaults = rawParsed.map((entry) => {
+            if (existingNos.has(entry.student_no.trim().toLowerCase())) {
+              return entry;
+            }
+            return {
+              ...entry,
+              grade: entry.grade || defGrade || undefined,
+              class_name: entry.class_name || defClass || undefined,
+            };
+          });
+          const parsed = preserveRosterNotes(withDefaults, detail.roster_json);
           const ok = await onSaveRoster(parsed);
           if (ok) {
             setRosterModalOpen(false);

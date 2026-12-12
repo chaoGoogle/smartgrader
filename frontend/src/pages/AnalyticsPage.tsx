@@ -39,9 +39,12 @@ export function AnalyticsPage({
   useEffect(() => {
     setStatsScope(analytics?.stats_scope ?? 'all');
     setScopedStats(null);
+  }, [analytics]);
+
+  useEffect(() => {
     setSelectedGrade('all');
     setSelectedClass('all');
-  }, [analytics]);
+  }, [detail?.id]);
 
   const rosterMap = useMemo(
     () => buildRosterMap(detail?.roster_json ?? []),
@@ -55,6 +58,15 @@ export function AnalyticsPage({
     if (selectedGrade === 'all') return gradeClassTree.allClasses;
     return gradeClassTree.classesByGrade[selectedGrade] ?? [];
   }, [gradeClassTree, selectedGrade]);
+
+  useEffect(() => {
+    if (selectedGrade !== 'all' && !gradeClassTree.grades.includes(selectedGrade)) {
+      setSelectedGrade('all');
+      setSelectedClass('all');
+    } else if (selectedClass !== 'all' && !availableClasses.includes(selectedClass)) {
+      setSelectedClass('all');
+    }
+  }, [gradeClassTree.grades, availableClasses, selectedGrade, selectedClass]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -176,7 +188,7 @@ export function AnalyticsPage({
     [effectiveTotalScore, gradeClassTree.hasClassification, rosterMap],
   );
 
-  // 按年级 / 班级聚合对比统计
+  // 按年级 / 班级聚合对比统计（与 statsScope 统计口径保持一致）
   const classComparisonRows = useMemo(() => {
     if (!gradeClassTree.hasClassification) return [];
     const rows = analytics?.student_rows ?? [];
@@ -201,7 +213,7 @@ export function AnalyticsPage({
           b.scoreSum += r.final_total;
           b.scoreCnt += 1;
         }
-      } else if (r.review_status === 'ai_draft') {
+      } else if (statsScope !== 'confirmed' && r.review_status === 'ai_draft') {
         b.scoreSum += r.ai_draft_total;
         b.scoreCnt += 1;
       }
@@ -211,7 +223,31 @@ export function AnalyticsPage({
         a.grade.localeCompare(b.grade, 'zh-CN', { numeric: true }) ||
         a.className.localeCompare(b.className, 'zh-CN', { numeric: true }),
     );
-  }, [analytics?.student_rows, gradeClassTree.hasClassification, rosterMap]);
+  }, [analytics?.student_rows, gradeClassTree.hasClassification, rosterMap, statsScope]);
+
+  const classComparisonColumns = useMemo<
+    ColumnsType<{ key: string; grade: string; className: string; submitted: number; confirmed: number; scoreSum: number; scoreCnt: number }>
+  >(
+    () => [
+      { title: '年级', dataIndex: 'grade', key: 'grade' },
+      { title: '班级', dataIndex: 'className', key: 'className', render: (v: string) => <span className="font-medium text-slate-900">{v}</span> },
+      { title: '已提交', dataIndex: 'submitted', key: 'submitted', render: (v: number) => `${v} 份` },
+      { title: '已终审', dataIndex: 'confirmed', key: 'confirmed', render: (v: number) => `${v} 份` },
+      {
+        title: statsScope === 'confirmed' ? '班级均分（仅已终审）' : '班级均分',
+        key: 'avg',
+        render: (_v, row) =>
+          row.scoreCnt > 0 ? (
+            <span className="font-semibold text-indigo-700">
+              {(row.scoreSum / row.scoreCnt).toFixed(1)} / {effectiveTotalScore}
+            </span>
+          ) : (
+            <span className="text-slate-400">--</span>
+          ),
+      },
+    ],
+    [effectiveTotalScore, statsScope],
+  );
 
   const filteredStudentRows = useMemo(() => {
     const rows = analytics?.student_rows ?? [];
@@ -220,17 +256,22 @@ export function AnalyticsPage({
       if (studentStatusFilter !== 'all' && row.review_status !== studentStatusFilter) {
         return false;
       }
+      const entry = rosterMap.get(row.student_no.trim().toLowerCase());
       if (selectedGrade !== 'all' || selectedClass !== 'all') {
-        const entry = rosterMap.get(row.student_no.trim().toLowerCase());
         if (selectedGrade !== 'all' && (entry?.grade ?? '').trim() !== selectedGrade) return false;
         if (selectedClass !== 'all' && (entry?.class_name ?? '').trim() !== selectedClass) return false;
       }
-      if (
-        kw &&
-        !row.student_no.toLowerCase().includes(kw) &&
-        !row.student_name.toLowerCase().includes(kw)
-      ) {
-        return false;
+      if (kw) {
+        const gradeStr = (entry?.grade ?? '').toLowerCase();
+        const classStr = (entry?.class_name ?? '').toLowerCase();
+        if (
+          !row.student_no.toLowerCase().includes(kw) &&
+          !row.student_name.toLowerCase().includes(kw) &&
+          !gradeStr.includes(kw) &&
+          !classStr.includes(kw)
+        ) {
+          return false;
+        }
       }
       return true;
     });
@@ -458,24 +499,7 @@ export function AnalyticsPage({
             size="small"
             pagination={false}
             dataSource={classComparisonRows}
-            columns={[
-              { title: '年级', dataIndex: 'grade', key: 'grade' },
-              { title: '班级', dataIndex: 'className', key: 'className', render: (v: string) => <span className="font-medium text-slate-900">{v}</span> },
-              { title: '已提交', dataIndex: 'submitted', key: 'submitted', render: (v: number) => `${v} 份` },
-              { title: '已终审', dataIndex: 'confirmed', key: 'confirmed', render: (v: number) => `${v} 份` },
-              {
-                title: '班级均分',
-                key: 'avg',
-                render: (_v, row) =>
-                  row.scoreCnt > 0 ? (
-                    <span className="font-semibold text-indigo-700">
-                      {(row.scoreSum / row.scoreCnt).toFixed(1)} / {effectiveTotalScore}
-                    </span>
-                  ) : (
-                    <span className="text-slate-400">--</span>
-                  ),
-              },
-            ]}
+            columns={classComparisonColumns}
           />
         </Card>
       )}

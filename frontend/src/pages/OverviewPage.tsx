@@ -4,7 +4,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { AssignmentSummary, RosterEntry } from '../api/client';
 import { GlassButton, GlassCard } from '../components/liquid-glass';
 import { PageId } from '../types';
-import { buildGradeClassTree, formatRosterText, parseRosterText } from '../utils/roster';
+import { buildGradeClassTree, formatRosterText, parseRosterText, preserveRosterNotes } from '../utils/roster';
 
 /** 常见课程与满分预设：本课程「计算机组成与结构」置顶为默认，特殊情况再手动输入。 */
 const DEFAULT_COURSE = '计算机组成与结构';
@@ -151,7 +151,11 @@ export function OverviewPage({
       return;
     }
     setFormError('');
-    const roster = parseRosterText(rosterText);
+    const existingRoster =
+      editingId !== null
+        ? (assignments.find((a) => a.id === editingId)?.roster_json ?? [])
+        : [];
+    const roster = preserveRosterNotes(parseRosterText(rosterText), existingRoster);
     const payload = {
       title: cleanedTitle,
       course_name: cleanedCourse,
@@ -381,13 +385,13 @@ export function OverviewPage({
             </Form.Item>
           )}
           <Form.Item
-            label="学生名单（选填导入，每行：学号,姓名）"
+            label="学生名单（选填导入，每行：学号,姓名[,年级,班级]）"
           >
             <Input.TextArea
               rows={4}
               value={rosterText}
               onChange={(e) => setRosterText(e.target.value)}
-              placeholder={"202601,张小明\n202602,王雨桐"}
+              placeholder={"202601,张小明,2024级,计科1班\n202602,王雨桐,2024级,计科2班"}
             />
           </Form.Item>
           {formError && <p className="text-sm text-rose-600">{formError}</p>}

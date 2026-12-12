@@ -51,9 +51,28 @@ export function parseRosterText(
     const entry: RosterEntry = { student_no: no, student_name: name || no };
     if (grade) entry.grade = grade;
     if (className) entry.class_name = className;
-    map.set(no, entry);
+    map.set(lowerNo, entry);
   }
   return [...map.values()];
+}
+
+/** 合并保留既有花名册中的 note 备注，避免文本编辑/重保存时静默丢失。 */
+export function preserveRosterNotes(
+  entries: RosterEntry[],
+  existing: ReadonlyArray<RosterEntry>,
+): RosterEntry[] {
+  const noteByNo = new Map<string, string>();
+  for (const r of existing) {
+    const key = r.student_no.trim().toLowerCase();
+    const note = (r.note ?? '').trim();
+    if (key && note) noteByNo.set(key, note);
+  }
+  if (noteByNo.size === 0) return entries;
+  return entries.map((e) => {
+    if (e.note && e.note.trim()) return e;
+    const prev = noteByNo.get(e.student_no.trim().toLowerCase());
+    return prev ? { ...e, note: prev } : e;
+  });
 }
 
 /** 将学生名单格式化为多行文本（有年级或班级时输出 4 列「学号,姓名,年级,班级」，否则 2 列）。 */

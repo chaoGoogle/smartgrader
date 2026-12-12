@@ -151,7 +151,8 @@ func extractRosterRows(rows [][]string) []model.RosterEntry {
 	for i := start; i < len(rows); i++ {
 		row := rows[i]
 		no := normalizeStudentNo(cellAt(row, noCol))
-		if no == "" || seen[no] {
+		normKey := strings.ToLower(no)
+		if no == "" || seen[normKey] {
 			continue
 		}
 		name := strings.TrimSpace(cellAt(row, nameCol))
@@ -174,7 +175,7 @@ func extractRosterRows(rows [][]string) []model.RosterEntry {
 				className = c2
 			}
 		}
-		seen[no] = true
+		seen[normKey] = true
 		out = append(out, model.RosterEntry{
 			StudentNo:   no,
 			StudentName: name,

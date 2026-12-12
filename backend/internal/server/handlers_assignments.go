@@ -760,6 +760,28 @@ func (s *Server) handleDeleteQuestion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 收集关联参考图资产 ID 与裁切图路径，删除题目后回收孤儿磁盘文件
+	var candidateAssetIDs []int64
+	var candidateCropPaths []string
+	var refAssetID sql.NullInt64
+	if err := s.db.QueryRow(`SELECT reference_image_id FROM assignment_questions WHERE id = ?`, questionID).Scan(&refAssetID); err == nil && refAssetID.Valid && refAssetID.Int64 > 0 {
+		candidateAssetIDs = append(candidateAssetIDs, refAssetID.Int64)
+	}
+	if cRows, cErr := s.db.Query(
+		`SELECT cropped_diagram_path
+		   FROM submission_question_grades
+		  WHERE question_id = ? AND cropped_diagram_path IS NOT NULL AND cropped_diagram_path != ''`,
+		questionID,
+	); cErr == nil {
+		for cRows.Next() {
+			var cp string
+			if cRows.Scan(&cp) == nil && cp != "" {
+				candidateCropPaths = append(candidateCropPaths, cp)
+			}
+		}
+		_ = cRows.Close()
+	}
+
 	tx, err := s.db.BeginTx(r.Context(), nil)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "开启事务失败")
@@ -862,6 +884,9 @@ func (s *Server) handleDeleteQuestion(w http.ResponseWriter, r *http.Request) {
 	if err := tx.Commit(); err != nil {
 		writeError(w, http.StatusInternalServerError, "提交删除事务失败")
 		return
+	}
+	if len(candidateAssetIDs) > 0 || len(candidateCropPaths) > 0 {
+		service.CleanupOrphanImages(s.db, s.storageDir, candidateAssetIDs, candidateCropPaths)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

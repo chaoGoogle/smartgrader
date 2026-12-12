@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 
@@ -128,6 +129,10 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.LLMTimeoutSeconds != nil {
 		t := *req.LLMTimeoutSeconds
+		if math.IsNaN(t) || math.IsInf(t, 0) {
+			writeError(w, http.StatusBadRequest, "大模型超时时间必须为有效数值")
+			return
+		}
 		if t < 10 {
 			t = 10
 		} else if t > 600 {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 
 	"github.com/xuri/excelize/v2"
@@ -165,7 +166,16 @@ func ExportAssignmentExcel(conn *sql.DB, assignmentID int64, official bool) ([]b
 			setSummaryCell(security.SanitizeExcelCell(entry.ClassName))
 		}
 
+		isUngraded := sub.ReviewStatus == model.StatusPendingOCR || sub.ReviewStatus == model.StatusOCRFailed
+		ungradedLabel := "待批改"
+		if sub.ReviewStatus == model.StatusOCRFailed {
+			ungradedLabel = "OCR失败"
+		}
 		for _, q := range questions {
+			if isUngraded {
+				setSummaryCell(ungradedLabel)
+				continue
+			}
 			g, ok := subGrades[q.ID]
 			if !ok {
 				setSummaryCell(0.0)
@@ -303,6 +313,98 @@ func ExportAssignmentExcel(conn *sql.DB, assignmentID int64, official bool) ([]b
 		for cIdx, v := range rowVals {
 			cell, _ := excelize.CoordinatesToCellName(cIdx+1, rowNum)
 			_ = f.SetCellValue(detailSheet, cell, v)
+		}
+	}
+
+	// 若存在年级 / 班级分类，追加「年级班级对比」Sheet 汇总各班提交、终审与均分
+	if hasGradeOrClass {
+		type classStat struct {
+			grade      string
+			className  string
+			rosterCnt  int
+			submitted  int
+			confirmed  int
+			scoreSum   float64
+			scoreCnt   int
+		}
+		buckets := make(map[string]*classStat)
+		getBucket := func(grade, className string) *classStat {
+			g := strings.TrimSpace(grade)
+			if g == "" {
+				g = "未分年级"
+			}
+			c := strings.TrimSpace(className)
+			if c == "" {
+				c = "未分班"
+			}
+			key := g + "\x00" + c
+			b, ok := buckets[key]
+			if !ok {
+				b = &classStat{grade: g, className: c}
+				buckets[key] = b
+			}
+			return b
+		}
+		for _, r := range roster {
+			if strings.TrimSpace(r.StudentNo) == "" {
+				continue
+			}
+			getBucket(r.Grade, r.ClassName).rosterCnt++
+		}
+		for _, sub := range subs {
+			entry := rosterByNo[strings.ToLower(strings.TrimSpace(sub.StudentNo))]
+			b := getBucket(entry.Grade, entry.ClassName)
+			b.submitted++
+			if sub.ReviewStatus == model.StatusTeacherConfirmed {
+				b.confirmed++
+				if sub.FinalTotal != nil {
+					b.scoreSum += *sub.FinalTotal
+					b.scoreCnt++
+				}
+			} else if !official && sub.ReviewStatus == model.StatusAIDraft {
+				b.scoreSum += sub.AIDraftTotal
+				b.scoreCnt++
+			}
+		}
+		if len(buckets) > 0 {
+			const compareSheet = "年级班级对比"
+			if _, err := f.NewSheet(compareSheet); err == nil {
+				compareHeaders := []string{"年级", "班级", "名单人数", "已提交", "已终审", "班级均分"}
+				for colIdx, h := range compareHeaders {
+					cell, _ := excelize.CoordinatesToCellName(colIdx+1, 1)
+					_ = f.SetCellValue(compareSheet, cell, security.SanitizeExcelCell(h))
+					_ = f.SetCellStyle(compareSheet, cell, cell, headerStyle)
+				}
+				rows := make([]*classStat, 0, len(buckets))
+				for _, b := range buckets {
+					rows = append(rows, b)
+				}
+				sort.Slice(rows, func(i, j int) bool {
+					if rows[i].grade != rows[j].grade {
+						return rows[i].grade < rows[j].grade
+					}
+					return rows[i].className < rows[j].className
+				})
+				for idx, b := range rows {
+					rowNum := 2 + idx
+					var avgVal any = "--"
+					if b.scoreCnt > 0 {
+						avgVal = math.Round((b.scoreSum/float64(b.scoreCnt))*10) / 10
+					}
+					vals := []any{
+						security.SanitizeExcelCell(b.grade),
+						security.SanitizeExcelCell(b.className),
+						b.rosterCnt,
+						b.submitted,
+						b.confirmed,
+						avgVal,
+					}
+					for cIdx, v := range vals {
+						cell, _ := excelize.CoordinatesToCellName(cIdx+1, rowNum)
+						_ = f.SetCellValue(compareSheet, cell, v)
+					}
+				}
+			}
 		}
 	}
 
