@@ -1095,10 +1095,14 @@ func (s *Server) handleRegradeGrade(w http.ResponseWriter, r *http.Request) {
 	}
 	var sub model.Submission
 	err = s.db.QueryRow(
-		`SELECT id, assignment_id, student_no FROM submissions WHERE id = ?`, subID,
-	).Scan(&sub.ID, &sub.AssignmentID, &sub.StudentNo)
+		`SELECT id, assignment_id, student_no, review_status FROM submissions WHERE id = ?`, subID,
+	).Scan(&sub.ID, &sub.AssignmentID, &sub.StudentNo, &sub.ReviewStatus)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "未找到提交记录")
+		return
+	}
+	if sub.ReviewStatus == model.StatusPendingOCR || sub.ReviewStatus == model.StatusOCRFailed {
+		writeError(w, http.StatusConflict, "该答卷尚未完成整份 OCR 初评，请先执行整份 AI 复测后再逐题改判")
 		return
 	}
 	rt := s.loadRuntimeSettings(true)

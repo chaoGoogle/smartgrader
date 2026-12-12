@@ -594,16 +594,15 @@ func IngestImageWithOptions(
 		existing.OCRPath = ocrPath
 		existing.PreviewPath = previewPath
 		existing.ThumbPath = thumbPath
-		if ownerID > 0 && !containsInt64(existing.AllowedOwnerIDs, ownerID) {
-			existing.AllowedOwnerIDs = append(existing.AllowedOwnerIDs, ownerID)
-		}
-		ownersJSON, _ := json.Marshal(existing.AllowedOwnerIDs)
 		_, err := conn.Exec(
-			`UPDATE image_assets SET archive_size_bytes=?, width=?, height=?, archive_path=?, ocr_path=?, preview_path=?, thumb_path=?, allowed_owner_ids_json=? WHERE id=?`,
-			archiveSize, width, height, archivePath, ocrPath, previewPath, thumbPath, string(ownersJSON), existing.ID,
+			`UPDATE image_assets SET archive_size_bytes=?, width=?, height=?, archive_path=?, ocr_path=?, preview_path=?, thumb_path=? WHERE id=?`,
+			archiveSize, width, height, archivePath, ocrPath, previewPath, thumbPath, existing.ID,
 		)
 		if err != nil {
 			return nil, false, fmt.Errorf("更新图片资产记录失败：%w", err)
+		}
+		if err := grantImageAssetOwner(conn, existing, ownerID); err != nil {
+			return nil, false, fmt.Errorf("更新图片资产归属失败：%w", err)
 		}
 		return existing, false, nil
 	}
@@ -635,7 +634,9 @@ func IngestImageWithOptions(
 		// Handle race condition where another goroutine inserted the same sha256 concurrently.
 		if raced, rErr := findImageAssetBySHA256(conn, sha); rErr == nil && raced != nil {
 			if ownerID > 0 {
-				_ = grantImageAssetOwner(conn, raced, ownerID)
+				if gErr := grantImageAssetOwner(conn, raced, ownerID); gErr != nil {
+					return nil, false, fmt.Errorf("并发更新图片资产归属失败：%w", gErr)
+				}
 			}
 			return raced, true, nil
 		}
@@ -706,14 +707,37 @@ func scanImageAsset(row *sql.Row) (*model.ImageAsset, error) {
 	return &a, nil
 }
 
+// grantImageAssetOwner 使用乐观锁 CAS 重试追加归属教师 ID，防止并发上传同一张图时后写覆盖先写。
 func grantImageAssetOwner(conn *sql.DB, asset *model.ImageAsset, ownerID int64) error {
-	if ownerID <= 0 || containsInt64(asset.AllowedOwnerIDs, ownerID) {
+	if ownerID <= 0 {
 		return nil
 	}
-	asset.AllowedOwnerIDs = append(asset.AllowedOwnerIDs, ownerID)
-	raw, _ := json.Marshal(asset.AllowedOwnerIDs)
-	_, err := conn.Exec(`UPDATE image_assets SET allowed_owner_ids_json = ? WHERE id = ?`, string(raw), asset.ID)
-	return err
+	for attempt := 0; attempt < 8; attempt++ {
+		var currentRaw string
+		if err := conn.QueryRow(`SELECT allowed_owner_ids_json FROM image_assets WHERE id = ?`, asset.ID).Scan(&currentRaw); err != nil {
+			return err
+		}
+		var owners []int64
+		_ = json.Unmarshal([]byte(currentRaw), &owners)
+		if containsInt64(owners, ownerID) {
+			asset.AllowedOwnerIDs = owners
+			return nil
+		}
+		owners = append(owners, ownerID)
+		nextRaw, _ := json.Marshal(owners)
+		res, err := conn.Exec(
+			`UPDATE image_assets SET allowed_owner_ids_json = ? WHERE id = ? AND allowed_owner_ids_json = ?`,
+			string(nextRaw), asset.ID, currentRaw,
+		)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			asset.AllowedOwnerIDs = owners
+			return nil
+		}
+	}
+	return fmt.Errorf("并发更新图片资产归属失败：asset_id=%d", asset.ID)
 }
 
 func containsInt64(list []int64, target int64) bool {
@@ -788,28 +812,42 @@ func cropDiagramROIWithDims(archivePath string, bbox []float64, sourceWidth, sou
 		if by1 > by2 {
 			by1, by2 = by2, by1
 		}
-		sx, sy := 1.0, 1.0
-		if sourceWidth > 0 {
-			sx = float64(aw) / float64(sourceWidth)
-		}
-		if sourceHeight > 0 {
-			sy = float64(ah) / float64(sourceHeight)
-		}
-		if sourceWidth <= 0 && sourceHeight <= 0 {
-			maxCoord := math.Max(math.Max(bx1, by1), math.Max(bx2, by2))
-			if maxCoord > 0 && maxCoord <= 1.001 {
-				sx = float64(aw)
-				sy = float64(ah)
-			} else if maxCoord > 1.001 && maxCoord <= 1000.0 && (aw > 1000 || ah > 1000) {
-				sx = float64(aw) / 1000.0
-				sy = float64(ah) / 1000.0
+		if bx2 <= bx1 || by2 <= by1 {
+			validBBox = false
+		} else {
+			sx, sy := 1.0, 1.0
+			if sourceWidth > 0 {
+				sx = float64(aw) / float64(sourceWidth)
+			}
+			if sourceHeight > 0 {
+				sy = float64(ah) / float64(sourceHeight)
+			}
+			if sourceWidth <= 0 && sourceHeight <= 0 {
+				maxCoord := math.Max(math.Max(bx1, by1), math.Max(bx2, by2))
+				if maxCoord > 0 && maxCoord <= 1.001 {
+					sx = float64(aw)
+					sy = float64(ah)
+				} else if maxCoord > 1.001 && maxCoord <= 1000.0 && (aw > 1000 || ah > 1000) {
+					sx = float64(aw) / 1000.0
+					sy = float64(ah) / 1000.0
+				}
+			}
+			rx1 := int(math.Round(bx1 * sx))
+			ry1 := int(math.Round(by1 * sy))
+			rx2 := int(math.Round(bx2 * sx))
+			ry2 := int(math.Round(by2 * sy))
+			// 必须在叠加 padding 之前确认映射后 BBox 为正面积，避免 [0,0,0,0] 等退化框被 padding 变成 16x16 角落白块。
+			if rx2 <= rx1 || ry2 <= ry1 {
+				validBBox = false
+			} else {
+				x1 = rx1 - padding
+				y1 = ry1 - padding
+				x2 = rx2 + padding
+				y2 = ry2 + padding
 			}
 		}
-		x1 = int(math.Round(bx1*sx)) - padding
-		y1 = int(math.Round(by1*sy)) - padding
-		x2 = int(math.Round(bx2*sx)) + padding
-		y2 = int(math.Round(by2*sy)) + padding
-	} else {
+	}
+	if !validBBox {
 		// Fallback: center-lower region where L3 circuit drawings typically appear.
 		x1 = int(math.Round(float64(aw) * 0.05))
 		y1 = int(math.Round(float64(ah) * 0.45))

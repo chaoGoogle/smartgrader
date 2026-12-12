@@ -1252,12 +1252,24 @@ func GradeAssignmentWithLockHeld(
 			SetGradeCurrent(assignmentID, sub.StudentName, "OCR 转写中")
 			pages, callErr := ocrSubmissionPages(ctx, conn, storageDir, ocrClient, subAssets[sub.ID], sub.StudentNo, true)
 			if callErr != nil {
+				if ctx.Err() != nil {
+					if firstErr == nil {
+						firstErr = ctx.Err()
+					}
+					break
+				}
 				_ = markSubmissionOCRFailed(ctx, conn, sub, questions, callErr.Error())
 				if firstErr == nil {
 					firstErr = callErr
 				}
 				AdvanceGradeProgress(assignmentID, true)
 				continue
+			}
+			if ctx.Err() != nil {
+				if firstErr == nil {
+					firstErr = ctx.Err()
+				}
+				break
 			}
 			SetGradeCurrent(assignmentID, sub.StudentName, "AI 判分中")
 			if err := persistSubmissionGradesMultiPage(ctx, conn, sub, questions, pages, llmClient, storageDir); err != nil {
@@ -1314,6 +1326,14 @@ func GradeAssignmentWithLockHeld(
 				SetGradeCurrent(assignmentID, s.StudentName, "OCR 转写中")
 				pages, callErr := ocrSubmissionPages(ctx, conn, storageDir, ocrClient, assets, s.StudentNo, true)
 				if callErr != nil {
+					if ctx.Err() != nil {
+						mu.Lock()
+						if firstErr == nil {
+							firstErr = ctx.Err()
+						}
+						mu.Unlock()
+						return
+					}
 					_ = markSubmissionOCRFailed(ctx, conn, s, questions, callErr.Error())
 					mu.Lock()
 					if firstErr == nil {
@@ -1345,6 +1365,9 @@ func GradeAssignmentWithLockHeld(
 		wg.Wait()
 	}
 
+	if err := ctx.Err(); err != nil {
+		return graded, err
+	}
 	if graded == 0 && firstErr != nil {
 		return 0, firstErr
 	}
@@ -1474,6 +1497,9 @@ func ocrSubmissionPages(
 	successCount := 0
 	var lastErr error
 	for i, asset := range assets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		pages[i] = ocrPageResult{PageIndex: i, Asset: asset}
 		if asset == nil || asset.OCRPath == "" {
 			lastErr = fmt.Errorf("第 %d 页图片资产缺失", i+1)
@@ -1499,6 +1525,9 @@ func ocrSubmissionPages(
 			continue
 		}
 		resp, err := client.ParseImageFile(ctx, ocrAbs, studentNo)
+		if err != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err == nil && resp != nil && len(resp.Pages) > 0 {
 			SaveCachedOCR(conn, asset.ID, modelKey, promptHash, resp)
 			blocks, w, h, fullText, logID := extractPageTextAndBlocks(resp)
@@ -1946,7 +1975,7 @@ func persistSubmissionGradesMultiPage(
 	preserved := make(map[int64]preservedGradeEdit)
 	if sub.ReviewStatus != model.StatusTeacherConfirmed {
 		if oldRows, qErr := conn.Query(
-			`SELECT question_id, teacher_adjusted, final_score, question_page_index, checklist_state_json
+			`SELECT question_id, teacher_adjusted, final_score, question_page_index, checklist_state_json, verifier_diff_json
 			   FROM submission_question_grades WHERE submission_id = ?`,
 			sub.ID,
 		); qErr == nil {
@@ -1955,8 +1984,8 @@ func persistSubmissionGradesMultiPage(
 				var ta int
 				var fs sql.NullFloat64
 				var mpi sql.NullInt64
-				var chk string
-				if oldRows.Scan(&qid, &ta, &fs, &mpi, &chk) == nil {
+				var chk, diffRaw string
+				if oldRows.Scan(&qid, &ta, &fs, &mpi, &chk, &diffRaw) == nil {
 					pe := preservedGradeEdit{
 						teacherAdjusted: ta != 0,
 						checklistJSON:   chk,
@@ -1965,9 +1994,16 @@ func persistSubmissionGradesMultiPage(
 						v := fs.Float64
 						pe.finalScore = &v
 					}
+					// 仅当存在显式手动改判标记 regraded_page 时，才将 question_page_index 视为教师手动绑定页，
+					// 避免初评自动分配页码在追加新页或整卷重评时锁死旧页。
 					if mpi.Valid {
-						v := int(mpi.Int64)
-						pe.manualPageIdx = &v
+						var oldDiff map[string]any
+						if json.Unmarshal([]byte(diffRaw), &oldDiff) == nil {
+							if _, isManual := oldDiff["regraded_page"]; isManual {
+								v := int(mpi.Int64)
+								pe.manualPageIdx = &v
+							}
+						}
 					}
 					if pe.teacherAdjusted || pe.manualPageIdx != nil {
 						preserved[qid] = pe
@@ -2186,6 +2222,9 @@ func persistSubmissionGradesMultiPage(
 		}
 		if len(failedPageNums) > 0 {
 			diffMap["partial_ocr_failed_pages"] = failedPageNums
+		}
+		if pe, ok := preserved[pg.questionID]; ok && pe.manualPageIdx != nil {
+			diffMap["regraded_page"] = *pe.manualPageIdx
 		}
 		diffBytes, _ := json.Marshal(diffMap)
 		checklist := pg.outcome.ChecklistState

@@ -107,8 +107,8 @@ func splitQuestionTexts(
 
 	if len(questions) == 1 {
 		var bbox []float64
-		if len(blocks) > 0 {
-			bbox = blocks[0].BlockBBox
+		for _, blk := range blocks {
+			bbox = unionBBox(bbox, blk.BlockBBox)
 		}
 		return []questionTextSlice{{Text: fullText, BBox: bbox, Matched: true}}
 	}
@@ -170,10 +170,11 @@ func splitQuestionTexts(
 				claimedBlocks[blockIdx] = true
 			}
 			secBody := strings.TrimSpace(fullText[h.end:sectionEnd])
-			// 按精确字符区间重叠标记本段覆盖的续块，避免多题均含「解：/答：」短块时错误抢占。
+			// 按精确字符区间重叠标记本段覆盖的续块，并合并整题区域 BBox，避免 L3 裁图只裁到题号条。
 			for bi, sp := range blockSpans {
 				if sp.valid && sp.start < sectionEnd && sp.end > h.start {
 					claimedBlocks[bi] = true
+					bbox = unionBBox(bbox, blocks[bi].BlockBBox)
 				}
 			}
 			out[h.qIdx] = questionTextSlice{
@@ -214,6 +215,21 @@ func splitQuestionTexts(
 	return out
 }
 
+func unionBBox(a, b []float64) []float64 {
+	if len(b) != 4 {
+		return a
+	}
+	if len(a) != 4 {
+		return []float64{b[0], b[1], b[2], b[3]}
+	}
+	return []float64{
+		min(a[0], b[0]),
+		min(a[1], b[1]),
+		max(a[2], b[2]),
+		max(a[3], b[3]),
+	}
+}
+
 func splitNonEmptyParagraphs(text string) []string {
 	raw := reBlankLineSplit.Split(strings.TrimSpace(text), -1)
 	out := make([]string, 0, len(raw))
@@ -247,10 +263,29 @@ func findStrongQuestionMarker(text, questionNo string) (int, int, bool) {
 		if loc := reZhSub.FindStringIndex(text); loc != nil {
 			return loc[0], loc[1], true
 		}
-		// 2. 「Q3.1」 / 「【3.1】」
-		reQSub := regexp.MustCompile(`(?im)^` + mdLinePrefixPattern + `(?:Q\s*` + subPat + `|【\s*` + subPat + `\s*】)(?:\*{1,2}|_{1,2})?(?:\s*[：:、.．)）])?`)
-		if loc := reQSub.FindStringIndex(text); loc != nil {
+		// 2. 「【3.1】」（右括号天然定界，不与后续数字冲突）
+		reBracketSub := regexp.MustCompile(`(?m)^` + mdLinePrefixPattern + `【\s*` + subPat + `\s*】(?:\*{1,2}|_{1,2})?(?:\s*[：:、.．)）])?(?:\*{1,2}|_{1,2})?`)
+		if loc := reBracketSub.FindStringIndex(text); loc != nil {
 			return loc[0], loc[1], true
+		}
+		// 3. 「Q3.1」（必须排除 Q3.10 / Q3.1.2 / Q3.1-2 / Q3.1．2 等更长题号前缀）
+		reQSub := regexp.MustCompile(`(?im)^` + mdLinePrefixPattern + `Q\s*` + subPat)
+		for _, loc := range reQSub.FindAllStringIndex(text, -1) {
+			end := loc[1]
+			if end < len(text) && ((text[end] >= '0' && text[end] <= '9') || text[end] == '.' || text[end] == '-') {
+				continue
+			}
+			if strings.HasPrefix(text[end:], "．") {
+				afterFullDot := end + len("．")
+				if afterFullDot < len(text) && text[afterFullDot] >= '0' && text[afterFullDot] <= '9' {
+					continue
+				}
+			}
+			rest := text[end:]
+			if m := regexp.MustCompile(`^(?:\*{1,2}|_{1,2})?(?:\s*[：:、.．)）])?(?:\*{1,2}|_{1,2})?`).FindStringIndex(rest); m != nil {
+				end += m[1]
+			}
+			return loc[0], end, true
 		}
 		return 0, 0, false
 	}
