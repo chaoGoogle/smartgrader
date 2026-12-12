@@ -190,7 +190,11 @@ func ExportAssignmentExcel(conn *sql.DB, assignmentID int64, official bool) ([]b
 			qCnt[q.ID]++
 		}
 
-		setSummaryCell(math.Round(sub.AIDraftTotal*10) / 10)
+		if isUngraded {
+			setSummaryCell(ungradedLabel)
+		} else {
+			setSummaryCell(math.Round(sub.AIDraftTotal*10) / 10)
+		}
 		if sub.FinalTotal != nil {
 			setSummaryCell(math.Round(*sub.FinalTotal*10) / 10)
 		} else {

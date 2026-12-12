@@ -377,6 +377,10 @@ func shouldIgnoreWeakMarker(fullText string, pos int, strongHits []markerHit) bo
 	if ownerIdx < 0 {
 		return false
 	}
+	// 防御重叠锚点导致 pos < strongHits[ownerIdx].end 触发切片越界 panic
+	if pos < strongHits[ownerIdx].end {
+		return true
+	}
 	// 若强锚点正文在 pos 之前已出现 "1. ..." 子列表起始项，则 pos 属于该题内部子列表；
 	// 否则允许同一页中混用「第1题 / （二） / (4)」风格。
 	segBetween := fullText[strongHits[ownerIdx].end:pos]

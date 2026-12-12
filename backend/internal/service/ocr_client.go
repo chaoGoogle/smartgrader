@@ -36,9 +36,18 @@ var (
 	reThinkBlock    = regexp.MustCompile(`(?is)<think>.*?</think>`)
 )
 
-func getCachedModelProbe(modelsURL string) (string, bool) {
+func modelProbeCacheKey(modelsURL, apiToken string) string {
+	token := strings.TrimSpace(apiToken)
+	if token == "" {
+		return modelsURL
+	}
+	sum := sha256.Sum256([]byte(token))
+	return modelsURL + "|" + hex.EncodeToString(sum[:8])
+}
+
+func getCachedModelProbe(cacheKey string) (string, bool) {
 	modelProbeMu.RLock()
-	entry, ok := modelProbeCache[modelsURL]
+	entry, ok := modelProbeCache[cacheKey]
 	modelProbeMu.RUnlock()
 	if !ok || time.Now().After(entry.expiresAt) {
 		return "", false
@@ -46,14 +55,22 @@ func getCachedModelProbe(modelsURL string) (string, bool) {
 	return entry.modelID, true
 }
 
-func setCachedModelProbe(modelsURL, modelID string) {
+func setCachedModelProbe(cacheKey, modelID string) {
 	if strings.TrimSpace(modelID) == "" {
 		return
 	}
+	now := time.Now()
 	modelProbeMu.Lock()
-	modelProbeCache[modelsURL] = modelProbeCacheEntry{
+	if len(modelProbeCache) >= 64 {
+		for k, entry := range modelProbeCache {
+			if now.After(entry.expiresAt) {
+				delete(modelProbeCache, k)
+			}
+		}
+	}
+	modelProbeCache[cacheKey] = modelProbeCacheEntry{
 		modelID:   modelID,
-		expiresAt: time.Now().Add(modelProbeCacheTTL),
+		expiresAt: now.Add(modelProbeCacheTTL),
 	}
 	modelProbeMu.Unlock()
 }
@@ -279,7 +296,8 @@ func (c *OCRClient) resolveModelName(ctx context.Context) string {
 		return m
 	}
 	modelsURL := c.Config.ModelsURL()
-	if cached, ok := getCachedModelProbe(modelsURL); ok {
+	cacheKey := modelProbeCacheKey(modelsURL, c.Config.APIToken)
+	if cached, ok := getCachedModelProbe(cacheKey); ok {
 		return cached
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -307,7 +325,7 @@ func (c *OCRClient) resolveModelName(ctx context.Context) string {
 	}
 	if json.Unmarshal(body, &mResp) == nil && len(mResp.Data) > 0 && strings.TrimSpace(mResp.Data[0].ID) != "" {
 		picked := strings.TrimSpace(mResp.Data[0].ID)
-		setCachedModelProbe(modelsURL, picked)
+		setCachedModelProbe(cacheKey, picked)
 		applog.Info("ocr", fmt.Sprintf("未指定 OCR 模型名，已自动选用本地已加载模型: %s", picked), modelsURL)
 		return picked
 	}

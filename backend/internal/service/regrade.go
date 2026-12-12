@@ -38,9 +38,10 @@ func RegradeGradePageWithOptions(
 	forceOCR bool,
 ) error {
 	var questionID int64
+	var oldCropPath sql.NullString
 	if err := conn.QueryRow(
-		`SELECT question_id FROM submission_question_grades WHERE id = ? AND submission_id = ?`, gradeID, sub.ID,
-	).Scan(&questionID); err != nil {
+		`SELECT question_id, cropped_diagram_path FROM submission_question_grades WHERE id = ? AND submission_id = ?`, gradeID, sub.ID,
+	).Scan(&questionID, &oldCropPath); err != nil {
 		return fmt.Errorf("load grade: %w", err)
 	}
 
@@ -260,6 +261,17 @@ func RegradeGradePageWithOptions(
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit regrade tx: %w", err)
+	}
+	// 事务提交后回收被覆盖的旧裁切图文件（仅当无其他记录引用时删除）
+	newCrop := ""
+	if out.CroppedDiagramPath != nil {
+		newCrop = strings.TrimSpace(*out.CroppedDiagramPath)
+	}
+	if oldCropPath.Valid {
+		oldCrop := strings.TrimSpace(oldCropPath.String)
+		if oldCrop != "" && oldCrop != newCrop {
+			CleanupOrphanImages(conn, storageDir, nil, []string{oldCrop})
+		}
 	}
 	return nil
 }

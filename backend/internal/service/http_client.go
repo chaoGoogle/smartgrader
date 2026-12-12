@@ -23,8 +23,8 @@ func NormalizeOpenAIBaseURL(raw string) string {
 		return ""
 	}
 	for _, suffix := range []string{"/chat/completions", "/models"} {
-		if strings.HasSuffix(base, suffix) {
-			base = strings.TrimRight(strings.TrimSuffix(base, suffix), "/")
+		if len(base) >= len(suffix) && strings.EqualFold(base[len(base)-len(suffix):], suffix) {
+			base = strings.TrimRight(base[:len(base)-len(suffix)], "/")
 		}
 	}
 	parsed, err := url.Parse(base)
@@ -121,6 +121,10 @@ func NewOutboundHTTPClient(timeout time.Duration) *http.Client {
 			}
 			prev := via[len(via)-1]
 			if req.Response != nil && (req.Response.StatusCode == http.StatusTemporaryRedirect || req.Response.StatusCode == http.StatusPermanentRedirect) {
+				// 禁止 HTTPS -> HTTP 协议降级重定向，避免 Authorization / API Key 明文泄露
+				if strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+					return http.ErrUseLastResponse
+				}
 				if strings.EqualFold(req.URL.Host, prev.URL.Host) {
 					return nil
 				}
