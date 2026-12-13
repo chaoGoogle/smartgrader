@@ -256,19 +256,25 @@ func Migrate(conn *sql.DB) error {
 		}
 	}
 
-	// 幂等补列：旧库 assignment_questions 缺 standard_answer（标准答案）
+	// 幂等补列：旧库 assignment_questions 缺 standard_answer（标准答案）与 rubric_flags_json（题型/评阅标记）
 	cols, err := conn.Query(`PRAGMA table_info(assignment_questions)`)
 	if err != nil {
 		return fmt.Errorf("pragma table_info(assignment_questions): %w", err)
 	}
 	hasStandard := false
+	hasRubricFlags := false
 	for cols.Next() {
 		var cid, notnull, pk int
 		var name string
 		var typ string
 		var dflt any
-		if scanErr := cols.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); scanErr == nil && name == "standard_answer" {
-			hasStandard = true
+		if scanErr := cols.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); scanErr == nil {
+			switch name {
+			case "standard_answer":
+				hasStandard = true
+			case "rubric_flags_json":
+				hasRubricFlags = true
+			}
 		}
 	}
 	colsErr := cols.Err()
@@ -278,7 +284,12 @@ func Migrate(conn *sql.DB) error {
 	}
 	if !hasStandard {
 		if _, err := conn.Exec(`ALTER TABLE assignment_questions ADD COLUMN standard_answer TEXT NOT NULL DEFAULT ''`); err != nil {
-			return fmt.Errorf("alter assignment_questions: %w", err)
+			return fmt.Errorf("alter assignment_questions(standard_answer): %w", err)
+		}
+	}
+	if !hasRubricFlags {
+		if _, err := conn.Exec(`ALTER TABLE assignment_questions ADD COLUMN rubric_flags_json TEXT NOT NULL DEFAULT '{}'`); err != nil {
+			return fmt.Errorf("alter assignment_questions(rubric_flags_json): %w", err)
 		}
 	}
 	return nil

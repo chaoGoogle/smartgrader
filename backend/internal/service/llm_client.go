@@ -355,8 +355,19 @@ func (c *LLMClient) RefineL1TextWithCOType(
 		relevant = parseTolerantBool(rawRel)
 	}
 	score := baseScore
-	if rawScore, exists := parsed["score"]; exists && rawScore != nil {
-		s := safeFloat(rawScore, baseScore)
+	rawScore, hasScore := parsed["score"]
+	if relevant {
+		s, validScore := parseStrictScore(rawScore)
+		if !hasScore || !validScore {
+			applog.Warn("llm", "L1 语义精修响应缺少合法 score 字段，已降级保留基准分", "")
+			return llmRefineResult{
+				Score:        baseScore,
+				Feedback:     baseFeedback,
+				Degraded:     true,
+				Relevant:     true,
+				OCRTruncated: ocrTruncated,
+			}
+		}
 		s = math.Round(s*10) / 10
 		if s < 0 {
 			s = 0
@@ -365,8 +376,7 @@ func (c *LLMClient) RefineL1TextWithCOType(
 			s = maxScore
 		}
 		score = s
-	}
-	if !relevant {
+	} else {
 		score = 0
 	}
 
@@ -793,12 +803,27 @@ func (c *LLMClient) SplitQuestionsText(ctx context.Context, questions []model.As
 }
 
 // CacheDirectMapExtract 是 LLM 从手写 OCR 文本中抽取的 Cache 直接映射结构化字段。
+const (
+	extractDefaultMaxOCRRunes = 2000
+	extractL2MaxOCRRunes      = 2500
+)
+
+// detectExtractOCRTruncation 检查传入 Stage-2 提取器的 OCR 文本是否超过截断阈值并记录告警日志。
+func detectExtractOCRTruncation(extractorName, ocrText string, maxRunes int) bool {
+	if utf8.RuneCountInString(ocrText) > maxRunes {
+		applog.Warn("llm", fmt.Sprintf("%s 输入 OCR 文本超过 %d 字已截断", extractorName, maxRunes), "")
+		return true
+	}
+	return false
+}
+
 type CacheDirectMapExtract struct {
 	TagBits       *int
 	IndexBits     *int
 	OffsetBits    *int
 	TagEntryBits  *int
 	TotalCapacity string
+	OCRTruncated  bool
 }
 
 // ExtractCacheDirectMap 使用 LLM 将手写 Cache 直接映射题 OCR 文本抽取为标准结构化字段，
@@ -816,12 +841,13 @@ func (c *LLMClient) ExtractCacheDirectMap(ctx context.Context, q *model.Assignme
 		"offset_bits（字块内地址/块内偏移/Offset位数，整数或null）、tag_entry_bits（每行标记项总位数，取等号右侧最终值，整数或null）、" +
 		"total_capacity（Cache总容量最终值字符串，如 \"148K位\" 或 \"148Kb\"，取等号右侧最终结果，未写留空）。" +
 		`只输出一个 JSON 对象：{"tag_bits": 18, "index_bits": 10, "offset_bits": 4, "tag_entry_bits": 20, "total_capacity": "148K位"}。`
-	userPrompt := fmt.Sprintf("题目：%s\n学生作答 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, 2000))
+	ocrTruncated := detectExtractOCRTruncation("ExtractCacheDirectMap", ocrText, extractDefaultMaxOCRRunes)
+	userPrompt := fmt.Sprintf("题目：%s\n学生作答 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, extractDefaultMaxOCRRunes))
 	parsed, ok := c.chatJSON(ctx, sysPrompt, userPrompt)
 	if !ok {
-		return nil, false
+		return &CacheDirectMapExtract{OCRTruncated: ocrTruncated}, false
 	}
-	ext := &CacheDirectMapExtract{}
+	ext := &CacheDirectMapExtract{OCRTruncated: ocrTruncated}
 	hasAny := false
 	if v, exists := parsed["tag_bits"]; exists && v != nil {
 		n := safeInt(v, -1)
@@ -865,6 +891,7 @@ type L2VerticalExtract struct {
 	FinalProduct  string
 	FinalQuotient string
 	OCRUncertain  bool // 若 LLM 将二进制串输出为 JSON 数值（float64），可能丢失前导/尾随零，置为 true
+	OCRTruncated  bool // 若输入 OCR 文本超过截断阈值，置为 true 供上层持久化到 analysis_profile.ocr_truncated
 }
 
 // ExtractL2VerticalSteps 使用 LLM 将多行手写二进制竖式（原码一位乘 / 补码 Booth 乘 / 恢复余数法除法）
@@ -891,10 +918,11 @@ func (c *LLMClient) ExtractL2VerticalSteps(ctx context.Context, pluginID string,
 	default:
 		return nil, false
 	}
-	userPrompt := fmt.Sprintf("题目：%s\n学生手写竖式 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, 2500))
+	ocrTruncated := detectExtractOCRTruncation("ExtractL2VerticalSteps", ocrText, extractL2MaxOCRRunes)
+	userPrompt := fmt.Sprintf("题目：%s\n学生手写竖式 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, extractL2MaxOCRRunes))
 	parsed, ok := c.chatJSON(ctx, sysPrompt, userPrompt)
 	if !ok {
-		return nil, false
+		return &L2VerticalExtract{OCRTruncated: ocrTruncated}, false
 	}
 	stringifyScalar := func(v any) (string, bool) {
 		switch t := v.(type) {
@@ -917,7 +945,7 @@ func (c *LLMClient) ExtractL2VerticalSteps(ctx context.Context, pluginID string,
 		"operation", "sum_after_add", "shifted_partial_product",
 		"shifted_multiplier_low", "dropped_bit", "multiplier_bit",
 	}
-	ext := &L2VerticalExtract{}
+	ext := &L2VerticalExtract{OCRTruncated: ocrTruncated}
 	if rawSteps, ok := parsed["steps"].([]any); ok {
 		for _, item := range rawSteps {
 			m, ok := item.(map[string]any)
@@ -985,7 +1013,6 @@ func (c *LLMClient) ExtractL2VerticalSteps(ctx context.Context, pluginID string,
 	return ext, hasAny
 }
 
-
 // stringifyExtractedScalar 将 LLM 返回的字符串或标量数值规范化为去空白字符串。
 func stringifyExtractedScalar(v any) (string, bool) {
 	switch t := v.(type) {
@@ -1011,21 +1038,28 @@ func stringifyExtractedScalar(v any) (string, bool) {
 
 // ExtractIEEE754 使用轻量 LLM 从学生手写 OCR 文本中补抽 IEEE 754 浮点数结构化字段（严格白名单清洗）。
 func (c *LLMClient) ExtractIEEE754(ctx context.Context, q *model.AssignmentQuestion, ocrText string) (map[string]any, bool) {
+	out, ok, _ := c.extractIEEE754WithTruncate(ctx, q, ocrText)
+	return out, ok
+}
+
+// extractIEEE754WithTruncate 执行 IEEE 754 补抽并返回第三值 ocrTruncated，供上层标记 analysis_profile.ocr_truncated。
+func (c *LLMClient) extractIEEE754WithTruncate(ctx context.Context, q *model.AssignmentQuestion, ocrText string) (map[string]any, bool, bool) {
 	if c == nil || strings.TrimSpace(ocrText) == "" {
-		return nil, false
+		return nil, false, false
 	}
 	title := ""
 	if q != nil {
 		title = q.Title
 	}
+	ocrTruncated := detectExtractOCRTruncation("ExtractIEEE754", ocrText, extractDefaultMaxOCRRunes)
 	sysPrompt := "你是《计算机组成原理》IEEE 754 浮点数题结构化抽取助手。请如实抽取学生作答中的最终字段（不要替学生纠错或补算，未写出的字段留 null 或空字符串）：" +
 		"student_sign_bit（符号位 0 或 1）、student_exponent_bits（移码阶码二进制串）、student_mantissa_bits（尾数二进制串）、" +
 		"student_hex（十六进制机器码，如 C14C0000）、student_decimal（十进制真值，如 -12.75）。" +
 		`只输出一个 JSON 对象：{"student_sign_bit": "1", "student_exponent_bits": "10000010", "student_mantissa_bits": "10011000000000000000000", "student_hex": "C14C0000", "student_decimal": "-12.75"}。`
-	userPrompt := fmt.Sprintf("题目：%s\n学生作答 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, 2000))
+	userPrompt := fmt.Sprintf("题目：%s\n学生作答 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, extractDefaultMaxOCRRunes))
 	parsed, ok := c.chatJSON(ctx, sysPrompt, userPrompt)
 	if !ok {
-		return nil, false
+		return nil, false, ocrTruncated
 	}
 	out := make(map[string]any, 5)
 	if s, ok := stringifyExtractedScalar(parsed["student_sign_bit"]); ok {
@@ -1034,13 +1068,13 @@ func (c *LLMClient) ExtractIEEE754(ctx context.Context, q *model.AssignmentQuest
 		}
 	}
 	if s, ok := stringifyExtractedScalar(parsed["student_exponent_bits"]); ok {
-		out["student_exponent_bits"] = s
+		out["student_exponent_bits"] = compactBinaryDigits(s)
 	}
 	if s, ok := stringifyExtractedScalar(parsed["student_mantissa_bits"]); ok {
-		out["student_mantissa_bits"] = s
+		out["student_mantissa_bits"] = compactBinaryDigits(s)
 	}
 	if s, ok := stringifyExtractedScalar(parsed["student_hex"]); ok {
-		cleanHex := strings.ToUpper(strings.TrimSuffix(strings.TrimPrefix(strings.ToUpper(strings.ReplaceAll(s, " ", "")), "0X"), "H"))
+		cleanHex := normalizeHexToken(s)
 		if cleanHex != "" {
 			out["student_hex"] = cleanHex
 		}
@@ -1048,26 +1082,33 @@ func (c *LLMClient) ExtractIEEE754(ctx context.Context, q *model.AssignmentQuest
 	if s, ok := stringifyExtractedScalar(parsed["student_decimal"]); ok {
 		out["student_decimal"] = s
 	}
-	return out, len(out) > 0
+	return out, len(out) > 0, ocrTruncated
 }
 
 // ExtractPipelinePerf 使用轻量 LLM 从学生手写 OCR 文本中补抽流水线性能指标（严格白名单清洗并保留原始表达式字符串）。
 func (c *LLMClient) ExtractPipelinePerf(ctx context.Context, q *model.AssignmentQuestion, ocrText string) (map[string]any, bool) {
+	out, ok, _ := c.extractPipelinePerfWithTruncate(ctx, q, ocrText)
+	return out, ok
+}
+
+// extractPipelinePerfWithTruncate 执行流水线性能补抽并返回第三值 ocrTruncated。
+func (c *LLMClient) extractPipelinePerfWithTruncate(ctx context.Context, q *model.AssignmentQuestion, ocrText string) (map[string]any, bool, bool) {
 	if c == nil || strings.TrimSpace(ocrText) == "" {
-		return nil, false
+		return nil, false, false
 	}
 	title := ""
 	if q != nil {
 		title = q.Title
 	}
-	sysPrompt := "你是《计算机组成原理》指令流水线性能题结构化抽取助手。请如实抽取学生写出的最终数值表达式字符串（保留分数如 10/14 或百分数如 75%，不要替学生纠错，未写留空）：" +
-		"student_clock_cycle_ns（时钟周期）、student_total_time_ns（总执行时间）、student_throughput（吞吐率 TP）、" +
+	ocrTruncated := detectExtractOCRTruncation("ExtractPipelinePerf", ocrText, extractDefaultMaxOCRRunes)
+	sysPrompt := "你是《计算机组成原理》指令流水线性能题结构化抽取助手。请如实抽取学生写出的最终数值表达式字符串（保留分数如 10/14、百分数如 75% 及吞吐率单位如 MIPS/条/μs，不要替学生纠错，未写留空）：" +
+		"student_clock_cycle_ns（时钟周期）、student_total_time_ns（流水线总执行时间）、student_throughput（吞吐率 TP，保留单位）、" +
 		"student_speedup（加速比 S）、student_efficiency（效率 E）、student_cpi（CPI）。" +
-		`只输出一个 JSON 对象：{"student_clock_cycle_ns": "20ns", "student_total_time_ns": "280ns", "student_throughput": "10/280", "student_speedup": "50/14", "student_efficiency": "71.4%", "student_cpi": "1.4"}。`
-	userPrompt := fmt.Sprintf("题目：%s\n学生作答 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, 2000))
+		`只输出一个 JSON 对象：{"student_clock_cycle_ns": "20ns", "student_total_time_ns": "280ns", "student_throughput": "10/280 条/ns", "student_speedup": "50/14", "student_efficiency": "71.4%", "student_cpi": "1.4"}。`
+	userPrompt := fmt.Sprintf("题目：%s\n学生作答 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, extractDefaultMaxOCRRunes))
 	parsed, ok := c.chatJSON(ctx, sysPrompt, userPrompt)
 	if !ok {
-		return nil, false
+		return nil, false, ocrTruncated
 	}
 	whitelist := []string{
 		"student_clock_cycle_ns",
@@ -1083,27 +1124,34 @@ func (c *LLMClient) ExtractPipelinePerf(ctx context.Context, q *model.Assignment
 			out[key] = s
 		}
 	}
-	return out, len(out) > 0
+	return out, len(out) > 0, ocrTruncated
 }
 
 // ExtractCacheSetAssoc 使用轻量 LLM 从学生手写 OCR 文本中补抽 Cache 组相联/全相联结构化字段（严格白名单清洗）。
 func (c *LLMClient) ExtractCacheSetAssoc(ctx context.Context, q *model.AssignmentQuestion, ocrText string) (map[string]any, bool) {
+	out, ok, _ := c.extractCacheSetAssocWithTruncate(ctx, q, ocrText)
+	return out, ok
+}
+
+// extractCacheSetAssocWithTruncate 执行 Cache 组相联补抽并返回第三值 ocrTruncated。
+func (c *LLMClient) extractCacheSetAssocWithTruncate(ctx context.Context, q *model.AssignmentQuestion, ocrText string) (map[string]any, bool, bool) {
 	if c == nil || strings.TrimSpace(ocrText) == "" {
-		return nil, false
+		return nil, false, false
 	}
 	title := ""
 	if q != nil {
 		title = q.Title
 	}
+	ocrTruncated := detectExtractOCRTruncation("ExtractCacheSetAssoc", ocrText, extractDefaultMaxOCRRunes)
 	sysPrompt := "你是《计算机组成原理》Cache 组相联/全相联题结构化抽取助手。请如实抽取学生写出的最终数值（不要替学生纠错，未写留 null 或空串）：" +
 		"student_tag_bits（主存标记 Tag 位宽，正整数）、student_set_index_bits（组号 Set Index 位宽，非负整数，全相联为 0）、" +
 		"student_offset_bits（块内偏移 Offset 位宽，正整数）、student_tag_entry_bits（每行标记项总位数，正整数）、" +
 		"student_total_capacity（总容量字符串，如 148K位 或 18.5KB）、student_hit_count（命中次数，非负整数）、student_hit_rate（命中率字符串，如 75% 或 3/4）。" +
 		`只输出一个 JSON 对象：{"student_tag_bits": 20, "student_set_index_bits": 8, "student_offset_bits": 4, "student_tag_entry_bits": 22, "student_total_capacity": "150K位", "student_hit_count": 6, "student_hit_rate": "75%"}。`
-	userPrompt := fmt.Sprintf("题目：%s\n学生作答 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, 2000))
+	userPrompt := fmt.Sprintf("题目：%s\n学生作答 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, extractDefaultMaxOCRRunes))
 	parsed, ok := c.chatJSON(ctx, sysPrompt, userPrompt)
 	if !ok {
-		return nil, false
+		return nil, false, ocrTruncated
 	}
 	out := make(map[string]any, 7)
 	for _, key := range []string{"student_tag_bits", "student_offset_bits", "student_tag_entry_bits"} {
@@ -1125,28 +1173,35 @@ func (c *LLMClient) ExtractCacheSetAssoc(ctx context.Context, q *model.Assignmen
 			out[key] = s
 		}
 	}
-	return out, len(out) > 0
+	return out, len(out) > 0, ocrTruncated
 }
 
 // ExtractMemoryExpansion 使用轻量 LLM 从学生手写 OCR 文本中补抽主存扩展结构化字段（严格白名单清洗）。
 func (c *LLMClient) ExtractMemoryExpansion(ctx context.Context, q *model.AssignmentQuestion, ocrText string) (map[string]any, bool) {
+	out, ok, _ := c.extractMemoryExpansionWithTruncate(ctx, q, ocrText)
+	return out, ok
+}
+
+// extractMemoryExpansionWithTruncate 执行主存扩展补抽并返回第三值 ocrTruncated。
+func (c *LLMClient) extractMemoryExpansionWithTruncate(ctx context.Context, q *model.AssignmentQuestion, ocrText string) (map[string]any, bool, bool) {
 	if c == nil || strings.TrimSpace(ocrText) == "" {
-		return nil, false
+		return nil, false, false
 	}
 	title := ""
 	if q != nil {
 		title = q.Title
 	}
+	ocrTruncated := detectExtractOCRTruncation("ExtractMemoryExpansion", ocrText, extractDefaultMaxOCRRunes)
 	sysPrompt := "你是《计算机组成原理》主存扩展题结构化抽取助手。请如实抽取学生写出的最终数值（不要替学生纠错，未写留 null 或空数组）：" +
 		"student_word_groups（字扩展组数，正整数）、student_bit_chips_per_group（位扩展每组片数，正整数）、" +
 		"student_total_chips（芯片总片数，正整数）、student_chip_addr_lines（单片地址线位数，正整数）、" +
 		"student_total_addr_lines（系统总地址线位数，正整数）、student_decoder_inputs（译码器输入位数，非负整数）、" +
 		"student_group_ranges（各组地址范围字符串数组，如 [\"0000H-3FFFH\", \"4000H-7FFFH\"]）。" +
 		`只输出一个 JSON 对象：{"student_word_groups": 4, "student_bit_chips_per_group": 2, "student_total_chips": 8, "student_chip_addr_lines": 14, "student_total_addr_lines": 16, "student_decoder_inputs": 2, "student_group_ranges": ["0000H-3FFFH", "4000H-7FFFH", "8000H-BFFFH", "C000H-FFFFH"]}。`
-	userPrompt := fmt.Sprintf("题目：%s\n学生作答 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, 2000))
+	userPrompt := fmt.Sprintf("题目：%s\n学生作答 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, extractDefaultMaxOCRRunes))
 	parsed, ok := c.chatJSON(ctx, sysPrompt, userPrompt)
 	if !ok {
-		return nil, false
+		return nil, false, ocrTruncated
 	}
 	out := make(map[string]any, 7)
 	for _, key := range []string{
@@ -1179,7 +1234,96 @@ func (c *LLMClient) ExtractMemoryExpansion(ctx context.Context, q *model.Assignm
 			out["student_group_ranges"] = cleaned
 		}
 	}
-	return out, len(out) > 0
+	return out, len(out) > 0, ocrTruncated
+}
+
+// ExtractVirtualMemPaging 使用轻量 LLM 从学生手写 OCR 文本中补抽虚拟存储分页结构化字段（严格白名单清洗）。
+func (c *LLMClient) ExtractVirtualMemPaging(ctx context.Context, q *model.AssignmentQuestion, ocrText string) (map[string]any, bool) {
+	out, ok, _ := c.extractVirtualMemPagingWithTruncate(ctx, q, ocrText)
+	return out, ok
+}
+
+// extractVirtualMemPagingWithTruncate 执行虚拟存储分页补抽并返回第三值 ocrTruncated。
+func (c *LLMClient) extractVirtualMemPagingWithTruncate(ctx context.Context, q *model.AssignmentQuestion, ocrText string) (map[string]any, bool, bool) {
+	if c == nil || strings.TrimSpace(ocrText) == "" {
+		return nil, false, false
+	}
+	title := ""
+	if q != nil {
+		title = q.Title
+	}
+	ocrTruncated := detectExtractOCRTruncation("ExtractVirtualMemPaging", ocrText, extractDefaultMaxOCRRunes)
+	sysPrompt := "你是《计算机组成原理》虚拟存储分页题结构化抽取助手。请如实抽取学生写出的最终数值（不要替学生纠错，未写留 null 或空串）：" +
+		"student_offset_bits（页内偏移位宽，正整数）、student_vpn_bits（虚页号 VPN 位宽，正整数）、student_pfn_bits（页框号 PFN 位宽，正整数）、" +
+		"student_page_table_size_str（页表总容量字符串，如 4MB 或 512KB）、student_pa_hex（物理地址 PA 十六进制，如 0x1A2B3）、" +
+		"student_eat_ns（有效访存时间 EAT 字符串，如 112ns）。" +
+		`只输出一个 JSON 对象：{"student_offset_bits": 12, "student_vpn_bits": 20, "student_pfn_bits": 16, "student_page_table_size_str": "4MB", "student_pa_hex": "0x1A2B3", "student_eat_ns": "112ns"}。`
+	userPrompt := fmt.Sprintf("题目：%s\n学生作答 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, extractDefaultMaxOCRRunes))
+	parsed, ok := c.chatJSON(ctx, sysPrompt, userPrompt)
+	if !ok {
+		return nil, false, ocrTruncated
+	}
+	out := make(map[string]any, 6)
+	for _, key := range []string{"student_offset_bits", "student_vpn_bits", "student_pfn_bits"} {
+		if v, exists := parsed[key]; exists && v != nil {
+			if n := safeInt(v, -1); n > 0 {
+				out[key] = n
+			}
+		}
+	}
+	if s, ok := stringifyExtractedScalar(parsed["student_page_table_size_str"]); ok {
+		out["student_page_table_size_str"] = s
+	}
+	if s, ok := stringifyExtractedScalar(parsed["student_pa_hex"]); ok {
+		if cleanHex := normalizeHexToken(s); cleanHex != "" {
+			out["student_pa_hex"] = "0x" + cleanHex
+		}
+	}
+	if s, ok := stringifyExtractedScalar(parsed["student_eat_ns"]); ok {
+		out["student_eat_ns"] = s
+	}
+	return out, len(out) > 0, ocrTruncated
+}
+
+// ExtractISAAddressing 使用轻量 LLM 从学生手写 OCR 文本中补抽指令系统与寻址方式结构化字段（严格白名单清洗）。
+func (c *LLMClient) ExtractISAAddressing(ctx context.Context, q *model.AssignmentQuestion, ocrText string) (map[string]any, bool) {
+	out, ok, _ := c.extractISAAddressingWithTruncate(ctx, q, ocrText)
+	return out, ok
+}
+
+// extractISAAddressingWithTruncate 执行指令系统与寻址方式补抽并返回第三值 ocrTruncated。
+func (c *LLMClient) extractISAAddressingWithTruncate(ctx context.Context, q *model.AssignmentQuestion, ocrText string) (map[string]any, bool, bool) {
+	if c == nil || strings.TrimSpace(ocrText) == "" {
+		return nil, false, false
+	}
+	title := ""
+	if q != nil {
+		title = q.Title
+	}
+	ocrTruncated := detectExtractOCRTruncation("ExtractISAAddressing", ocrText, extractDefaultMaxOCRRunes)
+	sysPrompt := "你是《计算机组成原理》指令系统与寻址方式题结构化抽取助手。请如实抽取学生写出的最终数值（不要替学生纠错，未写留 null 或空串）：" +
+		"student_max_one_addr_count（最多一地址指令条数，非负整数）、student_max_zero_addr_count（最多零地址指令条数，非负整数）、" +
+		"student_ea_hex（有效地址 EA 十六进制，如 0x2048）。" +
+		`只输出一个 JSON 对象：{"student_max_one_addr_count": 63, "student_max_zero_addr_count": 64, "student_ea_hex": "0x2048"}。`
+	userPrompt := fmt.Sprintf("题目：%s\n学生作答 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, extractDefaultMaxOCRRunes))
+	parsed, ok := c.chatJSON(ctx, sysPrompt, userPrompt)
+	if !ok {
+		return nil, false, ocrTruncated
+	}
+	out := make(map[string]any, 3)
+	for _, key := range []string{"student_max_one_addr_count", "student_max_zero_addr_count"} {
+		if v, exists := parsed[key]; exists && v != nil {
+			if n := safeInt(v, -1); n >= 0 {
+				out[key] = n
+			}
+		}
+	}
+	if s, ok := stringifyExtractedScalar(parsed["student_ea_hex"]); ok {
+		if cleanHex := normalizeHexToken(s); cleanHex != "" {
+			out["student_ea_hex"] = "0x" + cleanHex
+		}
+	}
+	return out, len(out) > 0, ocrTruncated
 }
 
 // L3VisualCheckItem 表示多模态 VLM 对单个 ai_precheck 清单项的视觉核查结果。
@@ -1255,8 +1399,8 @@ func (c *LLMClient) PrecheckL3Drawing(
 		})
 	}
 
-	sysPrompt := "你是《计算机组成原理》手绘电路图多模态视觉预检助手。请严格根据学生手绘图（及可选标准参考图）核查给定的 ai_precheck 项，给出每项是否命中及简短中文理由。" +
-		`只输出一个 JSON 对象：{"items": [{"id": "c1", "checked": true, "reason": "图中清晰绘出8片16K×4芯片"}]}。`
+	sysPrompt := "你是《计算机组成原理》手绘图示多模态视觉预检助手（适用于电路连接图、数据通路图、流水线时空图、时序波形图、状态转移图与地址结构框图等）。请严格根据学生手绘图（及可选标准参考图）核查给定的 ai_precheck 项，给出每项是否命中及简短中文理由。" +
+		`只输出一个 JSON 对象：{"items": [{"id": "c1", "checked": true, "reason": "图中清晰绘出该核查项要求的关键标注与结构"}]}。`
 	parsed, ok := c.chatJSON(ctx, sysPrompt, contentParts)
 	if !ok {
 		return nil, false
@@ -1283,6 +1427,40 @@ func (c *LLMClient) PrecheckL3Drawing(
 		}
 	}
 	return out, len(out) > 0
+}
+
+// parseStrictScore 严格解析 LLM 返回的 score 数值字段（支持 JSON 数值或纯数字字符串），
+// 缺失、nil、NaN/Inf 或非数字字符串一律返回 false，防止静默沿用 baseScore 且误标 Degraded=false。
+func parseStrictScore(v any) (float64, bool) {
+	switch t := v.(type) {
+	case float64:
+		if math.IsNaN(t) || math.IsInf(t, 0) {
+			return 0, false
+		}
+		return t, true
+	case int:
+		return float64(t), true
+	case int64:
+		return float64(t), true
+	case json.Number:
+		f, err := t.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
+	case string:
+		s := strings.TrimSpace(t)
+		if s == "" {
+			return 0, false
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
+	default:
+		return 0, false
+	}
 }
 
 // parseTolerantBool 宽容解析模型返回的布尔字段（兼容 bool、"true"/"false"、1/0）。

@@ -18,27 +18,50 @@ const (
 
 // CacheSetAssocRequest 保存 k 路组相联或全相联 Cache 题目参数与学生作答字段。
 type CacheSetAssocRequest struct {
-	MainMemAddrBits         int     `json:"main_mem_addr_bits"`
-	WordSizeBits            int     `json:"word_size_bits"`
-	AddressingMode          string  `json:"addressing_mode,omitempty"`
-	BlockSizeBytes          int     `json:"block_size_bytes,omitempty"`
-	WordsPerBlock           int     `json:"words_per_block,omitempty"`
-	CacheDataBytes          int     `json:"cache_data_bytes,omitempty"`
-	CacheLines              int     `json:"cache_lines,omitempty"`
-	Ways                    int     `json:"ways"`
-	WriteBack               bool    `json:"write_back"`
-	ReplacementPolicy       string  `json:"replacement_policy,omitempty"`
-	LRUBitsPerLine          *int    `json:"lru_bits_per_line,omitempty"`
-	AccessSequence          []any   `json:"access_sequence,omitempty"`
-	MaxScore                float64 `json:"max_score"`
-	AllowCarryOverTolerance bool    `json:"allow_carry_over_tolerance"`
-	StudentTagBits          *int    `json:"student_tag_bits,omitempty"`
-	StudentSetIndexBits     *int    `json:"student_set_index_bits,omitempty"`
-	StudentOffsetBits       *int    `json:"student_offset_bits,omitempty"`
-	StudentTagEntryBits     *int    `json:"student_tag_entry_bits,omitempty"`
-	StudentTotalCapacity    any     `json:"student_total_capacity,omitempty"`
-	StudentHitCount         *int    `json:"student_hit_count,omitempty"`
-	StudentHitRate          any     `json:"student_hit_rate,omitempty"`
+	MainMemAddrBits         int      `json:"main_mem_addr_bits"`
+	WordSizeBits            int      `json:"word_size_bits"`
+	AddressingMode          string   `json:"addressing_mode,omitempty"`
+	BlockSizeBytes          int      `json:"block_size_bytes,omitempty"`
+	WordsPerBlock           int      `json:"words_per_block,omitempty"`
+	CacheDataBytes          int      `json:"cache_data_bytes,omitempty"`
+	CacheLines              int      `json:"cache_lines,omitempty"`
+	Ways                    int      `json:"ways"`
+	WriteBack               bool     `json:"write_back"`
+	ReplacementPolicy       string   `json:"replacement_policy,omitempty"`
+	LRUBitsPerLine          *int     `json:"lru_bits_per_line,omitempty"`
+	AccessSequence          []any    `json:"access_sequence,omitempty"`
+	RequiredFields          []string `json:"required_fields,omitempty"`
+	MaxScore                float64  `json:"max_score"`
+	AllowCarryOverTolerance bool     `json:"allow_carry_over_tolerance"`
+	StudentTagBits          *int     `json:"student_tag_bits,omitempty"`
+	StudentSetIndexBits     *int     `json:"student_set_index_bits,omitempty"`
+	StudentOffsetBits       *int     `json:"student_offset_bits,omitempty"`
+	StudentTagEntryBits     *int     `json:"student_tag_entry_bits,omitempty"`
+	StudentTotalCapacity    any      `json:"student_total_capacity,omitempty"`
+	StudentHitCount         *int     `json:"student_hit_count,omitempty"`
+	StudentHitRate          any      `json:"student_hit_rate,omitempty"`
+}
+
+// UnmarshalJSON 向后兼容旧前端参数别名（block_bytes -> block_size_bytes，cache_bytes -> cache_data_bytes）。
+func (r *CacheSetAssocRequest) UnmarshalJSON(data []byte) error {
+	type alias CacheSetAssocRequest
+	aux := struct {
+		*alias
+		BlockBytesAlias *int `json:"block_bytes,omitempty"`
+		CacheBytesAlias *int `json:"cache_bytes,omitempty"`
+	}{
+		alias: (*alias)(r),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if r.BlockSizeBytes == 0 && aux.BlockBytesAlias != nil {
+		r.BlockSizeBytes = *aux.BlockBytesAlias
+	}
+	if r.CacheDataBytes == 0 && aux.CacheBytesAlias != nil {
+		r.CacheDataBytes = *aux.CacheBytesAlias
+	}
+	return nil
 }
 
 func defaultCacheSetAssocRequest() CacheSetAssocRequest {
@@ -79,8 +102,40 @@ type CacheSetAssocReport struct {
 	ErrorTags                 []string             `json:"error_tags,omitempty"`
 }
 
+// detectHexSequence 预扫描访存地址序列：若任意字符串元素包含 0x/H、十六进制字母 A~F 或定宽前导零（如 "0010"），
+// 则整条序列统一按十六进制解析，避免 ["0010", "001A"] 中 "0010" 被误解析为十进制 10。
+func detectHexSequence(seq []any) bool {
+	for _, item := range seq {
+		s, ok := item.(string)
+		if !ok {
+			continue
+		}
+		clean := strings.ToUpper(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(s), " ", ""), "_", ""))
+		if clean == "" {
+			continue
+		}
+		if strings.HasPrefix(clean, "0X") || strings.HasSuffix(clean, "H") {
+			return true
+		}
+		if len(clean) >= 2 && clean[0] == '0' {
+			return true
+		}
+		for i := 0; i < len(clean); i++ {
+			if clean[i] >= 'A' && clean[i] <= 'F' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // parseUint64Addr 解析访存地址或基址（支持整数、0x 前缀十六进制、H 后缀十六进制或十进制字符串）。
 func parseUint64Addr(v any) (uint64, error) {
+	return parseUint64AddrWithBase(v, false)
+}
+
+// parseUint64AddrWithBase 按指定基数策略解析访存地址；当 forceHex 为 true 时，无前缀纯数字字符串亦按十六进制解析。
+func parseUint64AddrWithBase(v any, forceHex bool) (uint64, error) {
 	switch x := v.(type) {
 	case int:
 		if x < 0 {
@@ -120,6 +175,9 @@ func parseUint64Addr(v any) (uint64, error) {
 		}
 		if strings.HasSuffix(upper, "H") {
 			return strconv.ParseUint(upper[:len(upper)-1], 16, 64)
+		}
+		if forceHex {
+			return strconv.ParseUint(upper, 16, 64)
 		}
 		// 若包含 A~F 十六进制字母则按十六进制解析，否则按十进制解析。
 		hasHexAlpha := false
@@ -325,14 +383,15 @@ func VerifyCacheSetAssoc(req CacheSetAssocRequest) (*CacheSetAssocReport, error)
 	expTotalCapBits := dataBits + int64(cacheLines)*int64(expTagEntryBits)
 	expCapLabel := FormatCapacityLabel(expTotalCapBits)
 
-	// 若提供访存地址序列，则执行确定性 LRU / FIFO 模拟。
+	// 若提供访存地址序列，先统一判断进制特征，再执行确定性 LRU / FIFO 模拟。
 	hasAccessSeq := len(req.AccessSequence) > 0
 	expHits := 0
 	expHitRate := 0.0
 	if hasAccessSeq {
+		forceHex := detectHexSequence(req.AccessSequence)
 		parsedAddrs := make([]uint64, len(req.AccessSequence))
 		for i, item := range req.AccessSequence {
-			a, err := parseUint64Addr(item)
+			a, err := parseUint64AddrWithBase(item, forceHex)
 			if err != nil {
 				return nil, fmt.Errorf("访存序列第 %d 项地址解析失败：%w", i+1, err)
 			}
@@ -342,43 +401,74 @@ func VerifyCacheSetAssoc(req CacheSetAssocRequest) (*CacheSetAssocReport, error)
 		expHitRate = float64(expHits) / float64(len(parsedAddrs))
 	}
 
-	// 决定纳入评分的检查项集合：地址三位宽联动成组，避免只答一项拿满分；若全部为空则全项记缺失。
-	anyStructAddr := req.StudentTagBits != nil || req.StudentSetIndexBits != nil || req.StudentOffsetBits != nil
-	hasTagEntry := req.StudentTagEntryBits != nil
-	hasTotalCap := req.StudentTotalCapacity != nil
-	hasHitCount := req.StudentHitCount != nil
-	hasHitRate := req.StudentHitRate != nil
-	anyProvided := anyStructAddr || hasTagEntry || hasTotalCap || hasHitCount || hasHitRate
+	// 决定纳入评分的检查项集合：优先使用 required_fields；未指定时按固定默认必答集合计分，杜绝只答 1 项归一化拿满分。
+	validFields := map[string]bool{
+		"tag_bits":       true,
+		"set_index_bits": true,
+		"offset_bits":    true,
+		"tag_entry_bits": true,
+		"total_capacity": true,
+		"hit_count":      true,
+		"hit_rate":       true,
+	}
+	requiredSet := make(map[string]bool, len(req.RequiredFields))
+	for _, rf := range req.RequiredFields {
+		normRF := strings.ToLower(strings.TrimSpace(rf))
+		if normRF == "" {
+			continue
+		}
+		if !validFields[normRF] {
+			return nil, fmt.Errorf("required_fields 包含未知字段：%q", rf)
+		}
+		requiredSet[normRF] = true
+	}
 
-	includeAddrWidths := !anyProvided || anyStructAddr
-	includeTagEntry := !anyProvided || hasTagEntry
-	includeTotalCap := !anyProvided || hasTotalCap
-	includeHitCount := hasAccessSeq && (!anyProvided || hasHitCount)
-	includeHitRate := hasAccessSeq && (!anyProvided || hasHitRate)
+	anyStructProvided := req.StudentTagBits != nil || req.StudentSetIndexBits != nil || req.StudentOffsetBits != nil ||
+		req.StudentTagEntryBits != nil || req.StudentTotalCapacity != nil
+	anyHitProvided := req.StudentHitCount != nil || req.StudentHitRate != nil
+
+	if len(requiredSet) == 0 {
+		if hasAccessSeq && anyHitProvided && !anyStructProvided {
+			// 纯访存命中率题型：默认必答命中次数与命中率两项，防止只答其一拿满分。
+			requiredSet["hit_count"] = true
+			requiredSet["hit_rate"] = true
+		} else {
+			// 结构题型或综合题型：默认必答全部 5 项结构字段（若有访存序列则同时必答命中次数与命中率）。
+			requiredSet["tag_bits"] = true
+			requiredSet["set_index_bits"] = true
+			requiredSet["offset_bits"] = true
+			requiredSet["tag_entry_bits"] = true
+			requiredSet["total_capacity"] = true
+			if hasAccessSeq {
+				requiredSet["hit_count"] = true
+				requiredSet["hit_rate"] = true
+			}
+		}
+	}
 
 	type checkItem struct {
-		name    string
-		nominal float64
+		name     string
+		nominal  float64
+		provided bool
+		allowed  bool
 	}
-	plan := make([]checkItem, 0, 7)
-	if includeAddrWidths {
-		plan = append(plan,
-			checkItem{"tag_bits", 2.0},
-			checkItem{"set_index_bits", 2.0},
-			checkItem{"offset_bits", 2.0},
-		)
+	allItems := []checkItem{
+		{"tag_bits", 2.0, req.StudentTagBits != nil, true},
+		{"set_index_bits", 2.0, req.StudentSetIndexBits != nil, true},
+		{"offset_bits", 2.0, req.StudentOffsetBits != nil, true},
+		{"tag_entry_bits", 3.0, req.StudentTagEntryBits != nil, true},
+		{"total_capacity", 3.0, req.StudentTotalCapacity != nil, true},
+		{"hit_count", 4.0, req.StudentHitCount != nil, hasAccessSeq},
+		{"hit_rate", 4.0, req.StudentHitRate != nil, hasAccessSeq},
 	}
-	if includeTagEntry {
-		plan = append(plan, checkItem{"tag_entry_bits", 3.0})
-	}
-	if includeTotalCap {
-		plan = append(plan, checkItem{"total_capacity", 3.0})
-	}
-	if includeHitCount {
-		plan = append(plan, checkItem{"hit_count", 4.0})
-	}
-	if includeHitRate {
-		plan = append(plan, checkItem{"hit_rate", 4.0})
+	plan := make([]checkItem, 0, len(allItems))
+	for _, it := range allItems {
+		if !it.allowed {
+			continue
+		}
+		if requiredSet[it.name] || it.provided {
+			plan = append(plan, it)
+		}
 	}
 
 	nominals := make([]float64, len(plan))
@@ -444,7 +534,15 @@ func VerifyCacheSetAssoc(req CacheSetAssocRequest) (*CacheSetAssocReport, error)
 		})
 	}
 
-	// 计算总容量连带基准（基于学生填写的每行标记项位宽）。
+	// 计算每行标记项位宽与总容量的连带基准：
+	// 1) 若学生错算 Tag 位宽，则连带每行标记项位宽 = stuTag + 1 + dirtyBits + lruBits。
+	// 2) 若学生自算每行标记项位宽，则连带总容量 = dataBits + cacheLines * stuEntryBits。
+	hasCarryTagEntry := req.StudentTagBits != nil && *req.StudentTagBits >= 0 && *req.StudentTagBits != expTag
+	carryTagEntryBits := expTagEntryBits
+	if hasCarryTagEntry {
+		carryTagEntryBits = *req.StudentTagBits + 1 + dirtyBits + lruBits
+	}
+
 	stuEntryBits := req.StudentTagEntryBits
 	if stuEntryBits != nil && *stuEntryBits <= 0 {
 		stuEntryBits = nil
@@ -464,7 +562,68 @@ func VerifyCacheSetAssoc(req CacheSetAssocRequest) (*CacheSetAssocReport, error)
 		case "offset_bits":
 			checkIntField("offset_bits", "块内偏移 Offset 位宽", "offset_bits_error", expOffset, req.StudentOffsetBits, w)
 		case "tag_entry_bits":
-			checkIntField("tag_entry_bits", "每行标记项位宽", "tag_entry_bits_error", expTagEntryBits, stuEntryBits, w)
+			expStr := strconv.Itoa(expTagEntryBits)
+			if stuEntryBits == nil {
+				independentErrors++
+				errorTags = appendUniqueTag(errorTags, "tag_entry_bits_error")
+				checks = append(checks, WeightedFieldCheck{
+					FieldCheckResult: FieldCheckResult{
+						FieldName:        "tag_entry_bits",
+						Status:           StatusMissing,
+						ExpectedStandard: strPtr(expStr),
+						Deducted:         true,
+						Message:          fmt.Sprintf("未给出每行标记项位宽（标准答案 %d）", expTagEntryBits),
+					},
+					WeightPoints: w,
+					EarnedPoints: 0.0,
+				})
+			} else if *stuEntryBits == expTagEntryBits {
+				totalEarned += w
+				checks = append(checks, WeightedFieldCheck{
+					FieldCheckResult: FieldCheckResult{
+						FieldName:        "tag_entry_bits",
+						Status:           StatusExactMatch,
+						ExpectedStandard: strPtr(expStr),
+						Actual:           strPtr(strconv.Itoa(*stuEntryBits)),
+						Deducted:         false,
+						Message:          fmt.Sprintf("每行标记项位宽正确（%d）", expTagEntryBits),
+					},
+					WeightPoints: w,
+					EarnedPoints: w,
+				})
+			} else if req.AllowCarryOverTolerance && hasCarryTagEntry && carryTagEntryBits != expTagEntryBits && *stuEntryBits == carryTagEntryBits {
+				carryExemptions++
+				totalEarned += w
+				carryStr := strconv.Itoa(carryTagEntryBits)
+				checks = append(checks, WeightedFieldCheck{
+					FieldCheckResult: FieldCheckResult{
+						FieldName:         "tag_entry_bits",
+						Status:            StatusCarryOverExempt,
+						ExpectedStandard:  strPtr(expStr),
+						ExpectedCarryOver: strPtr(carryStr),
+						Actual:            strPtr(strconv.Itoa(*stuEntryBits)),
+						Deducted:          false,
+						Message:           fmt.Sprintf("按学生自算 Tag 位宽(%d)推导每行标记项为 %d 位，公式正确触发连带免扣", *req.StudentTagBits, carryTagEntryBits),
+					},
+					WeightPoints: w,
+					EarnedPoints: w,
+				})
+			} else {
+				independentErrors++
+				errorTags = appendUniqueTag(errorTags, "tag_entry_bits_error")
+				checks = append(checks, WeightedFieldCheck{
+					FieldCheckResult: FieldCheckResult{
+						FieldName:        "tag_entry_bits",
+						Status:           StatusIndependentError,
+						ExpectedStandard: strPtr(expStr),
+						Actual:           strPtr(strconv.Itoa(*stuEntryBits)),
+						Deducted:         true,
+						Message:          fmt.Sprintf("每行标记项位宽错误（期望 %d，实填 %d）", expTagEntryBits, *stuEntryBits),
+					},
+					WeightPoints: w,
+					EarnedPoints: 0.0,
+				})
+			}
 		case "total_capacity":
 			if req.StudentTotalCapacity == nil {
 				independentErrors++
@@ -550,7 +709,7 @@ func VerifyCacheSetAssoc(req CacheSetAssocRequest) (*CacheSetAssocReport, error)
 			checkIntField("hit_count", "访存命中次数", "hit_count_error", expHits, req.StudentHitCount, w)
 		case "hit_rate":
 			expRateStr := formatPipelineNum(expHitRate)
-			val, raw, empty, perr := parsePipelineMetric(req.StudentHitRate)
+			val, raw, empty, perr := parsePipelineMetricWithKind(req.StudentHitRate, "ratio", 0)
 			if empty {
 				independentErrors++
 				errorTags = appendUniqueTag(errorTags, "hit_rate_error")
@@ -678,6 +837,6 @@ func VerifyCacheSetAssoc(req CacheSetAssocRequest) (*CacheSetAssocReport, error)
 		ExpectedHits:              expHits,
 		ExpectedHitRate:           expHitRate,
 		Checks:                    checks,
-		ErrorTags:                 errorTags,
+		ErrorTags:                 NormalizeErrorTags(errorTags),
 	}, nil
 }

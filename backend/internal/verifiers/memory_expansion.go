@@ -1,10 +1,11 @@
 package verifiers
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/bits"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -24,6 +25,7 @@ type MemoryExpansionRequest struct {
 	ChipWordBits            int      `json:"chip_word_bits"`
 	BaseAddress             any      `json:"base_address,omitempty"`
 	AddressingMode          string   `json:"addressing_mode,omitempty"`
+	RequiredFields          []string `json:"required_fields,omitempty"`
 	MaxScore                float64  `json:"max_score"`
 	AllowCarryOverTolerance bool     `json:"allow_carry_over_tolerance"`
 	StudentWordGroups       *int     `json:"student_word_groups,omitempty"`
@@ -33,6 +35,32 @@ type MemoryExpansionRequest struct {
 	StudentTotalAddrLines   *int     `json:"student_total_addr_lines,omitempty"`
 	StudentDecoderInputs    *int     `json:"student_decoder_inputs,omitempty"`
 	StudentGroupRanges      []string `json:"student_group_ranges,omitempty"`
+}
+
+// UnmarshalJSON 向后兼容旧前端参数别名（target_bits -> target_word_bits、chip_bits -> chip_word_bits、base_addr_hex -> base_address）。
+func (r *MemoryExpansionRequest) UnmarshalJSON(data []byte) error {
+	type alias MemoryExpansionRequest
+	aux := struct {
+		*alias
+		TargetBitsAlias  *int `json:"target_bits,omitempty"`
+		ChipBitsAlias    *int `json:"chip_bits,omitempty"`
+		BaseAddrHexAlias any  `json:"base_addr_hex,omitempty"`
+	}{
+		alias: (*alias)(r),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if r.TargetWordBits == 0 && aux.TargetBitsAlias != nil {
+		r.TargetWordBits = *aux.TargetBitsAlias
+	}
+	if r.ChipWordBits == 0 && aux.ChipBitsAlias != nil {
+		r.ChipWordBits = *aux.ChipBitsAlias
+	}
+	if r.BaseAddress == nil && aux.BaseAddrHexAlias != nil {
+		r.BaseAddress = aux.BaseAddrHexAlias
+	}
+	return nil
 }
 
 func defaultMemoryExpansionRequest() MemoryExpansionRequest {
@@ -73,6 +101,8 @@ type addrRange struct {
 	Start uint64
 	End   uint64
 }
+
+var errReversedAddrRange = errors.New("地址区间起始地址大于结束地址")
 
 // parseHexAddressToken 将单个十六进制地址标记（支持 0x/0X 前缀、H/h 后缀或无前缀十六进制串）解析为 uint64。
 func parseHexAddressToken(raw string) (uint64, error) {
@@ -123,7 +153,7 @@ func parseAddrRange(raw string) (addrRange, error) {
 		return addrRange{}, fmt.Errorf("地址区间端点解析失败：%q", raw)
 	}
 	if start > end {
-		return addrRange{}, fmt.Errorf("地址区间起始地址大于结束地址：%q", raw)
+		return addrRange{}, fmt.Errorf("%w：%q", errReversedAddrRange, raw)
 	}
 	return addrRange{Start: start, End: end}, nil
 }
@@ -181,16 +211,20 @@ func VerifyMemoryExpansion(req MemoryExpansionRequest) (*MemoryExpansionReport, 
 	expBitChipsPerGroup := req.TargetWordBits / req.ChipWordBits
 	expTotalChips := expWordGroups * expBitChipsPerGroup
 	expChipAddrLines := bits.Len64(uint64(req.ChipWords)) - 1
-	totalAddrUnits := uint64(req.TargetWords) * uint64(bytesPerWord)
-	expTotalAddrLines := bits.Len64(totalAddrUnits) - 1
+	groupSpan := uint64(req.ChipWords) * uint64(bytesPerWord)
+	totalAddrUnits := uint64(expWordGroups) * groupSpan
+	if totalAddrUnits > 0 && baseAddr > math.MaxUint64-(totalAddrUnits-1) {
+		return nil, fmt.Errorf("起始地址与存储容量之和超出 64 位地址空间上限")
+	}
+	maxEndAddr := baseAddr + totalAddrUnits - 1
+	// 主存总地址线根数必须覆盖最高物理地址（baseAddr + totalAddrUnits - 1），例如 0x8000 起始的 32K 存储空间最高地址 0xFFFF 需要 16 根地址线。
+	expTotalAddrLines := bits.Len64(maxEndAddr)
 	expDecoderInputs := 0
 	if expWordGroups > 1 {
 		expDecoderInputs = bits.Len(uint(expWordGroups - 1))
 	}
 
 	// 计算各字扩展组的标准地址区间（统一按十六进制格式化）。
-	groupSpan := uint64(req.ChipWords) * uint64(bytesPerWord)
-	maxEndAddr := baseAddr + uint64(expWordGroups)*groupSpan - 1
 	hexWidth := (expTotalAddrLines + 3) / 4
 	if hexWidth < 4 {
 		hexWidth = 4
@@ -209,32 +243,53 @@ func VerifyMemoryExpansion(req MemoryExpansionRequest) (*MemoryExpansionReport, 
 		expectedRangeStrs[i] = fmt.Sprintf("0x%0*X~0x%0*X", hexWidth, start, hexWidth, end)
 	}
 
-	// 决定纳入评分的检查项集合；若学生完全未作答，则全部 7 项记为缺失得 0 分。
-	hasAny := req.StudentWordGroups != nil ||
-		req.StudentBitChipsPerGroup != nil ||
-		req.StudentTotalChips != nil ||
-		req.StudentChipAddrLines != nil ||
-		req.StudentTotalAddrLines != nil ||
-		req.StudentDecoderInputs != nil ||
-		len(req.StudentGroupRanges) > 0
-
-	type fieldPlan struct {
-		name    string
-		nominal float64
+	// 决定纳入评分的检查项集合：优先按 required_fields；未指定时默认必答全部 7 项，杜绝只答 1 项归一化拿满分。
+	validFields := map[string]bool{
+		"word_groups":         true,
+		"bit_chips_per_group": true,
+		"total_chips":         true,
+		"chip_addr_lines":     true,
+		"total_addr_lines":    true,
+		"decoder_inputs":      true,
+		"group_ranges":        true,
 	}
-	plan := make([]fieldPlan, 0, 7)
-	addIf := func(cond bool, name string, nominal float64) {
-		if cond {
-			plan = append(plan, fieldPlan{name: name, nominal: nominal})
+	requiredSet := make(map[string]bool, len(req.RequiredFields))
+	for _, rf := range req.RequiredFields {
+		normRF := strings.ToLower(strings.TrimSpace(rf))
+		if normRF == "" {
+			continue
+		}
+		if !validFields[normRF] {
+			return nil, fmt.Errorf("required_fields 包含未知字段：%q", rf)
+		}
+		requiredSet[normRF] = true
+	}
+	if len(requiredSet) == 0 {
+		for k := range validFields {
+			requiredSet[k] = true
 		}
 	}
-	addIf(!hasAny || req.StudentWordGroups != nil, "word_groups", 2.0)
-	addIf(!hasAny || req.StudentBitChipsPerGroup != nil, "bit_chips_per_group", 2.0)
-	addIf(!hasAny || req.StudentTotalChips != nil, "total_chips", 3.0)
-	addIf(!hasAny || req.StudentChipAddrLines != nil, "chip_addr_lines", 2.0)
-	addIf(!hasAny || req.StudentTotalAddrLines != nil, "total_addr_lines", 2.0)
-	addIf(!hasAny || req.StudentDecoderInputs != nil, "decoder_inputs", 3.0)
-	addIf(!hasAny || len(req.StudentGroupRanges) > 0, "group_ranges", 6.0)
+
+	type fieldPlan struct {
+		name     string
+		nominal  float64
+		provided bool
+	}
+	allPlans := []fieldPlan{
+		{"word_groups", 2.0, req.StudentWordGroups != nil},
+		{"bit_chips_per_group", 2.0, req.StudentBitChipsPerGroup != nil},
+		{"total_chips", 3.0, req.StudentTotalChips != nil},
+		{"chip_addr_lines", 2.0, req.StudentChipAddrLines != nil},
+		{"total_addr_lines", 2.0, req.StudentTotalAddrLines != nil},
+		{"decoder_inputs", 3.0, req.StudentDecoderInputs != nil},
+		{"group_ranges", 6.0, len(req.StudentGroupRanges) > 0},
+	}
+	plan := make([]fieldPlan, 0, len(allPlans))
+	for _, p := range allPlans {
+		if requiredSet[p.name] || p.provided {
+			plan = append(plan, p)
+		}
+	}
 
 	nominals := make([]float64, len(plan))
 	for i, p := range plan {
@@ -404,17 +459,22 @@ func VerifyMemoryExpansion(req MemoryExpansionRequest) (*MemoryExpansionReport, 
 				})
 			} else {
 				stuRanges := make([]addrRange, 0, len(req.StudentGroupRanges))
-				var parseErr error
+				var ocrParseErr error
+				hasReversed := false
 				for _, rawR := range req.StudentGroupRanges {
 					pr, err := parseAddrRange(rawR)
 					if err != nil {
-						parseErr = err
+						if errors.Is(err, errReversedAddrRange) {
+							hasReversed = true
+							continue
+						}
+						ocrParseErr = err
 						break
 					}
 					stuRanges = append(stuRanges, pr)
 				}
 				actualJoined := strings.Join(req.StudentGroupRanges, ", ")
-				if parseErr != nil {
+				if ocrParseErr != nil {
 					ocrUncertain++
 					totalEarned += w
 					checks = append(checks, WeightedFieldCheck{
@@ -424,35 +484,25 @@ func VerifyMemoryExpansion(req MemoryExpansionRequest) (*MemoryExpansionReport, 
 							ExpectedStandard: strPtr(expJoined),
 							Actual:           strPtr(actualJoined),
 							Deducted:         false,
-							Message:          fmt.Sprintf("地址区间包含无法自动解析的格式（%v），暂不扣分，待人工核对", parseErr),
+							Message:          fmt.Sprintf("地址区间包含无法自动解析的格式（%v），暂不扣分，待人工核对", ocrParseErr),
 						},
 						WeightPoints: w,
 						EarnedPoints: w,
 					})
 				} else {
-					// 按起始/结束地址排序后进行无序集合精确比对。
-					sortedStu := append([]addrRange(nil), stuRanges...)
-					sortedExp := append([]addrRange(nil), expectedRanges...)
-					sortRanges := func(rs []addrRange) {
-						sort.Slice(rs, func(a, b int) bool {
-							if rs[a].Start != rs[b].Start {
-								return rs[a].Start < rs[b].Start
-							}
-							return rs[a].End < rs[b].End
-						})
-					}
-					sortRanges(sortedStu)
-					sortRanges(sortedExp)
-
-					exact := len(sortedStu) == len(sortedExp)
-					if exact {
-						for idx := range sortedExp {
-							if sortedStu[idx] != sortedExp[idx] {
-								exact = false
+					// 按正确组数比例计分（一一匹配，防止重复/多余区间刷分，且反向区间明确判错）。
+					usedExp := make([]bool, len(expectedRanges))
+					matched := 0
+					for _, sr := range stuRanges {
+						for idx, er := range expectedRanges {
+							if !usedExp[idx] && sr == er {
+								usedExp[idx] = true
+								matched++
 								break
 							}
 						}
 					}
+					exact := !hasReversed && matched == len(expectedRanges) && len(req.StudentGroupRanges) == len(expectedRanges)
 					if exact {
 						totalEarned += w
 						checks = append(checks, WeightedFieldCheck{
@@ -469,7 +519,27 @@ func VerifyMemoryExpansion(req MemoryExpansionRequest) (*MemoryExpansionReport, 
 						})
 					} else {
 						independentErrors++
-						errorTags = appendUniqueTag(errorTags, "group_ranges_error")
+						if hasReversed {
+							errorTags = appendUniqueTag(errorTags, "addr_range_reversed_error")
+						} else {
+							errorTags = appendUniqueTag(errorTags, "group_ranges_error")
+						}
+						denom := len(expectedRanges)
+						if len(req.StudentGroupRanges) > denom {
+							denom = len(req.StudentGroupRanges)
+						}
+						earned := 0.0
+						if matched > 0 && denom > 0 {
+							earned = round1(w * float64(matched) / float64(denom))
+							if earned >= w && w > 0 {
+								earned = math.Max(0.0, round1(w-0.1))
+							}
+						}
+						totalEarned += earned
+						msg := fmt.Sprintf("各组译码地址区间部分错误（答对 %d/%d 组，期望 %s，实填 %s）", matched, len(expectedRanges), expJoined, actualJoined)
+						if hasReversed {
+							msg = fmt.Sprintf("存在起止地址顺序颠倒的区间（答对 %d/%d 组，期望 %s，实填 %s）", matched, len(expectedRanges), expJoined, actualJoined)
+						}
 						checks = append(checks, WeightedFieldCheck{
 							FieldCheckResult: FieldCheckResult{
 								FieldName:        "group_ranges",
@@ -477,10 +547,10 @@ func VerifyMemoryExpansion(req MemoryExpansionRequest) (*MemoryExpansionReport, 
 								ExpectedStandard: strPtr(expJoined),
 								Actual:           strPtr(actualJoined),
 								Deducted:         true,
-								Message:          fmt.Sprintf("各组译码地址区间错误（期望 %s，实填 %s）", expJoined, actualJoined),
+								Message:          msg,
 							},
 							WeightPoints: w,
-							EarnedPoints: 0.0,
+							EarnedPoints: earned,
 						})
 					}
 				}
@@ -530,6 +600,6 @@ func VerifyMemoryExpansion(req MemoryExpansionRequest) (*MemoryExpansionReport, 
 		ExpectedDecoderInputs:    expDecoderInputs,
 		ExpectedGroupRanges:      expectedRangeStrs,
 		Checks:                   checks,
-		ErrorTags:                errorTags,
+		ErrorTags:                NormalizeErrorTags(errorTags),
 	}, nil
 }

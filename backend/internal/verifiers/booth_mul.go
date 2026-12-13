@@ -1,6 +1,7 @@
 package verifiers
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -22,12 +23,14 @@ type BoothStepInput struct {
 
 // BoothMulRequest 保存 Booth 补码一位乘验算请求参数。
 type BoothMulRequest struct {
-	X                       string           `json:"x"`
-	Y                       string           `json:"y"`
-	MaxScore                float64          `json:"max_score"`
-	AllowCarryOverTolerance bool             `json:"allow_carry_over_tolerance"`
-	Steps                   []BoothStepInput `json:"steps"`
-	FinalProduct            *string          `json:"final_product,omitempty"`
+	X                       string  `json:"x"`
+	Y                       string  `json:"y"`
+	MaxScore                float64 `json:"max_score"`
+	AllowCarryOverTolerance bool    `json:"allow_carry_over_tolerance"`
+	// AssumeMissingIsOCRUncertain 为 true 且至少解析出一个有效步骤时，其余缺失步骤/最终乘积按 OCR 未识别处理（不扣分、转人工确认）。
+	AssumeMissingIsOCRUncertain bool             `json:"assume_missing_is_ocr_uncertain"`
+	Steps                       []BoothStepInput `json:"steps"`
+	FinalProduct                *string          `json:"final_product,omitempty"`
 }
 
 func defaultBoothMulRequest() BoothMulRequest {
@@ -75,6 +78,7 @@ type BoothMulReport struct {
 	ExpectedProductTwos      string              `json:"expected_product_twos"`
 	StepDiffs                []BoothStepDiff     `json:"step_diffs"`
 	ProductCheck             *WeightedFieldCheck `json:"product_check,omitempty"`
+	ErrorTags                []string            `json:"error_tags,omitempty"`
 }
 
 // twosFracToSignMag 将单符号位补码定点小数（1 位符号 + 若干小数位）转换为符号位与绝对值小数串。
@@ -149,6 +153,16 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 	}
 
 	totalSteps := n + 1
+	// 仅当至少识别出一步有效 AfterStepP 时，才把其余缺失步骤/最终乘积按 OCR 未识别保护处理，防止整题空卷拿满分。
+	hasAnyParsedStep := false
+	for stepIdx := 1; stepIdx <= totalSteps; stepIdx++ {
+		if item, ok := stepMap[stepIdx]; ok && strings.TrimSpace(item.AfterStepP) != "" {
+			hasAnyParsedStep = true
+			break
+		}
+	}
+	assumeOCRUncertain := req.AssumeMissingIsOCRUncertain && hasAnyParsedStep
+
 	hasFinalProductField := req.FinalProduct != nil
 	totalItems := totalSteps
 	if hasFinalProductField {
@@ -161,6 +175,7 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 	itemWeights := scaleWeights(nominals, req.MaxScore)
 
 	stepDiffs := make([]BoothStepDiff, 0, totalSteps)
+	errorTags := make([]string, 0, 4)
 	independentErrors := 0
 	carryExemptions := 0
 	ocrUncertain := 0
@@ -216,21 +231,41 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 		w := itemWeights[stepIdx-1]
 		stu, exists := stepMap[stepIdx]
 		if !exists || strings.TrimSpace(stu.AfterStepP) == "" {
-			independentErrors++
-			stepDiffs = append(stepDiffs, BoothStepDiff{
-				Step:            stepIdx,
-				JudgePair:       pair,
-				Operation:       op,
-				IsFinalStep:     isFinal,
-				ExpectedP:       stdNextP,
-				ExpectedQ:       stdNextQ,
-				Status:          StatusMissing,
-				MismatchIndices: []int{},
-				WeightPoints:    w,
-				EarnedPoints:    0.0,
-				DeductedPoints:  w,
-				Note:            fmt.Sprintf("第 %d 步缺失", stepIdx),
-			})
+			if assumeOCRUncertain {
+				ocrUncertain++
+				totalEarned += w
+				stepDiffs = append(stepDiffs, BoothStepDiff{
+					Step:            stepIdx,
+					JudgePair:       pair,
+					Operation:       op,
+					IsFinalStep:     isFinal,
+					ExpectedP:       stdNextP,
+					ExpectedQ:       stdNextQ,
+					Status:          StatusOCRUncertain,
+					MismatchIndices: []int{},
+					WeightPoints:    w,
+					EarnedPoints:    w,
+					DeductedPoints:  0.0,
+					Note:            fmt.Sprintf("第 %d 步 OCR 未识别到，暂不扣分，待人工确认", stepIdx),
+				})
+			} else {
+				independentErrors++
+				errorTags = appendUniqueTag(errorTags, "partial_product_error")
+				stepDiffs = append(stepDiffs, BoothStepDiff{
+					Step:            stepIdx,
+					JudgePair:       pair,
+					Operation:       op,
+					IsFinalStep:     isFinal,
+					ExpectedP:       stdNextP,
+					ExpectedQ:       stdNextQ,
+					Status:          StatusMissing,
+					MismatchIndices: []int{},
+					WeightPoints:    w,
+					EarnedPoints:    0.0,
+					DeductedPoints:  w,
+					Note:            fmt.Sprintf("第 %d 步缺失", stepIdx),
+				})
+			}
 			// 同步推进连带基准，避免缺失单步后后续所有步骤连带基准永久停滞错位。
 			coP, coQ, coYExtra = coNextP, coNextQ, coNextExtra
 		} else {
@@ -306,6 +341,7 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 			} else {
 				status = StatusIndependentError
 				independentErrors++
+				errorTags = appendUniqueTag(errorTags, "partial_product_error")
 				earned = 0.0
 				deduct = w
 				mismatches = diffStd.MismatchIndices
@@ -381,25 +417,56 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 		doubleProdBits := prodBits[:1] + prodBits
 
 		if rawFP == "" {
-			independentErrors++
-			productCheck = &WeightedFieldCheck{
-				FieldCheckResult: FieldCheckResult{
-					FieldName:        "final_product",
-					Status:           StatusMissing,
-					ExpectedStandard: strPtr(expectedProd),
-					Deducted:         true,
-					Message:          fmt.Sprintf("未填写最终乘积（补码 %s / 真值 %s）", expectedProd, expectedTrueVal),
-				},
-				WeightPoints: pw,
-				EarnedPoints: 0.0,
+			if assumeOCRUncertain {
+				ocrUncertain++
+				totalEarned += pw
+				productCheck = &WeightedFieldCheck{
+					FieldCheckResult: FieldCheckResult{
+						FieldName:        "final_product",
+						Status:           StatusOCRUncertain,
+						ExpectedStandard: strPtr(expectedProd),
+						Deducted:         false,
+						Message:          fmt.Sprintf("最终乘积 OCR 未识别到（补码 %s / 真值 %s），暂不扣分，待人工确认", expectedProd, expectedTrueVal),
+					},
+					WeightPoints: pw,
+					EarnedPoints: pw,
+				}
+			} else {
+				independentErrors++
+				errorTags = appendUniqueTag(errorTags, "final_product_error")
+				productCheck = &WeightedFieldCheck{
+					FieldCheckResult: FieldCheckResult{
+						FieldName:        "final_product",
+						Status:           StatusMissing,
+						ExpectedStandard: strPtr(expectedProd),
+						Deducted:         true,
+						Message:          fmt.Sprintf("未填写最终乘积（补码 %s / 真值 %s）", expectedProd, expectedTrueVal),
+					},
+					WeightPoints: pw,
+					EarnedPoints: 0.0,
+				}
 			}
 		} else if strings.HasPrefix(rawFP, "+") || strings.HasPrefix(rawFP, "-") {
 			// 带显式正负号：按真值比对，同时支持基于前序步骤连带推演值的免扣。
 			fs, ff, perr := normProductBits(rawFP)
 			if perr != nil {
-				// 区分溢出整数位错误与非二进制 OCR 噪声。
-				stripped := strings.TrimLeft(rawFP, "+-")
-				if _, bitErr := NormalizeBits(stripped); bitErr != nil {
+				// 仅当明确为整数位/符号位溢出时判错；"+-0.1011" 等多重符号或非法字符均视为 OCR 噪声，不扣分转人工确认。
+				if errors.Is(perr, errProductOverflow) {
+					independentErrors++
+					errorTags = appendUniqueTag(errorTags, "overflow_error")
+					productCheck = &WeightedFieldCheck{
+						FieldCheckResult: FieldCheckResult{
+							FieldName:        "final_product",
+							Status:           StatusIndependentError,
+							ExpectedStandard: strPtr(expectedTrueVal),
+							Actual:           strPtr(rawFP),
+							Deducted:         true,
+							Message:          fmt.Sprintf("最终乘积真值整数位溢出（应为 %s 或补码 %s）", expectedTrueVal, expectedProd),
+						},
+						WeightPoints: pw,
+						EarnedPoints: 0.0,
+					}
+				} else {
 					ocrUncertain++
 					totalEarned += pw
 					productCheck = &WeightedFieldCheck{
@@ -409,24 +476,10 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 							ExpectedStandard: strPtr(expectedTrueVal),
 							Actual:           strPtr(rawFP),
 							Deducted:         false,
-							Message:          "最终乘积存在非二进制 OCR 噪声字符，暂不扣分，待人工核对",
+							Message:          "最终乘积存在 OCR 符号或非二进制噪声字符，暂不扣分，待人工核对",
 						},
 						WeightPoints: pw,
 						EarnedPoints: pw,
-					}
-				} else {
-					independentErrors++
-					productCheck = &WeightedFieldCheck{
-						FieldCheckResult: FieldCheckResult{
-							FieldName:        "final_product",
-							Status:           StatusIndependentError,
-							ExpectedStandard: strPtr(expectedTrueVal),
-							Actual:           strPtr(rawFP),
-							Deducted:         true,
-							Message:          fmt.Sprintf("最终乘积真值错误（应为 %s 或补码 %s）", expectedTrueVal, expectedProd),
-						},
-						WeightPoints: pw,
-						EarnedPoints: 0.0,
 					}
 				}
 			} else if (fs == expSignBit || absProd.Sign() == 0) && ff == trueFrac {
@@ -462,6 +515,7 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 				}
 			} else {
 				independentErrors++
+				errorTags = appendUniqueTag(errorTags, "final_product_error")
 				productCheck = &WeightedFieldCheck{
 					FieldCheckResult: FieldCheckResult{
 						FieldName:        "final_product",
@@ -525,6 +579,7 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 				}
 			} else {
 				independentErrors++
+				errorTags = appendUniqueTag(errorTags, "final_product_error")
 				productCheck = &WeightedFieldCheck{
 					FieldCheckResult: FieldCheckResult{
 						FieldName:        "final_product",
@@ -576,5 +631,6 @@ func VerifyBoothMul(req BoothMulRequest) (*BoothMulReport, error) {
 		ExpectedProductTwos:      expectedProd,
 		StepDiffs:                stepDiffs,
 		ProductCheck:             productCheck,
+		ErrorTags:                NormalizeErrorTags(errorTags),
 	}, nil
 }

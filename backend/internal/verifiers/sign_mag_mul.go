@@ -87,6 +87,7 @@ type SignMagMulReport struct {
 	StepDiffs                []SignMagMulStepDiff `json:"step_diffs"`
 	SignCheck                WeightedFieldCheck   `json:"sign_check"`
 	ProductCheck             WeightedFieldCheck   `json:"product_check"`
+	ErrorTags                []string             `json:"error_tags,omitempty"`
 }
 
 func normSignMagOp(raw *string) string {
@@ -137,6 +138,10 @@ func normProductBits(raw string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
+	// 单字符输入（如 "0" 或 "1"）避免切片 b[1:] 为空导致 DiffBits 报错触发 L1 降级。
+	if len(b) == 1 {
+		return b, b, nil
+	}
 	return b[:1], b[1:], nil
 }
 
@@ -183,6 +188,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 	assumeOCRUncertain := req.AssumeMissingIsOCRUncertain && hasAnyParsedStep
 
 	stepDiffs := make([]SignMagMulStepDiff, 0, n)
+	errorTags := make([]string, 0, 4)
 	independentErrors := 0
 	carryExemptions := 0
 	ocrUncertain := 0
@@ -255,6 +261,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 				continue
 			}
 			independentErrors++
+			errorTags = appendUniqueTag(errorTags, "partial_product_error")
 			stepDiffs = append(stepDiffs, SignMagMulStepDiff{
 				Step:             stepIdx,
 				MultiplierBit:    stdBit,
@@ -371,6 +378,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 		} else {
 			status = StatusIndependentError
 			independentErrors++
+			errorTags = appendUniqueTag(errorTags, "partial_product_error")
 			earned = 0.0
 			deduct = stepWeight
 			mismatches = diffStdP.MismatchIndices
@@ -460,6 +468,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 				EarnedPoints: 0.0,
 			}
 			independentErrors++
+			errorTags = appendUniqueTag(errorTags, "sign_bit_error")
 			signDeduct = signWeight
 		}
 	} else {
@@ -507,6 +516,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 				EarnedPoints: 0.0,
 			}
 			independentErrors++
+			errorTags = appendUniqueTag(errorTags, "sign_bit_error")
 			signDeduct = signWeight
 		}
 	}
@@ -553,6 +563,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 				EarnedPoints: 0.0,
 			}
 			independentErrors++
+			errorTags = appendUniqueTag(errorTags, "final_product_error")
 			prodDeduct = prodWeight
 		}
 	} else {
@@ -572,6 +583,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 					EarnedPoints: 0.0,
 				}
 				independentErrors++
+				errorTags = appendUniqueTag(errorTags, "overflow_error")
 				prodDeduct = prodWeight
 			} else {
 				ocrUncertain++
@@ -589,7 +601,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 				}
 				prodDeduct = 0.0
 			}
-		} else if (stuSB == expSign || isZeroProduct) && stuMag == stdMag {
+		} else if (stuSB == expSign || isZeroProduct) && (stuMag == stdMag || (isZeroProduct && strings.Trim(stuMag, "0") == "")) {
 			productCheck = WeightedFieldCheck{
 				FieldCheckResult: FieldCheckResult{
 					FieldName:        "final_product",
@@ -604,7 +616,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 			}
 			prodDeduct = 0.0
 		} else if req.AllowCarryOverTolerance && (stuSB == expSign || isZeroProduct) && stuMag == coMag && coMag != stdMag {
-			// 最终乘积受前轮偏差影响仍扣结果分并标记 StatusIndependentError，与 independentErrors 计数口径保持一致。
+			// 最终乘积与前序错值连带推演结果一致，触发连带免扣，保留结果分。
 			bd, err := DiffBits(stdMag, stuMag)
 			if err != nil {
 				return nil, err
@@ -612,23 +624,25 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 			productCheck = WeightedFieldCheck{
 				FieldCheckResult: FieldCheckResult{
 					FieldName:         "final_product",
-					Status:            StatusIndependentError,
+					Status:            StatusCarryOverExempt,
 					ExpectedStandard:  strPtr(expProdStr),
 					ExpectedCarryOver: strPtr(coProdStr),
 					Actual:            strPtr(*req.FinalProduct),
 					BitDiff:           &bd,
-					Deducted:          true,
-					Message:           fmt.Sprintf("最终乘积受前轮偏差影响（%s vs 标准 %s），结果分未计入", *req.FinalProduct, expProdStr),
+					Deducted:          false,
+					Message:           fmt.Sprintf("最终乘积按前轮错值连带推演一致（%s vs 标准 %s），触发连带免扣", *req.FinalProduct, expProdStr),
 				},
 				WeightPoints: prodWeight,
-				EarnedPoints: 0.0,
+				EarnedPoints: prodWeight,
 			}
-			independentErrors++
-			prodDeduct = prodWeight
+			carryExemptions++
+			prodDeduct = 0.0
 		} else {
-			bd, err := DiffBits(stdMag, stuMag)
-			if err != nil {
-				return nil, err
+			var bdPtr *BitDiffResult
+			if stuMag != "" {
+				if bd, diffErr := DiffBits(stdMag, stuMag); diffErr == nil {
+					bdPtr = &bd
+				}
 			}
 			productCheck = WeightedFieldCheck{
 				FieldCheckResult: FieldCheckResult{
@@ -636,7 +650,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 					Status:           StatusIndependentError,
 					ExpectedStandard: strPtr(expProdStr),
 					Actual:           strPtr(*req.FinalProduct),
-					BitDiff:          &bd,
+					BitDiff:          bdPtr,
 					Deducted:         true,
 					Message:          fmt.Sprintf("最终乘积错误，标准答案应为 %s", expProdStr),
 				},
@@ -644,6 +658,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 				EarnedPoints: 0.0,
 			}
 			independentErrors++
+			errorTags = appendUniqueTag(errorTags, "final_product_error")
 			prodDeduct = prodWeight
 		}
 	}
@@ -662,11 +677,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 	passed := independentErrors == 0 && prodDeduct == 0
 	attentionReason := ""
 	if !passed {
-		if independentErrors > 0 {
-			attentionReason = fmt.Sprintf("L2 竖式检出 %d 处错位", independentErrors)
-		} else {
-			attentionReason = "L2 最终乘积受前轮偏差影响，待人工复核"
-		}
+		attentionReason = fmt.Sprintf("L2 竖式检出 %d 处错位", independentErrors)
 	}
 	if ocrUncertain > 0 {
 		ocrNote := fmt.Sprintf("%d 处 OCR 未识别（未扣分）", ocrUncertain)
@@ -703,5 +714,6 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 		StepDiffs:                stepDiffs,
 		SignCheck:                signCheck,
 		ProductCheck:             productCheck,
+		ErrorTags:                NormalizeErrorTags(errorTags),
 	}, nil
 }

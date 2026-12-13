@@ -70,8 +70,17 @@ type PipelinePerfReport struct {
 	ErrorTags                []string             `json:"error_tags,omitempty"`
 }
 
-// parsePipelineMetric 灵活解析学生作答的数值表达式（支持数字、小数、分数 a/b、百分数 57.5% 及常见单位后缀）。
+// parsePipelineMetric 兼容旧调用入口：自动识别并换算吞吐率（MIPS/条/μs -> 条/ns）、百分数及常见单位。
 func parsePipelineMetric(v any) (val float64, rawStr string, empty bool, err error) {
+	return parsePipelineMetricWithKind(v, "general", 0)
+}
+
+// parsePipelineMetricWithKind 按指标物理量纲（time / throughput / cpi / ratio / general）解析学生作答并换算到基准单位：
+// - time 基准单位：ns（支持 ns / μs / us / ms / s / ps，以及 周期/拍 按 clkNs 换算）
+// - throughput 基准单位：条/ns（1 MIPS = 1 条/μs = 1e-3 条/ns，1 GIPS = 1 条/ns）
+// - cpi 基准单位：周期/指令
+// - ratio 基准单位：无量纲比值（支持 % 除以 100）
+func parsePipelineMetricWithKind(v any, kind string, clkNs float64) (val float64, rawStr string, empty bool, err error) {
 	if v == nil {
 		return 0, "", true, nil
 	}
@@ -106,22 +115,106 @@ func parsePipelineMetric(v any) (val float64, rawStr string, empty bool, err err
 			isPercent = true
 			s = strings.TrimSuffix(strings.TrimSuffix(s, "%"), "％")
 		}
-		// 去除常见中文/英文物理单位后缀（仅在非百分数时处理，按后缀长度从长到短匹配避免误截断）。
+
+		// 按指标量纲匹配并换算物理单位后缀（后缀按长度从长到短排列，避免前缀误截断）。
+		unitFactor := 1.0
 		if !isPercent {
-			unitSuffixes := []string{
-				"条指令/ns", "周期/指令", "inst/ns", "周期/条",
-				"条/ns", "条/μs", "条/us", "MIPS", "mips",
-				"ns", "周期", "拍", "倍",
+			type unitRule struct {
+				suffix string
+				factor float64
+			}
+			var rules []unitRule
+			switch kind {
+			case "throughput":
+				rules = []unitRule{
+					{"条指令/ns", 1.0},
+					{"条指令/μs", 1e-3},
+					{"条指令/us", 1e-3},
+					{"条指令/ms", 1e-6},
+					{"条指令/s", 1e-9},
+					{"inst/ns", 1.0},
+					{"inst/μs", 1e-3},
+					{"inst/us", 1e-3},
+					{"inst/ms", 1e-6},
+					{"inst/s", 1e-9},
+					{"条/ns", 1.0},
+					{"条/μs", 1e-3},
+					{"条/us", 1e-3},
+					{"条/ms", 1e-6},
+					{"条/s", 1e-9},
+					{"gips", 1.0},
+					{"mips", 1e-3},
+					{"kips", 1e-6},
+					{"ips", 1e-9},
+				}
+			case "time":
+				cycFactor := 1.0
+				if clkNs > 0 {
+					cycFactor = clkNs
+				}
+				rules = []unitRule{
+					{"时钟周期", cycFactor},
+					{"cycles", cycFactor},
+					{"cycle", cycFactor},
+					{"周期", cycFactor},
+					{"拍", cycFactor},
+					{"ns", 1.0},
+					{"μs", 1e3},
+					{"us", 1e3},
+					{"ms", 1e6},
+					{"ps", 1e-3},
+					{"s", 1e9},
+				}
+			case "cpi":
+				rules = []unitRule{
+					{"cycles/inst", 1.0},
+					{"周期/指令", 1.0},
+					{"周期/条", 1.0},
+					{"cpi", 1.0},
+					{"周期", 1.0},
+					{"拍", 1.0},
+				}
+			case "ratio":
+				rules = []unitRule{
+					{"倍", 1.0},
+					{"x", 1.0},
+				}
+			default:
+				rules = []unitRule{
+					{"条指令/ns", 1.0},
+					{"条指令/μs", 1e-3},
+					{"条指令/us", 1e-3},
+					{"周期/指令", 1.0},
+					{"inst/ns", 1.0},
+					{"inst/μs", 1e-3},
+					{"inst/us", 1e-3},
+					{"周期/条", 1.0},
+					{"条/ns", 1.0},
+					{"条/μs", 1e-3},
+					{"条/us", 1e-3},
+					{"gips", 1.0},
+					{"mips", 1e-3},
+					{"kips", 1e-6},
+					{"ns", 1.0},
+					{"μs", 1e3},
+					{"us", 1e3},
+					{"ms", 1e6},
+					{"周期", 1.0},
+					{"拍", 1.0},
+					{"倍", 1.0},
+				}
 			}
 			lowerS := strings.ToLower(s)
-			for _, suffix := range unitSuffixes {
-				lowerSuffix := strings.ToLower(suffix)
+			for _, rule := range rules {
+				lowerSuffix := strings.ToLower(rule.suffix)
 				if strings.HasSuffix(lowerS, lowerSuffix) {
-					s = s[:len(s)-len(suffix)]
+					s = s[:len(s)-len(rule.suffix)]
+					unitFactor = rule.factor
 					break
 				}
 			}
 		}
+
 		if s == "" {
 			return 0, raw, false, fmt.Errorf("无法解析数值：%q", raw)
 		}
@@ -146,6 +239,8 @@ func parsePipelineMetric(v any) (val float64, rawStr string, empty bool, err err
 		}
 		if isPercent {
 			parsed /= 100.0
+		} else {
+			parsed *= unitFactor
 		}
 		return parsed, raw, false, nil
 	default:
@@ -154,10 +249,14 @@ func parsePipelineMetric(v any) (val float64, rawStr string, empty bool, err err
 	}
 }
 
-// withinPipelineTol 判断实测值与期望值是否在 1% 相对误差或 1e-3 绝对误差容限内。
+// withinPipelineTol 判断实测值与期望值是否在 1% 相对误差（配极小绝对下限 1e-9）容限内，
+// 避免小吞吐率数值（如 0.0005 条/ns）被过宽的固定绝对误差误放行。
 func withinPipelineTol(actual, expected float64) bool {
 	diff := math.Abs(actual - expected)
-	return diff <= 1e-3 || diff <= 1e-2*math.Abs(expected)
+	if expected == 0 {
+		return diff <= 1e-9
+	}
+	return diff <= math.Max(1e-9, 1e-2*math.Abs(expected))
 }
 
 func formatPipelineNum(v float64) string {
@@ -237,9 +336,13 @@ func VerifyPipelinePerf(req PipelinePerfRequest) (*PipelinePerfReport, error) {
 	expEfficiency := nonPipeTotalTime / (k * expTotalTime)
 	expCPI := (expTotalTime / expClk) / n
 
-	// 先解析学生时钟周期与总耗时，以便为后续派生指标构造连带基准。
-	stuClkVal, stuClkRaw, stuClkEmpty, stuClkErr := parsePipelineMetric(req.StudentClockCycleNs)
-	stuTimeVal, stuTimeRaw, stuTimeEmpty, stuTimeErr := parsePipelineMetric(req.StudentTotalTimeNs)
+	// 先解析学生时钟周期与总耗时（按对应物理量纲换算），以便为后续派生指标构造连带基准。
+	stuClkVal, stuClkRaw, stuClkEmpty, stuClkErr := parsePipelineMetricWithKind(req.StudentClockCycleNs, "time", 0)
+	effClkForTimeParse := expClk
+	if !stuClkEmpty && stuClkErr == nil && stuClkVal > 0 {
+		effClkForTimeParse = stuClkVal
+	}
+	stuTimeVal, stuTimeRaw, stuTimeEmpty, stuTimeErr := parsePipelineMetricWithKind(req.StudentTotalTimeNs, "time", effClkForTimeParse)
 
 	// 计算基于学生时钟周期的总耗时连带基准。
 	hasCarryTimeFromClk := !stuClkEmpty && stuClkErr == nil && stuClkVal > 0 && !withinPipelineTol(stuClkVal, expClk)
@@ -252,7 +355,7 @@ func VerifyPipelinePerf(req PipelinePerfRequest) (*PipelinePerfReport, error) {
 		}
 	}
 
-	// 计算吞吐率/加速比/效率的连带基准总耗时（优先采用学生自算总耗时，其次采用学生时钟周期推导值）。
+	// 计算吞吐率/加速比/效率/CPI 的连带基准总耗时（优先采用学生自算总耗时，其次采用学生时钟周期推导值）。
 	hasCarryTotalTime := false
 	carryTotalTime := 0.0
 	if !stuTimeEmpty && stuTimeErr == nil && stuTimeVal > 0 && !withinPipelineTol(stuTimeVal, expTotalTime) {
@@ -267,6 +370,7 @@ func VerifyPipelinePerf(req PipelinePerfRequest) (*PipelinePerfReport, error) {
 		fieldName string
 		cnName    string
 		errTag    string
+		kind      string
 		rawInput  any
 		expected  float64
 		carryExps []float64
@@ -283,6 +387,7 @@ func VerifyPipelinePerf(req PipelinePerfRequest) (*PipelinePerfReport, error) {
 		carryTPList   []float64
 		carrySpdList  []float64
 		carryEffList  []float64
+		carryCPIList  []float64
 	)
 	if hasCarryTimeFromClk {
 		carryTimeList = append(carryTimeList, carryTimeFromClk)
@@ -297,6 +402,11 @@ func VerifyPipelinePerf(req PipelinePerfRequest) (*PipelinePerfReport, error) {
 			carrySpdList = append(carrySpdList, carryNonPipeTotal/carryTotalTime)
 			carryEffList = append(carryEffList, carryNonPipeTotal/(k*carryTotalTime))
 		}
+		// CPI 连带基准：按学生自算总耗时与有效时钟周期推导 (T_stu / t_clk) / n。
+		carryCPIList = append(carryCPIList, (carryTotalTime/expClk)/n)
+		if !stuClkEmpty && stuClkErr == nil && stuClkVal > 0 {
+			carryCPIList = append(carryCPIList, (carryTotalTime/stuClkVal)/n)
+		}
 	}
 
 	allSpecs := []metricSpec{
@@ -304,6 +414,7 @@ func VerifyPipelinePerf(req PipelinePerfRequest) (*PipelinePerfReport, error) {
 			fieldName: "clock_cycle_ns",
 			cnName:    "流水线时钟周期",
 			errTag:    "clock_cycle_error",
+			kind:      "time",
 			rawInput:  req.StudentClockCycleNs,
 			expected:  expClk,
 			preParsed: true,
@@ -316,6 +427,7 @@ func VerifyPipelinePerf(req PipelinePerfRequest) (*PipelinePerfReport, error) {
 			fieldName: "total_time_ns",
 			cnName:    "流水线总执行时间",
 			errTag:    "total_time_error",
+			kind:      "time",
 			rawInput:  req.StudentTotalTimeNs,
 			expected:  expTotalTime,
 			carryExps: carryTimeList,
@@ -330,6 +442,7 @@ func VerifyPipelinePerf(req PipelinePerfRequest) (*PipelinePerfReport, error) {
 			fieldName: "throughput",
 			cnName:    "流水线吞吐率",
 			errTag:    "throughput_error",
+			kind:      "throughput",
 			rawInput:  req.StudentThroughput,
 			expected:  expThroughput,
 			carryExps: carryTPList,
@@ -339,6 +452,7 @@ func VerifyPipelinePerf(req PipelinePerfRequest) (*PipelinePerfReport, error) {
 			fieldName: "speedup",
 			cnName:    "流水线加速比",
 			errTag:    "speedup_error",
+			kind:      "ratio",
 			rawInput:  req.StudentSpeedup,
 			expected:  expSpeedup,
 			carryExps: carrySpdList,
@@ -348,6 +462,7 @@ func VerifyPipelinePerf(req PipelinePerfRequest) (*PipelinePerfReport, error) {
 			fieldName: "efficiency",
 			cnName:    "流水线效率",
 			errTag:    "efficiency_error",
+			kind:      "ratio",
 			rawInput:  req.StudentEfficiency,
 			expected:  expEfficiency,
 			carryExps: carryEffList,
@@ -357,12 +472,15 @@ func VerifyPipelinePerf(req PipelinePerfRequest) (*PipelinePerfReport, error) {
 			fieldName: "cpi",
 			cnName:    "流水线 CPI",
 			errTag:    "cpi_error",
+			kind:      "cpi",
 			rawInput:  req.StudentCPI,
 			expected:  expCPI,
+			carryExps: carryCPIList,
+			carryDesc: "基于学生自算总耗时与时钟周期推导的 CPI",
 		},
 	}
 
-	// 解析必考字段集合；若指定 required_fields，则必考项即使未作答也参与权重分配并按 missing 计 0 分。
+	// 解析必考字段集合；若未指定 required_fields，则采用默认核心必考字段（总耗时/吞吐率/加速比/效率），杜绝只答 1 项拿满分。
 	requiredSet := make(map[string]bool, len(req.RequiredFields))
 	validFields := map[string]bool{
 		"clock_cycle_ns": true,
@@ -382,23 +500,17 @@ func VerifyPipelinePerf(req PipelinePerfRequest) (*PipelinePerfReport, error) {
 		}
 		requiredSet[normRF] = true
 	}
+	if len(requiredSet) == 0 {
+		requiredSet["total_time_ns"] = true
+		requiredSet["throughput"] = true
+		requiredSet["speedup"] = true
+		requiredSet["efficiency"] = true
+	}
 
 	activeSpecs := make([]metricSpec, 0, len(allSpecs))
-	if len(requiredSet) > 0 {
-		for _, sp := range allSpecs {
-			if requiredSet[sp.fieldName] || sp.rawInput != nil {
-				activeSpecs = append(activeSpecs, sp)
-			}
-		}
-	} else {
-		// 未显式指定 required_fields 时：若学生至少提供了一个指标字段，则针对已提供字段计分；若全部为空，则全部记为缺失得 0 分。
-		for _, sp := range allSpecs {
-			if sp.rawInput != nil {
-				activeSpecs = append(activeSpecs, sp)
-			}
-		}
-		if len(activeSpecs) == 0 {
-			activeSpecs = allSpecs
+	for _, sp := range allSpecs {
+		if requiredSet[sp.fieldName] || sp.rawInput != nil {
+			activeSpecs = append(activeSpecs, sp)
 		}
 	}
 
@@ -427,7 +539,7 @@ func VerifyPipelinePerf(req PipelinePerfRequest) (*PipelinePerfReport, error) {
 		if sp.preParsed {
 			val, raw, empty, perr = sp.pVal, sp.pRaw, sp.pEmpty, sp.pErr
 		} else {
-			val, raw, empty, perr = parsePipelineMetric(sp.rawInput)
+			val, raw, empty, perr = parsePipelineMetricWithKind(sp.rawInput, sp.kind, effClkForTimeParse)
 		}
 
 		if empty {
@@ -569,6 +681,6 @@ func VerifyPipelinePerf(req PipelinePerfRequest) (*PipelinePerfReport, error) {
 		ExpectedEfficiency:   expEfficiency,
 		ExpectedCPI:          expCPI,
 		Checks:               checks,
-		ErrorTags:            errorTags,
+		ErrorTags:            NormalizeErrorTags(errorTags),
 	}, nil
 }

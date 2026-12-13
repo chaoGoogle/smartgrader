@@ -9,8 +9,8 @@ import (
 // TestRound39RouterNormalizationAndNewPlugins 验证插件名大小写/空白归一化与 8 个内置插件注册。
 func TestRound39RouterNormalizationAndNewPlugins(t *testing.T) {
 	plugins := ListPlugins()
-	if len(plugins) != 8 {
-		t.Fatalf("期望 8 个内置插件，实际 %d 个", len(plugins))
+	if len(plugins) != 10 {
+		t.Fatalf("期望 10 个内置插件，实际 %d 个", len(plugins))
 	}
 
 	// 测试大小写与首尾空格归一化路由到 cache_set_assoc。
@@ -41,6 +41,7 @@ func TestRound39RouterNormalizationAndNewPlugins(t *testing.T) {
 		"chip_words":                  4096,
 		"chip_word_bits":              8,
 		"max_score":                   10.0,
+		"required_fields":             []string{"word_groups", "bit_chips_per_group", "total_chips"},
 		"student_word_groups":         4,
 		"student_bit_chips_per_group": 2,
 		"student_total_chips":         8,
@@ -126,7 +127,7 @@ func TestRound39IEEE754Float_TolerancePowerNotationDecimalExpAndErrorTags(t *tes
 		t.Fatalf("VerifyIEEE754Float 失败：%v", err)
 	}
 	tagJoined := strings.Join(errRep.ErrorTags, ",")
-	for _, wantTag := range []string{"sign_error", "bias_offset_error", "decimal_conversion_error"} {
+	for _, wantTag := range []string{"符号位错误", "移码阶码错误", "十进制真值换算错误"} {
 		if !strings.Contains(tagJoined, wantTag) {
 			t.Fatalf("期望 error_tags 包含 %s，实际 %v", wantTag, errRep.ErrorTags)
 		}
@@ -161,6 +162,7 @@ func TestRound39PipelinePerf_RequiredFieldsBottleneckCarryOverAndUnits(t *testin
 		StageDelaysNs:      []float64{2, 3, 5, 2},
 		InstructionCount:   10,
 		TimingMode:         "bottleneck",
+		RequiredFields:     []string{"total_time_ns", "throughput"},
 		MaxScore:           10.0,
 		StudentTotalTimeNs: "57ns",
 		StudentThroughput:  "10/57 条/ns",
@@ -574,6 +576,7 @@ func TestRound39MemoryExpansion_ExactUnorderedRangesAndCarryOver(t *testing.T) {
 		TargetWordBits:          16,
 		ChipWords:               16384,
 		ChipWordBits:            8,
+		RequiredFields:          []string{"word_groups", "bit_chips_per_group", "total_chips"},
 		MaxScore:                20.0,
 		AllowCarryOverTolerance: true,
 		StudentWordGroups:       &wrongWG,
@@ -587,7 +590,7 @@ func TestRound39MemoryExpansion_ExactUnorderedRangesAndCarryOver(t *testing.T) {
 		t.Fatalf("期望总片数触发连带免扣（1 独立错 + 1 连带免扣），实际 %d / %d",
 			carryRep.TotalIndependentErrors, carryRep.TotalCarryOverExemptions)
 	}
-	if len(carryRep.ErrorTags) != 1 || carryRep.ErrorTags[0] != "word_groups_error" {
+	if len(carryRep.ErrorTags) != 1 || carryRep.ErrorTags[0] != "字扩展组数错误" {
 		t.Fatalf("期望 error_tags 为 [word_groups_error]，实际 %v", carryRep.ErrorTags)
 	}
 }

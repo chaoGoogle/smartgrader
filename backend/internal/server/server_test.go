@@ -295,8 +295,8 @@ func TestSettingsAdminAndSecretPreservation(t *testing.T) {
 	if masked.LLMAPIKey != "sk-l****1234" {
 		t.Fatalf("LLM key not masked properly: %q", masked.LLMAPIKey)
 	}
-	if !masked.MandatoryHumanReviewLocked || len(masked.VerifierPlugins) != 8 {
-		t.Fatalf("expected locked human review & 8 plugins, got %+v", masked)
+	if !masked.MandatoryHumanReviewLocked || len(masked.VerifierPlugins) != 10 {
+		t.Fatalf("expected locked human review & 10 plugins, got %+v", masked)
 	}
 
 	// Admin saves again with masked placeholders -> real secrets must be preserved
@@ -979,7 +979,7 @@ func TestRegradeGradePageAndConcurrencyGuards(t *testing.T) {
 		if len(body.Messages) >= 2 {
 			if _, isStr := body.Messages[1].Content.(string); !isStr {
 				if sys, ok := body.Messages[0].Content.(string); ok {
-					if strings.Contains(sys, "手绘电路图多模态视觉预检") {
+					if strings.Contains(sys, "多模态视觉预检") {
 						w.Header().Set("Content-Type", "application/json")
 						_ = json.NewEncoder(w).Encode(map[string]any{
 							"id": "vlm-l3-1",

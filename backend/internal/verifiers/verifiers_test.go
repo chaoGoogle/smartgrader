@@ -6,10 +6,10 @@ import (
 
 func TestListPlugins(t *testing.T) {
 	plugins := ListPlugins()
-	if len(plugins) != 8 {
-		t.Fatalf("expected 8 plugins, got %d", len(plugins))
+	if len(plugins) != 10 {
+		t.Fatalf("expected 10 plugins, got %d", len(plugins))
 	}
-	expected := []string{"sign_mag_mul", "booth_mul", "restoring_div", "cache_direct_map", "ieee754_float", "pipeline_perf", "cache_set_assoc", "memory_expansion"}
+	expected := []string{"sign_mag_mul", "booth_mul", "restoring_div", "cache_direct_map", "ieee754_float", "pipeline_perf", "cache_set_assoc", "memory_expansion", "virtual_mem_paging", "isa_addressing"}
 	for i, id := range expected {
 		if plugins[i].PluginID != id || !plugins[i].Enabled {
 			t.Errorf("plugin[%d] = %+v, want id=%s enabled=true", i, plugins[i], id)
@@ -68,22 +68,23 @@ func TestSignMagMulExactAndCarryOverAndError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Verify sign_mag_mul carry-over error: %v", err)
 	}
-	if res2["total_independent_errors"].(float64) != 2 {
-		t.Fatalf("expected 2 independent errors (step 2 + final_product), got %v", res2["total_independent_errors"])
+	// 第 40 轮修复：最终乘积与末轮连带结果一致时应触发 carry_over_exempt（不扣分、不计独立错误）
+	if res2["total_independent_errors"].(float64) != 1 {
+		t.Fatalf("expected 1 independent error (step 2 only), got %v", res2["total_independent_errors"])
 	}
-	if res2["total_carry_over_exemptions"].(float64) != 2 {
-		t.Fatalf("expected 2 carry-over exemptions, got %v", res2["total_carry_over_exemptions"])
+	if res2["total_carry_over_exemptions"].(float64) != 3 {
+		t.Fatalf("expected 3 carry-over exemptions (step 3 + step 4 + final_product), got %v", res2["total_carry_over_exemptions"])
 	}
-	// 30 - 5.5 (step 2) - 5.3 (final product affected by carry-over) = 19.2
-	if res2["total_score"].(float64) != 19.2 {
-		t.Fatalf("expected total_score=19.2, got %v", res2["total_score"])
+	// 30 - 5.5 (step 2) = 24.5
+	if res2["total_score"].(float64) != 24.5 {
+		t.Fatalf("expected total_score=24.5, got %v", res2["total_score"])
 	}
 	prodCheck := res2["product_check"].(map[string]any)
-	if prodCheck["status"] != string(StatusIndependentError) || prodCheck["deducted"] != true {
-		t.Fatalf("expected product_check independent_error & deducted=true, got %+v", prodCheck)
+	if prodCheck["status"] != string(StatusCarryOverExempt) || prodCheck["deducted"] != false {
+		t.Fatalf("expected product_check carry_over_exempt & deducted=false, got %+v", prodCheck)
 	}
-	if prodCheck["weight_points"].(float64) != 5.3 || prodCheck["earned_points"].(float64) != 0 {
-		t.Fatalf("expected product_check weight=5.3 earned=0, got %+v", prodCheck)
+	if prodCheck["weight_points"].(float64) != 5.3 || prodCheck["earned_points"].(float64) != 5.3 {
+		t.Fatalf("expected product_check weight=5.3 earned=5.3, got %+v", prodCheck)
 	}
 	if res2["needs_attention"] != true {
 		t.Fatal("expected needs_attention=true")
@@ -207,9 +208,9 @@ func TestCacheDirectMapVerifier(t *testing.T) {
 	if carryRes["total_independent_errors"].(float64) != 1 || carryRes["total_carry_over_exemptions"].(float64) != 1 {
 		t.Fatalf("expected 1 independent error + 1 carry-over exemption, got %+v", carryRes)
 	}
-	// 25 - 4 (missed dirty bit) - 2 (carry-over total capacity) = 19
-	if carryRes["total_score"].(float64) != 19.0 {
-		t.Fatalf("expected score=19.0, got %v", carryRes["total_score"])
+	// 第 40 轮修复：总容量触发连带免扣（Deducted: false）不再扣除 1/3 权重，25 - 4 (missed dirty bit) = 21.0
+	if carryRes["total_score"].(float64) != 21.0 {
+		t.Fatalf("expected score=21.0, got %v", carryRes["total_score"])
 	}
 }
 

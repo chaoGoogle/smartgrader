@@ -45,12 +45,19 @@ func coGradingPromptAddendum(coType COQuestionType) string {
 		return "【Cache 直接映射专项阅卷要点】核对 Tag / Index / Offset 三格地址位宽之和等于主存地址总位数，核查回写法下的有效位与脏位，允许 148K位 与 18.5KB 等价单位表述。"
 	case COTypeMemoryExpansion:
 		return "【主存扩展专项阅卷要点】核对芯片总片数、字扩展组数与位扩展每组片数、片内地址线与高位译码器输入（如 2/4 或 3/8 译码器）、片选 /CS 与读写控制 /WE 逻辑关系。"
+	case COTypeVirtualMem:
+		return "【虚拟存储与分页专项阅卷要点】逐项核对页内偏移位宽（log2 页大小）、虚页号 VPN 位宽、页框号 PFN 位宽、页表项数与页表总容量（区分 Byte/KB/MB 单位等价换算）；" +
+			"地址变换题核对查表/快表命中后页框号与页内偏移拼接所得物理地址 PA（允许 0x/H 等价写法）；有效访存时间 EAT 需核对同时查询与串行查询 TLB 两种约定（如 p*(t_tlb+t_mem)+(1-p)*(t_tlb+2*t_mem) 或并查公式），公式合理且数值等价均应给分。"
 	case COTypeHammingECC:
 		return "【海明码/纠错码专项阅卷要点】核对校验位数满足 2^k >= n + k + 1（或含全偶校验），校验位所在 2^i 位置、奇偶校验方程与指错字定位纠错结论，允许高低位编号习惯一致的等价推导。"
 	case COTypeISAAddressing:
-		return "【指令系统与寻址方式专项阅卷要点】核对有效地址 EA 计算公式（含 PC 自增后的相对寻址、变址/基址偏移与间接寻址）、操作码长度及扩展操作码编码空间核算。"
+		return "【指令系统与寻址方式专项阅卷要点】核对指令字长与各字段（操作码、寄存器号、形式地址）位宽；扩展操作码题需严谨核算逐级留出扩展点后的最大编码空间（如留出 k 个状态给下级，乘以地址码组合数得一地址/零地址最多条数）；" +
+			"寻址方式与有效地址 EA 题需重点核对相对寻址中 PC 自增（取指后 PC+指令长度）再加补码位移量、变址/基址寻址的寄存器与形式地址相加、间接寻址的二次访存语义，允许 0x/H 与大小写十六进制等价表示。"
 	case COTypeDatapathControl:
 		return "【数据通路与控制器专项阅卷要点】核对取指/译码/执行阶段微操作序列与关键控制信号（如 RegWrite、MemRead、ALUSrc、PCWrite），微程序题核对控存容量与水平/垂直微指令字段划分。"
+	case COTypeIODMAInterrupt:
+		return "【I/O、DMA 与中断系统专项阅卷要点】中断题核对中断响应条件（开中断、指令执行结束、无更高优先级）、中断隐指令（关中断、保存断点 PC、引出中断服务程序入口）、中断屏蔽字及嵌套执行时序；" +
+			"DMA 题核对预处理—数据传送—后处理三阶段、周期窃取（挪用）对总线与 CPU 的影响，以及 CPU 占用率/最大传输带宽核算（注意 B/s、KB/s、MB/s 与时钟周期换算）。"
 	case COTypeConceptCompare:
 		return "【计组概念对比专项阅卷要点】按题目要求的对比维度逐项核对双方特征是否成对准确表述，语义等价即可得分；仅单边描述或张冠李戴应扣减对应维度分值。"
 	case COTypeBinaryVertical:
@@ -75,12 +82,16 @@ func coRubricPromptAddendum(coType COQuestionType) string {
 		return "【Cache 直接映射采分点设计指导】建议拆分：三格地址结构框、Tag/Index/Offset 位宽推导、标记项位宽（含有效位与回写脏位）、Cache 总容量核算。"
 	case COTypeMemoryExpansion:
 		return "【主存扩展采分点设计指导】建议拆分：芯片数量与分组方案（ai_precheck）、译码器与高位地址输入（ai_precheck）、片选 /CS 连线、低位地址线与 /WE 并联、数据线高低位分接（human_visual）。"
+	case COTypeVirtualMem:
+		return "【虚拟存储分页采分点设计指导】建议拆分：页内偏移与虚页号/页框号位宽划分、单级/多级页表容量计算、逻辑地址到物理地址变换过程（PA 拼接）、TLB 命中下的有效访存时间 EAT 推导。"
 	case COTypeHammingECC:
 		return "【海明码/CRC 采分点设计指导】建议拆分：校验位个数与位置确定、各校验位方程与取值、接收码校验/指错字计算与纠错结果。"
 	case COTypeISAAddressing:
-		return "【指令与寻址采分点设计指导】建议拆分：指令字长与字段划分、扩展操作码编码范围、有效地址 EA 推导与最终操作数值。"
+		return "【指令与寻址采分点设计指导】建议拆分：指令字长与字段位宽划分、扩展操作码逐级编码空间计算（一地址/零地址最大条数）、寻址方式判定与有效地址 EA 推导（含 PC 自增时机）。"
 	case COTypeDatapathControl:
 		return "【数据通路与控制器采分点设计指导】建议拆分：数据通路关键部件/控制信号、微操作节拍序列、控存容量或微指令格式计算。"
+	case COTypeIODMAInterrupt:
+		return "【I/O、DMA 与中断采分点设计指导】建议拆分：中断隐指令与屏蔽字/嵌套顺序分析、DMA 传输阶段与周期窃取机制说明、CPU 开销占比或数据传输率计算。"
 	case COTypeConceptCompare:
 		return "【概念对比采分点设计指导】按核心对比维度拆分为独立采分项（每项明确双方对应特征），mode 设为 l1_semantic。"
 	case COTypeBinaryVertical:

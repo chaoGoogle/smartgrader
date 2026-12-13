@@ -22,18 +22,20 @@ type DivStepInput struct {
 
 // RestoringDivRequest 保存原码恢复余数除 / 加减交替除的题目与作答参数。
 type RestoringDivRequest struct {
-	X             string         `json:"x"`
-	Y             string         `json:"y"`
-	Mode          string         `json:"mode"`
-	MaxScore      float64        `json:"max_score"`
-	Steps         []DivStepInput `json:"steps"`
-	FinalQuotient *string        `json:"final_quotient,omitempty"`
+	X                       string         `json:"x"`
+	Y                       string         `json:"y"`
+	Mode                    string         `json:"mode"`
+	MaxScore                float64        `json:"max_score"`
+	AllowCarryOverTolerance bool           `json:"allow_carry_over_tolerance"`
+	Steps                   []DivStepInput `json:"steps"`
+	FinalQuotient           *string        `json:"final_quotient,omitempty"`
 }
 
 func defaultRestoringDivRequest() RestoringDivRequest {
 	return RestoringDivRequest{
-		Mode:     "non_restoring",
-		MaxScore: 25.0,
+		Mode:                    "non_restoring",
+		MaxScore:                25.0,
+		AllowCarryOverTolerance: true,
 	}
 }
 
@@ -69,6 +71,7 @@ type RestoringDivReport struct {
 	ExpectedQuotient         string              `json:"expected_quotient"`
 	StepDiffs                []DivStepDiff       `json:"step_diffs"`
 	QuotientCheck            *WeightedFieldCheck `json:"quotient_check,omitempty"`
+	ErrorTags                []string            `json:"error_tags,omitempty"`
 }
 
 // VerifyRestoringDiv 对原码定点小数恢复余数除 / 加减交替除执行逐轮确定性验算。
@@ -85,7 +88,7 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 		return nil, err
 	}
 
-	n := len(xFrac)
+	// 按 max(len(xFrac), len(yFrac)) 对齐小数位宽，避免 len(yFrac) > len(xFrac) 时商位被过早截断。
 	scale := len(xFrac)
 	if len(yFrac) > scale {
 		scale = len(yFrac)
@@ -93,6 +96,8 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 	if scale > 60 {
 		return nil, fmt.Errorf("定点除法小数位宽超出 60 位安全上限：%d", scale)
 	}
+	n := scale
+
 	xRaw, err := strconv.ParseInt(xFrac, 2, 64)
 	if err != nil {
 		return nil, err
@@ -163,22 +168,25 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 	itemWeights := scaleWeights(nominals, req.MaxScore)
 
 	stepDiffs := make([]DivStepDiff, 0, len(expectedQBits))
+	errorTags := make([]string, 0, 4)
 	independentErrors := 0
 	carryOverExemptions := 0
 	ocrUncertain := 0
 	totalEarned := 0.0
 
-	// 连带推演余数基准（基于前轮学生余数继续推演，支持连带免扣）。
+	// 连带推演余数基准（基于前轮学生余数继续推演，支持连带免扣）及学生商位序列。
 	coRem := absX - absY
 	remBitWidth := scale + 1
 	doubleRemBitWidth := scale + 2
 	step0RestoredRem := IntToTwos(absX, remBitWidth)
 	step0RestoredRemDouble := IntToTwos(absX, doubleRemBitWidth)
+	coQuotientBits := make([]string, 0, n)
 
 	for idx, expQ := range expectedQBits {
 		w := itemWeights[idx]
 		expR := expectedRems[idx]
 		expRDouble := IntToTwos(expectedRemVals[idx], doubleRemBitWidth)
+		isFinalStep := idx == len(expectedQBits)-1
 
 		var coExpQ, coExpR, coExpRDouble string
 		var coNextRem int64
@@ -221,6 +229,7 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 		stu, exists := stepMap[idx]
 		if !exists {
 			independentErrors++
+			errorTags = appendUniqueTag(errorTags, "quotient_bit_error")
 			stepDiffs = append(stepDiffs, DivStepDiff{
 				Step:              idx,
 				ExpectedQBit:      expQ,
@@ -231,6 +240,9 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 				DeductedPoints:    w,
 				Note:              fmt.Sprintf("第 %d 轮商位缺失（应为 %s）", idx, expQ),
 			})
+			if idx > 0 {
+				coQuotientBits = append(coQuotientBits, coExpQ)
+			}
 			coRem = coNextRem
 			continue
 		}
@@ -262,6 +274,9 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 				DeductedPoints:    0.0,
 				Note:              fmt.Sprintf("第 %d 轮包含非二进制噪声字符，暂不扣分，待人工核对", idx),
 			})
+			if idx > 0 {
+				coQuotientBits = append(coQuotientBits, coExpQ)
+			}
 			coRem = coNextRem
 			continue
 		}
@@ -274,7 +289,23 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 				remOK = true
 			}
 		}
+		// 加减交替法末步若余数为负，允许学生按教材规范再加 |Y| 恢复为正余数。
+		if !remOK && isFinalStep && req.Mode == "non_restoring" && expectedRemVals[idx] < 0 {
+			restoredFinal := IntToTwos(expectedRemVals[idx]+absY, remBitWidth)
+			restoredFinalDouble := IntToTwos(expectedRemVals[idx]+absY, doubleRemBitWidth)
+			if stuR == restoredFinal || (len(stuR) == doubleRemBitWidth && stuR == restoredFinalDouble) {
+				remOK = true
+			}
+		}
+
 		coRemOK := !hasRem || stuR == coExpR || (len(stuR) == doubleRemBitWidth && stuR == coExpRDouble)
+		if !coRemOK && isFinalStep && req.Mode == "non_restoring" && coNextRem < 0 {
+			coRestoredFinal := IntToTwos(coNextRem+absY, remBitWidth)
+			coRestoredFinalDouble := IntToTwos(coNextRem+absY, doubleRemBitWidth)
+			if stuR == coRestoredFinal || (len(stuR) == doubleRemBitWidth && stuR == coRestoredFinalDouble) {
+				coRemOK = true
+			}
+		}
 
 		if stuQ == expQ && remOK {
 			note := "商位正确"
@@ -294,7 +325,7 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 				DeductedPoints:    0.0,
 				Note:              note,
 			})
-		} else if idx > 0 && (coExpQ != expQ || coExpR != expR) && stuQ == coExpQ && coRemOK {
+		} else if req.AllowCarryOverTolerance && idx > 0 && (coExpQ != expQ || coExpR != expR) && stuQ == coExpQ && coRemOK {
 			carryOverExemptions++
 			totalEarned += w
 			stepDiffs = append(stepDiffs, DivStepDiff{
@@ -313,8 +344,10 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 			independentErrors++
 			var note string
 			if stuQ == expQ {
+				errorTags = appendUniqueTag(errorTags, "remainder_error")
 				note = fmt.Sprintf("第 %d 轮余数错（应为 %s，实填 %s）", idx, expR, stuR)
 			} else {
+				errorTags = appendUniqueTag(errorTags, "quotient_bit_error")
 				note = fmt.Sprintf("第 %d 轮商位错（应为 %s，实填 %s）", idx, expQ, stuQ)
 			}
 			stepDiffs = append(stepDiffs, DivStepDiff{
@@ -329,6 +362,14 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 				DeductedPoints:    w,
 				Note:              note,
 			})
+		}
+
+		if idx > 0 {
+			if len(stuQ) == 1 {
+				coQuotientBits = append(coQuotientBits, stuQ)
+			} else {
+				coQuotientBits = append(coQuotientBits, coExpQ)
+			}
 		}
 
 		// 若学生填写了合法单符号位或双符号位余数，以其作为下一轮连带推演基准。
@@ -360,6 +401,8 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 	}
 	fracQ := strings.Join(expectedQBits[1:], "")
 	expQuot := fmt.Sprintf("%s0.%s", signChar, fracQ)
+	coFracQ := strings.Join(coQuotientBits, "")
+	coExpQuot := fmt.Sprintf("%s0.%s", signChar, coFracQ)
 
 	qw := itemWeights[len(expectedQBits)]
 	var quotientCheck *WeightedFieldCheck
@@ -369,6 +412,7 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 		if parseErr != nil {
 			if errors.Is(parseErr, errProductOverflow) {
 				independentErrors++
+				errorTags = appendUniqueTag(errorTags, "overflow_error")
 				quotientCheck = &WeightedFieldCheck{
 					FieldCheckResult: FieldCheckResult{
 						FieldName:        "final_quotient",
@@ -416,8 +460,26 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 					WeightPoints: qw,
 					EarnedPoints: qw,
 				}
+			} else if req.AllowCarryOverTolerance && signOK && coFracQ != fracQ && ff == coFracQ {
+				// 最终商与学生各轮连带推演得到的商位序列完全一致，触发连带免扣。
+				carryOverExemptions++
+				totalEarned += qw
+				quotientCheck = &WeightedFieldCheck{
+					FieldCheckResult: FieldCheckResult{
+						FieldName:         "final_quotient",
+						Status:            StatusCarryOverExempt,
+						ExpectedStandard:  strPtr(expQuot),
+						ExpectedCarryOver: strPtr(coExpQuot),
+						Actual:            strPtr(sClean),
+						Deducted:          false,
+						Message:           fmt.Sprintf("最终商与各轮连带推演商位 %s 一致，触发连带免扣", coExpQuot),
+					},
+					WeightPoints: qw,
+					EarnedPoints: qw,
+				}
 			} else {
 				independentErrors++
+				errorTags = appendUniqueTag(errorTags, "final_quotient_error")
 				quotientCheck = &WeightedFieldCheck{
 					FieldCheckResult: FieldCheckResult{
 						FieldName:        "final_quotient",
@@ -434,6 +496,7 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 		}
 	} else {
 		independentErrors++
+		errorTags = appendUniqueTag(errorTags, "final_quotient_error")
 		quotientCheck = &WeightedFieldCheck{
 			FieldCheckResult: FieldCheckResult{
 				FieldName:        "final_quotient",
@@ -481,6 +544,7 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 		ExpectedQuotient:         expQuot,
 		StepDiffs:                stepDiffs,
 		QuotientCheck:            quotientCheck,
+		ErrorTags:                NormalizeErrorTags(errorTags),
 	}, nil
 }
 

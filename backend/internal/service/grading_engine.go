@@ -215,6 +215,9 @@ type gradeOutcome struct {
 	ActualStrategyID       string
 	ActualMode             AnalysisMode
 	VerifierFallbackReason string
+	PipelineStage          string
+	VerifierPlugin         string
+	OCRTruncated           bool
 }
 
 func gradeL1Text(ctx context.Context, q *model.AssignmentQuestion, text string, llmClient *LLMClient) gradeOutcome {
@@ -330,6 +333,7 @@ func applyLLMRefinementWithCOType(ctx context.Context, q *model.AssignmentQuesti
 			base.Diff = map[string]any{}
 		}
 		base.Diff["ocr_truncated"] = true
+		base.OCRTruncated = true
 	}
 	if res.Degraded {
 		base.Feedback = base.Feedback + "；LLM 语义精修不可用，保留基准"
@@ -361,6 +365,18 @@ func applyLLMRefinementWithCOType(ctx context.Context, q *model.AssignmentQuesti
 				missedAll = append(missedAll, d.Name)
 			}
 			base.Diff["missed_dimensions"] = missedAll
+		}
+		// 相关性门控提前返回时必须保留错因标签与 OCR 截断告警，防止关键诊断信息丢失。
+		if normTags := normalizeErrorTags(res.ErrorTags); len(normTags) > 0 {
+			base.Diff["error_tags"] = normTags
+		}
+		if res.OCRTruncated {
+			base.Diff["ocr_truncated"] = true
+			base.OCRTruncated = true
+			truncMsg := "学生作答过长发生 OCR 截断，请人工核对原文"
+			if !strings.Contains(base.AttentionReason, truncMsg) {
+				base.AttentionReason = base.AttentionReason + "；" + truncMsg
+			}
 		}
 		return base
 	}
@@ -427,8 +443,8 @@ func applyLLMRefinementWithCOType(ctx context.Context, q *model.AssignmentQuesti
 		base.AttentionReason = ""
 	}
 
-	if len(res.ErrorTags) > 0 {
-		base.Diff["error_tags"] = res.ErrorTags
+	if normTags := normalizeErrorTags(res.ErrorTags); len(normTags) > 0 {
+		base.Diff["error_tags"] = normTags
 	}
 	if len(res.DimensionScores) > 0 {
 		base.Diff["dimension_scores"] = res.DimensionScores
@@ -477,50 +493,23 @@ func shouldUseCacheVerifier(q *model.AssignmentQuestion) bool {
 	return false
 }
 
-var (
-	reCacheTag        = regexp.MustCompile(`(?i)(?:主存字块标记|主存标记|块标记|Tag)[^\d\n]{0,10}(\d+)`)
-	reCacheIdx        = regexp.MustCompile(`(?i)(?:Cache字块标记|Cache行号|Cache块号|组号|Index)[^\d\n]{0,10}(\d+)`)
-	reCacheOff        = regexp.MustCompile(`(?i)(?:字块内地址|块内地址|块内偏移|字节偏移|字内地址|Offset)[^\d\n]{0,10}(\d+)`)
-	reCacheEntryLine  = regexp.MustCompile(`标记项[^\n，,。；;]{0,60}`)
-	reCacheEntryNum   = regexp.MustCompile(`(\d+)\s*位`)
-	reCacheCapLine    = regexp.MustCompile(`总容量[^\n，,。；;]{0,80}`)
-	reCacheCapVal     = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?\s*[KkMmGg]?(?:位|bit|bits|KB|MB|B|b))`)
-)
-
-func extractCacheEntryBits(text string) (int, bool) {
-	clause := reCacheEntryLine.FindString(text)
-	if clause == "" {
-		return 0, false
-	}
-	// 若包含等号（如 "标记项 = 18 + 1 + 1 = 20 位"），优先取最右侧等号后的最终结果
-	if idx := strings.LastIndex(clause, "="); idx != -1 {
-		clause = clause[idx+1:]
-	}
-	matches := reCacheEntryNum.FindAllStringSubmatch(clause, -1)
-	if len(matches) == 0 {
-		return 0, false
-	}
-	v, err := strconv.Atoi(matches[len(matches)-1][1])
-	return v, err == nil
-}
-
-func extractCacheTotalCap(text string) (string, bool) {
-	clause := reCacheCapLine.FindString(text)
-	if clause == "" {
-		return "", false
-	}
-	// 若包含等号（如 "总容量 = 128K位 + 20K位 = 148K位"），优先取最右侧等号后的最终结果
-	if idx := strings.LastIndex(clause, "="); idx != -1 {
-		clause = clause[idx+1:]
-	}
-	matches := reCacheCapVal.FindAllStringSubmatch(clause, -1)
-	if len(matches) == 0 {
-		return "", false
-	}
-	return strings.TrimSpace(matches[len(matches)-1][1]), true
-}
-
+// gradeL1DiagramCalc 兼容旧入口，委托给带完整上下文与 3 阶段优雅降级机制的 gradeL1DiagramCalcWithContext。
 func gradeL1DiagramCalc(ctx context.Context, q *model.AssignmentQuestion, text string, llmClient *LLMClient) gradeOutcome {
+	return gradeL1DiagramCalcWithContext(AnalysisContext{
+		Ctx:            ctx,
+		LLMClient:      llmClient,
+		Question:       q,
+		Text:           text,
+		Classification: ClassifyCOQuestion(q),
+	})
+}
+
+// gradeL1DiagramCalcWithContext 执行 Cache 直接映射 3 阶段混合批改（Stage-1 正则 → Stage-2 LLM 补抽 → Stage-3 优雅降级 L1）。
+func gradeL1DiagramCalcWithContext(ac AnalysisContext) gradeOutcome {
+	q := ac.Question
+	text := ac.Text
+	llmClient := ac.LLMClient
+
 	payload := make(map[string]any, len(q.VerifierParams)+6)
 	for k, v := range q.VerifierParams {
 		payload[k] = v
@@ -529,7 +518,7 @@ func gradeL1DiagramCalc(ctx context.Context, q *model.AssignmentQuestion, text s
 	var tagBits, idxBits, offBits, entryBits *int
 	totalCap := ""
 
-	// 1. 优先用正则抽取（快速、零开销）；先剥离 Cache 块号段，避免「Cache字块标记」被 reCacheTag 的「块标记」分支误匹配
+	// Stage 1：正则抽取（先剥离 Cache 块号段，避免「Cache字块标记」被 reCacheTag 的「块标记」分支误匹配）
 	tagSearchText := reCacheIdx.ReplaceAllString(text, " ")
 	if m := reCacheTag.FindStringSubmatch(tagSearchText); len(m) == 2 {
 		if bits, err := strconv.Atoi(m[1]); err == nil {
@@ -553,25 +542,67 @@ func gradeL1DiagramCalc(ctx context.Context, q *model.AssignmentQuestion, text s
 		totalCap = capStr
 	}
 
-	// 2. 若正则抽取不完整且 LLM 可用，调用 LLM 结构化抽取补全手写多样表述，再交由确定性验算器精确算分
+	stage := PipelineStageRegex
+	llmAttempted := false
+	llmSucceeded := false
+	ocrTruncated := false
+
+	// Stage 2：正则抽取不完整且 LLM 可用时，触发 LLM 结构化补抽
 	if llmClient != nil && (tagBits == nil || idxBits == nil || offBits == nil || entryBits == nil || totalCap == "") {
-		if ext, ok := llmClient.ExtractCacheDirectMap(ctx, q, text); ok && ext != nil {
-			if tagBits == nil && ext.TagBits != nil {
-				tagBits = ext.TagBits
+		llmAttempted = true
+		if ext, ok := llmClient.ExtractCacheDirectMap(ac.Ctx, q, text); ext != nil {
+			if ext.OCRTruncated {
+				ocrTruncated = true
 			}
-			if idxBits == nil && ext.IndexBits != nil {
-				idxBits = ext.IndexBits
-			}
-			if offBits == nil && ext.OffsetBits != nil {
-				offBits = ext.OffsetBits
-			}
-			if entryBits == nil && ext.TagEntryBits != nil {
-				entryBits = ext.TagEntryBits
-			}
-			if totalCap == "" && ext.TotalCapacity != "" {
-				totalCap = ext.TotalCapacity
+			if ok {
+				added := false
+				if tagBits == nil && ext.TagBits != nil {
+					tagBits = ext.TagBits
+					added = true
+				}
+				if idxBits == nil && ext.IndexBits != nil {
+					idxBits = ext.IndexBits
+					added = true
+				}
+				if offBits == nil && ext.OffsetBits != nil {
+					offBits = ext.OffsetBits
+					added = true
+				}
+				if entryBits == nil && ext.TagEntryBits != nil {
+					entryBits = ext.TagEntryBits
+					added = true
+				}
+				if totalCap == "" && ext.TotalCapacity != "" {
+					totalCap = ext.TotalCapacity
+					added = true
+				}
+				if added {
+					llmSucceeded = true
+					stage = PipelineStageLLMExtract
+				}
 			}
 		}
+	}
+
+	hasAny := tagBits != nil || idxBits != nil || offBits != nil || entryBits != nil || totalCap != ""
+	stillIncomplete := tagBits == nil || idxBits == nil || offBits == nil || entryBits == nil || totalCap == ""
+
+	// Stage 3 优雅降级：全空或半提取且 LLM 补抽失败时，降级至 L1 语义批改而非强行判 0/低分
+	if !hasAny {
+		return fallbackToSpecializedL1(
+			ac,
+			"学生作答中未抽取到 Cache 直接映射位宽或容量字段，已降级 L1 语义批改",
+			verifiers.CacheDirectMapPluginID,
+			ocrTruncated,
+		)
+	}
+	if llmAttempted && !llmSucceeded && stillIncomplete {
+		return fallbackToSpecializedL1(
+			ac,
+			"Cache 直接映射正则仅部分提取且 LLM 补抽失败，已优雅降级至 L1 语义批改",
+			verifiers.CacheDirectMapPluginID,
+			ocrTruncated,
+		)
 	}
 
 	boxes := make([]map[string]any, 0, 3)
@@ -597,29 +628,17 @@ func gradeL1DiagramCalc(ctx context.Context, q *model.AssignmentQuestion, text s
 
 	report, err := verifiers.Verify(verifiers.CacheDirectMapPluginID, payload)
 	if err != nil {
-		return gradeOutcome{
-			Score:           0.0,
-			NeedsAttention:  true,
-			AttentionReason: "Cache 验算参数异常待人工核查",
-			Feedback:        fmt.Sprintf("本题验算参数存在异常（%v），已自动转入人工复核队列。", err),
-			Diff:            map[string]any{"error": err.Error()},
-		}
+		return fallbackToSpecializedL1(ac, err.Error(), verifiers.CacheDirectMapPluginID, ocrTruncated)
 	}
 
-	passed, _ := report["passed"].(bool)
-	suggestedScore := safeFloat(report["suggested_score"], 0)
-	summary, _ := report["summary"].(string)
-	attnReason := ""
-	if !passed {
-		attnReason = "Cache 位宽或回写脏位待复核"
-	}
-	return gradeOutcome{
-		Score:           suggestedScore,
-		NeedsAttention:  !passed,
-		AttentionReason: attnReason,
-		Feedback:        summary,
-		Diff:            report,
-	}
+	return buildHybridVerifierOutcome(
+		cacheDirectMapAnalyzer{}.ID(),
+		verifiers.CacheDirectMapPluginID,
+		stage,
+		ocrTruncated,
+		report,
+		"Cache 位宽或回写脏位待复核",
+	)
 }
 
 var (
@@ -831,8 +850,8 @@ func gradeL2LLMFallbackWithCOType(ctx context.Context, q *model.AssignmentQuesti
 	if res.Uncertain {
 		fallbackDiff["llm_uncertain"] = true
 	}
-	if len(res.ErrorTags) > 0 {
-		fallbackDiff["error_tags"] = res.ErrorTags
+	if normTags := normalizeErrorTags(res.ErrorTags); len(normTags) > 0 {
+		fallbackDiff["error_tags"] = normTags
 	}
 	if len(res.DimensionScores) > 0 {
 		fallbackDiff["dimension_scores"] = res.DimensionScores
@@ -855,6 +874,8 @@ func gradeL2LLMFallbackWithCOType(ctx context.Context, q *model.AssignmentQuesti
 		Diff:             fallbackDiff,
 		ActualStrategyID: "specialized_l1_llm",
 		ActualMode:       AnalysisModeSpecializedLLM,
+		PipelineStage:    PipelineStageLLMFallback,
+		OCRTruncated:     res.OCRTruncated,
 	}, true
 }
 
@@ -916,6 +937,8 @@ func gradeL2BinaryVerticalWithCOType(ctx context.Context, q *model.AssignmentQue
 	}
 	payload["max_score"] = q.MaxScore
 	extractOCRUncertain := false
+	ocrTruncated := false
+	stage := PipelineStageRegex
 
 	switch pluginID {
 	case verifiers.SignMagMulPluginID:
@@ -942,23 +965,49 @@ func gradeL2BinaryVerticalWithCOType(ctx context.Context, q *model.AssignmentQue
 		if pm := reL2Prod.FindStringSubmatch(text); len(pm) == 2 {
 			finalProd = pm[1]
 		}
-		// 多行手写竖式正则未命中时，先用 LLM 结构化抽取步骤表对接确定性验算器
+		// 多行手写竖式正则未命中时，先用 LLM 结构化抽取步骤表；即使 len(ext.Steps)==0 也保留符号位与最终乘积，避免丢失结论分
 		if len(steps) == 0 && llmClient != nil {
-			if ext, ok := llmClient.ExtractL2VerticalSteps(ctx, pluginID, q, text); ok && ext != nil && len(ext.Steps) > 0 {
-				steps = ext.Steps
-				if ext.OCRUncertain {
-					extractOCRUncertain = true
+			if ext, ok := llmClient.ExtractL2VerticalSteps(ctx, pluginID, q, text); ext != nil {
+				if ext.OCRTruncated {
+					ocrTruncated = true
 				}
-				if finalSign == "" && ext.FinalSignBit != "" {
-					finalSign = ext.FinalSignBit
-				}
-				if finalProd == "" && ext.FinalProduct != "" {
-					finalProd = ext.FinalProduct
+				if ok {
+					added := false
+					if len(ext.Steps) > 0 {
+						steps = ext.Steps
+						added = true
+					}
+					if ext.OCRUncertain {
+						extractOCRUncertain = true
+					}
+					if finalSign == "" && ext.FinalSignBit != "" {
+						finalSign = ext.FinalSignBit
+						added = true
+					}
+					if finalProd == "" && ext.FinalProduct != "" {
+						finalProd = ext.FinalProduct
+						added = true
+					}
+					if added {
+						stage = PipelineStageLLMExtract
+					}
 				}
 			}
 		}
-		if len(steps) == 0 {
+		if len(steps) == 0 && finalProd == "" && finalSign == "" {
 			if out, ok := gradeL2LLMFallbackWithCOType(ctx, q, text, llmClient, coType); ok {
+				out.VerifierPlugin = pluginID
+				out.VerifierFallbackReason = "未抽取到原码一位乘步骤与最终乘积，已降级 L1 语义批改"
+				if out.Diff != nil {
+					out.Diff["verifier_fallback_reason"] = out.VerifierFallbackReason
+					out.Diff["fallback_reason"] = out.VerifierFallbackReason
+				}
+				if ocrTruncated {
+					out.OCRTruncated = true
+					if out.Diff != nil {
+						out.Diff["ocr_truncated"] = true
+					}
+				}
 				return out
 			}
 			if !hasExplicitPlugin {
@@ -990,20 +1039,43 @@ func gradeL2BinaryVerticalWithCOType(ctx context.Context, q *model.AssignmentQue
 			finalProd = strings.TrimSpace(pm[1])
 		}
 		if len(steps) == 0 && llmClient != nil {
-			if ext, ok := llmClient.ExtractL2VerticalSteps(ctx, pluginID, q, text); ok && ext != nil {
-				if len(ext.Steps) > 0 {
-					steps = ext.Steps
+			if ext, ok := llmClient.ExtractL2VerticalSteps(ctx, pluginID, q, text); ext != nil {
+				if ext.OCRTruncated {
+					ocrTruncated = true
 				}
-				if ext.OCRUncertain {
-					extractOCRUncertain = true
-				}
-				if finalProd == "" && ext.FinalProduct != "" {
-					finalProd = ext.FinalProduct
+				if ok {
+					added := false
+					if len(ext.Steps) > 0 {
+						steps = ext.Steps
+						added = true
+					}
+					if ext.OCRUncertain {
+						extractOCRUncertain = true
+					}
+					if finalProd == "" && ext.FinalProduct != "" {
+						finalProd = ext.FinalProduct
+						added = true
+					}
+					if added {
+						stage = PipelineStageLLMExtract
+					}
 				}
 			}
 		}
 		if len(steps) == 0 {
 			if out, ok := gradeL2LLMFallbackWithCOType(ctx, q, text, llmClient, coType); ok {
+				out.VerifierPlugin = pluginID
+				out.VerifierFallbackReason = "未抽取到补码 Booth 乘法步骤，已降级 L1 语义批改"
+				if out.Diff != nil {
+					out.Diff["verifier_fallback_reason"] = out.VerifierFallbackReason
+					out.Diff["fallback_reason"] = out.VerifierFallbackReason
+				}
+				if ocrTruncated {
+					out.OCRTruncated = true
+					if out.Diff != nil {
+						out.Diff["ocr_truncated"] = true
+					}
+				}
 				return out
 			}
 			if !hasExplicitPlugin {
@@ -1021,20 +1093,43 @@ func gradeL2BinaryVerticalWithCOType(ctx context.Context, q *model.AssignmentQue
 	case verifiers.RestoringDivPluginID:
 		steps, finalQ := parseRestoringDiv(text)
 		if len(steps) == 0 && llmClient != nil {
-			if ext, ok := llmClient.ExtractL2VerticalSteps(ctx, pluginID, q, text); ok && ext != nil {
-				if len(ext.Steps) > 0 {
-					steps = ext.Steps
+			if ext, ok := llmClient.ExtractL2VerticalSteps(ctx, pluginID, q, text); ext != nil {
+				if ext.OCRTruncated {
+					ocrTruncated = true
 				}
-				if ext.OCRUncertain {
-					extractOCRUncertain = true
-				}
-				if finalQ == "" && ext.FinalQuotient != "" {
-					finalQ = ext.FinalQuotient
+				if ok {
+					added := false
+					if len(ext.Steps) > 0 {
+						steps = ext.Steps
+						added = true
+					}
+					if ext.OCRUncertain {
+						extractOCRUncertain = true
+					}
+					if finalQ == "" && ext.FinalQuotient != "" {
+						finalQ = ext.FinalQuotient
+						added = true
+					}
+					if added {
+						stage = PipelineStageLLMExtract
+					}
 				}
 			}
 		}
 		if len(steps) == 0 && finalQ == "" {
 			if out, ok := gradeL2LLMFallbackWithCOType(ctx, q, text, llmClient, coType); ok {
+				out.VerifierPlugin = pluginID
+				out.VerifierFallbackReason = "未抽取到定点除法步骤与最终商，已降级 L1 语义批改"
+				if out.Diff != nil {
+					out.Diff["verifier_fallback_reason"] = out.VerifierFallbackReason
+					out.Diff["fallback_reason"] = out.VerifierFallbackReason
+				}
+				if ocrTruncated {
+					out.OCRTruncated = true
+					if out.Diff != nil {
+						out.Diff["ocr_truncated"] = true
+					}
+				}
 				return out
 			}
 			if !hasExplicitPlugin {
@@ -1062,12 +1157,31 @@ func gradeL2BinaryVerticalWithCOType(ctx context.Context, q *model.AssignmentQue
 
 	report, err := verifiers.Verify(pluginID, payload)
 	if err != nil {
+		// L2 确定性验算器失败时纳入优雅降级机制，尝试交由 L1 语义批改兜底
+		if out, ok := gradeL2LLMFallbackWithCOType(ctx, q, text, llmClient, coType); ok {
+			out.VerifierPlugin = pluginID
+			out.VerifierFallbackReason = err.Error()
+			if out.Diff == nil {
+				out.Diff = map[string]any{}
+			}
+			out.Diff["verifier_fallback_reason"] = err.Error()
+			out.Diff["fallback_reason"] = err.Error()
+			if ocrTruncated {
+				out.OCRTruncated = true
+				out.Diff["ocr_truncated"] = true
+			}
+			return out
+		}
 		return gradeOutcome{
-			Score:           0.0,
-			NeedsAttention:  true,
-			AttentionReason: "L2 验算器参数异常待人工核查",
-			Feedback:        fmt.Sprintf("本题验算参数存在异常（%v），已自动转入人工复核队列。", err),
-			Diff:            map[string]any{"error": err.Error()},
+			Score:                  0.0,
+			NeedsAttention:         true,
+			AttentionReason:        "L2 验算器参数异常待人工核查",
+			Feedback:               fmt.Sprintf("本题验算参数存在异常（%v），已自动转入人工复核队列。", err),
+			Diff:                   map[string]any{"error": err.Error(), "fallback_reason": err.Error()},
+			PipelineStage:          PipelineStageLLMFallback,
+			VerifierPlugin:         pluginID,
+			VerifierFallbackReason: err.Error(),
+			OCRTruncated:           ocrTruncated,
 		}
 	}
 
@@ -1090,12 +1204,28 @@ func gradeL2BinaryVerticalWithCOType(ctx context.Context, q *model.AssignmentQue
 			attnReason = attnReason + "；" + uncMsg
 		}
 	}
+	if ocrTruncated {
+		report["ocr_truncated"] = true
+		needsAttn = true
+		truncMsg := "学生作答过长发生 OCR 截断，请人工核对原文"
+		if strings.TrimSpace(attnReason) == "" {
+			attnReason = truncMsg
+		} else if !strings.Contains(attnReason, truncMsg) {
+			attnReason = attnReason + "；" + truncMsg
+		}
+	}
+	if rawTags := asStringSlice(report["error_tags"]); len(rawTags) > 0 {
+		report["error_tags"] = normalizeErrorTags(rawTags)
+	}
 	return gradeOutcome{
 		Score:           suggestedScore,
 		NeedsAttention:  needsAttn,
 		AttentionReason: attnReason,
 		Feedback:        summary,
 		Diff:            report,
+		PipelineStage:   stage,
+		VerifierPlugin:  pluginID,
+		OCRTruncated:    ocrTruncated,
 	}
 }
 
@@ -1793,8 +1923,8 @@ func parseSubmissionPageImage(
 }
 
 var (
-	reAlnumTok = regexp.MustCompile(`[a-z0-9]{2,}`)
-	reZhRun          = regexp.MustCompile(`[\x{4e00}-\x{9fa5}]{2,}`)
+	reAlnumTok          = regexp.MustCompile(`[a-z0-9]{2,}`)
+	reZhRun             = regexp.MustCompile(`[\x{4e00}-\x{9fa5}]{2,}`)
 	l3PrecheckStopwords = map[string]bool{
 		"画出": true, "正确": true, "标明": true, "标注": true, "接入": true,
 		"器件": true, "连接": true, "位置": true, "预检": true, "分别": true,
@@ -2082,7 +2212,7 @@ func matchQuestionsToPages(ctx context.Context, questions []model.AssignmentQues
 	pageSlices := make([][]questionTextSlice, len(pages))
 	pageHasAnyAnchor := make([]bool, len(pages))
 	for p := range pages {
-		pageSlices[p] = splitQuestionTexts(questions, pages[p].Blocks, pages[p].FullText)
+		pageSlices[p] = splitPageQuestionsWithLLMFallback(ctx, questions, pages[p].Blocks, pages[p].FullText, llmClient)
 		for _, sl := range pageSlices[p] {
 			if sl.Matched {
 				pageHasAnyAnchor[p] = true
@@ -2273,15 +2403,7 @@ func persistSubmissionGradesMultiPage(
 			continue
 		}
 		pRes := pages[targetPage]
-		slices := splitQuestionTexts(questions, pRes.Blocks, pRes.FullText)
-		sl := slices[idx]
-		if strings.TrimSpace(sl.Text) == "" && strings.TrimSpace(pRes.FullText) != "" {
-			var bbox []float64
-			if len(pRes.Blocks) > 0 {
-				bbox = pRes.Blocks[0].BlockBBox
-			}
-			sl = questionTextSlice{Text: strings.TrimSpace(pRes.FullText), BBox: bbox}
-		}
+		_, sl, _ := resolveQuestionSliceOnPage(ctx, questions, idx, pRes.Blocks, pRes.FullText, llmClient, false)
 		matched[idx] = matchedQuestionPage{
 			pageArrayIdx: targetPage,
 			pageIndex:    pRes.PageIndex,
@@ -2387,13 +2509,7 @@ func persistSubmissionGradesMultiPage(
 		return fmt.Errorf("clear old grades: %w", err)
 	}
 
-	totalDraft := 0.0
-	priorityScore := 0.0
-	priorityTags := make([]string, 0, 4)
-	if len(failedPageNums) > 0 {
-		priorityScore += 80.0
-		priorityTags = append(priorityTags, fmt.Sprintf("部分页OCR失败(%s)", partialFailedSummary))
-	}
+	summaryItems := make([]submissionGradeSummaryItem, 0, len(prepared))
 
 	for _, pg := range prepared {
 		extractedBytes, _ := json.Marshal(map[string]any{
@@ -2457,41 +2573,16 @@ func persistSubmissionGradesMultiPage(
 			return fmt.Errorf("insert question grade: %w", err)
 		}
 
-		totalDraft += pg.outcome.Score
-		if pg.outcome.NeedsAttention {
-			if pg.tier == model.TierL2BinaryVertical {
-				priorityScore += 30.0
-			} else {
-				priorityScore += 20.0
-			}
-			if pg.outcome.AttentionReason != "" && len(priorityTags) < 4 {
-				priorityTags = append(priorityTags, pg.outcome.AttentionReason)
-			}
-		}
+		summaryItems = append(summaryItems, submissionGradeSummaryItem{
+			Score:           pg.outcome.Score,
+			NeedsAttention:  pg.outcome.NeedsAttention,
+			AttentionReason: pg.outcome.AttentionReason,
+			CapabilityTier:  pg.tier,
+		})
 	}
 
-	totalDraft = round1Service(totalDraft)
-	tagsJSON, _ := json.Marshal(priorityTags)
-
-	if sub.ReviewStatus == model.StatusTeacherConfirmed {
-		_, err = tx.Exec(
-			`UPDATE submissions
-			    SET ai_draft_total = ?, final_total = NULL, review_status = ?,
-			        priority_score = ?, priority_tags_json = ?,
-			        confirmed_at = NULL, teacher_comment = ''
-			  WHERE id = ?`,
-			totalDraft, model.StatusAIDraft, priorityScore, string(tagsJSON), sub.ID,
-		)
-	} else {
-		_, err = tx.Exec(
-			`UPDATE submissions
-			    SET ai_draft_total = ?, final_total = NULL, review_status = ?,
-			        priority_score = ?, priority_tags_json = ?, confirmed_at = NULL
-			  WHERE id = ?`,
-			totalDraft, model.StatusAIDraft, priorityScore, string(tagsJSON), sub.ID,
-		)
-	}
-	if err != nil {
+	summary := computeSubmissionSummary(summaryItems, failedPageNums)
+	if err := updateSubmissionSummaryTx(tx, sub.ID, summary, sub.ReviewStatus == model.StatusTeacherConfirmed); err != nil {
 		return fmt.Errorf("update submission draft: %w", err)
 	}
 

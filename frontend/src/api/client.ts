@@ -93,7 +93,31 @@ export interface AnalyticsTierStat {
   weak_count: number;
 }
 
-/** 按 12 类计组细分题型聚合的学情分布与高频错因统计。 */
+/** 带频次与占比的高频错因标签统计。 */
+export interface ErrorTagStat {
+  tag: string;
+  count: number;
+  rate_pct: number;
+}
+
+/** 批改流水线降级原因统计项。 */
+export interface AnalyticsPipelineFallbackReason {
+  reason: string;
+  count: number;
+}
+
+/** 批改流水线健康度与三阶段分布统计。 */
+export interface AnalyticsPipelineStats {
+  total_graded_count: number;
+  verifier_hit_count: number;
+  verifier_hit_rate_pct: number;
+  fallback_count: number;
+  fallback_rate_pct: number;
+  stage_counts: Record<string, number>;
+  top_fallback_reasons: AnalyticsPipelineFallbackReason[];
+}
+
+/** 按 14 类计组细分题型聚合的学情分布与高频错因统计。 */
 export interface AnalyticsCOTypeStat {
   co_question_type: string;
   question_count: number;
@@ -101,6 +125,7 @@ export interface AnalyticsCOTypeStat {
   avg_score_rate_pct: number;
   weak_question_count: number;
   top_error_tags: string[];
+  error_tag_stats?: ErrorTagStat[];
 }
 
 /** 逐题学情统计行。 */
@@ -118,16 +143,20 @@ export interface AnalyticsQuestionRow {
   needs_attention_count?: number;
   teacher_adjusted_count?: number;
   top_missed_points?: AnalyticsMissedPoint[];
+  top_error_tags?: string[];
+  error_tag_stats?: ErrorTagStat[];
   advice: string;
 }
 
 export interface AnalyticsResponse {
   summary: AssignmentSummary;
   confirmed_avg_score: number;
+  avg_score_rate_pct?: number;
   stats_scope?: 'all' | 'confirmed';
   question_stats: AnalyticsQuestionRow[];
   co_tier_stats?: AnalyticsTierStat[];
   co_type_stats?: AnalyticsCOTypeStat[];
+  pipeline_stats?: AnalyticsPipelineStats;
   student_rows: Array<{
     submission_id: number;
     student_no: string;
@@ -202,10 +231,33 @@ export interface UploadProgressState {
 export interface AnalysisProfile {
   strategy_id?: string;
   mode?: string;
+  pipeline_stage?: string;
   classification_source?: string;
   confidence?: number;
+  classification_confidence?: number;
+  grading_confidence?: number;
   matched_rules?: string[];
   prompt_profile?: string;
+  verifier_fallback_reason?: string;
+}
+
+/** 确定性验算器单项字段核查结果（对齐后端 WeightedFieldCheck，同时保留历史旧字段兼容）。 */
+export interface VerifierCheckItem {
+  // 后端规范输出字段
+  field_name?: string;
+  expected_standard?: string | number | null;
+  expected_carry_over?: string | number | null;
+  actual?: unknown;
+  earned_points?: number;
+  weight_points?: number;
+  status?: string;
+  message?: string;
+  deducted?: boolean;
+  // 历史旧字段兼容
+  field?: string;
+  label?: string;
+  expected?: unknown;
+  note?: string;
 }
 
 /** 确定性验算器与智能判分器输出的统一诊断差异结构（保留旧字段兼容历史数据）。 */
@@ -214,16 +266,8 @@ export interface VerifierDiff {
   analysis_profile?: AnalysisProfile;
   plugin_id?: string;
   plugin_name?: string;
-  checks?: Array<{
-    field?: string;
-    label?: string;
-    expected?: unknown;
-    actual?: unknown;
-    status?: string;
-    weight_points?: number;
-    earned_points?: number;
-    note?: string;
-  }>;
+  pipeline_stage?: string;
+  checks?: VerifierCheckItem[];
   // Cache 直接映射 / 组相联映射
   expected_tag_bits?: number;
   expected_index_bits?: number;
@@ -231,6 +275,7 @@ export interface VerifierDiff {
   expected_offset_bits?: number;
   expected_tag_entry_bits?: number;
   expected_total_bits?: number;
+  expected_total_capacity_bits?: number;
   expected_total_kbits_label?: string;
   expected_hits?: number;
   expected_hit_rate?: number;
@@ -256,12 +301,36 @@ export interface VerifierDiff {
   expected_word_groups?: number;
   expected_bit_chips_per_group?: number;
   expected_total_chips?: number;
+  expected_chip_addr_lines?: number;
+  expected_total_addr_lines?: number;
+  expected_decoder_inputs?: number;
   expected_group_ranges?: string[];
+  // 虚存分页地址变换（virtual_mem_paging）
+  expected_vpn_bits?: number;
+  expected_ppn_bits?: number;
+  expected_page_offset_bits?: number;
+  expected_page_table_entries?: number;
+  expected_page_table_size_bytes?: number;
+  expected_page_table_size_label?: string;
+  expected_physical_addr?: string;
+  // 指令系统与寻址方式（isa_addressing）
+  expected_opcode_bits?: number;
+  expected_addr_bits?: number;
+  expected_effective_addr?: string;
+  expected_operand_value?: string;
+  expected_max_instructions?: number;
   // L2 二进制竖式乘除
   x_twos?: string;
   neg_x_twos?: string;
   y_twos?: string;
   expected_product_twos?: string;
+  expected_product?: string;
+  expected_product_sign_mag?: string;
+  expected_product_bits?: string;
+  overflow?: boolean;
+  expected_quotient?: string;
+  expected_remainder?: string;
+  expected_quotient_sign?: string;
   total_independent_errors?: number;
   total_carry_over_exemptions?: number;
   total_ocr_uncertain?: number;

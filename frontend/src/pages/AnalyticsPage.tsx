@@ -3,6 +3,7 @@ import { Alert, Card, Empty, Input, Progress, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
   AnalyticsCOTypeStat,
+  AnalyticsPipelineStats,
   AnalyticsResponse,
   AnalyticsTierStat,
   AssignmentDetail,
@@ -19,9 +20,13 @@ import {
   formatStudentClassLabel,
 } from '../utils/roster';
 import {
+  CO_TYPE_TEACHING_ADVICE,
+  PIPELINE_STAGE_META,
+  PIPELINE_STAGE_ORDER,
   getAnalysisStrategyMeta,
   getCOErrorTagLabel,
   getCOTypeMeta,
+  type COQuestionType,
 } from '../utils/coProfiles';
 
 interface AnalyticsPageProps {
@@ -47,6 +52,7 @@ export function AnalyticsPage({
   const [scopedStats, setScopedStats] = useState<AnalyticsResponse['question_stats'] | null>(null);
   const [scopedTierStats, setScopedTierStats] = useState<AnalyticsTierStat[] | null>(null);
   const [scopedCOTypeStats, setScopedCOTypeStats] = useState<AnalyticsCOTypeStat[] | null>(null);
+  const [scopedPipelineStats, setScopedPipelineStats] = useState<AnalyticsPipelineStats | null>(null);
   const [distViewMode, setDistViewMode] = useState<'co_type' | 'tier'>('co_type');
   const [activeDistFilter, setActiveDistFilter] = useState<{
     kind: 'co_type' | 'tier';
@@ -71,6 +77,7 @@ export function AnalyticsPage({
     setScopedStats(null);
     setScopedTierStats(null);
     setScopedCOTypeStats(null);
+    setScopedPipelineStats(null);
   }, [analytics]);
 
   useEffect(() => {
@@ -135,7 +142,11 @@ export function AnalyticsPage({
         title: '题目与题型',
         key: 'title',
         render: (_v, qs) => {
-          const meta = getAnalysisStrategyMeta(qs.capability_tier, qs.verifier_plugin);
+          const meta = getAnalysisStrategyMeta(
+            qs.capability_tier,
+            qs.verifier_plugin,
+            qs.co_question_type,
+          );
           return (
             <div>
               <div className="font-medium text-slate-900">{qs.title}</div>
@@ -383,6 +394,7 @@ export function AnalyticsPage({
       setScopedStats(null);
       setScopedTierStats(null);
       setScopedCOTypeStats(null);
+      setScopedPipelineStats(null);
       setScopeLoading(false);
       return;
     }
@@ -396,6 +408,7 @@ export function AnalyticsPage({
         setScopedStats(res.question_stats);
         setScopedTierStats(res.co_tier_stats ?? null);
         setScopedCOTypeStats(res.co_type_stats ?? null);
+        setScopedPipelineStats(res.pipeline_stats ?? null);
       }
     } catch (err) {
       if (controller.signal.aborted || !mountedRef.current || reqSeq !== scopeReqSeqRef.current) {
@@ -415,25 +428,27 @@ export function AnalyticsPage({
   };
   const displayedQuestionStats = scopedStats ?? question_stats;
 
-  // 按计组能力分级汇总（优先使用后端 co_tier_stats，无返回时由逐题统计前端兜底聚合）
+  // 按计组能力分级汇总（优先使用后端 co_tier_stats，无返回时按总满分加权前端兜底聚合）
   const displayedTierStats: AnalyticsTierStat[] = (() => {
     const raw = scopedTierStats ?? analytics.co_tier_stats;
     if (raw && raw.length > 0) return raw;
     const buckets = new Map<
       string,
-      { questionCount: number; gradedCount: number; rateSum: number; weakCount: number }
+      { questionCount: number; gradedCount: number; scoreSum: number; maxSum: number; weakCount: number }
     >();
     for (const qs of displayedQuestionStats) {
       const b = buckets.get(qs.capability_tier) ?? {
         questionCount: 0,
         gradedCount: 0,
-        rateSum: 0,
+        scoreSum: 0,
+        maxSum: 0,
         weakCount: 0,
       };
       b.questionCount += 1;
       if ((qs.graded_count ?? 0) > 0) {
         b.gradedCount += 1;
-        b.rateSum += qs.score_rate_pct;
+        b.scoreSum += qs.avg_score * (qs.graded_count || 1);
+        b.maxSum += qs.max_score * (qs.graded_count || 1);
         if (qs.score_rate_pct < 70) b.weakCount += 1;
       }
       buckets.set(qs.capability_tier, b);
@@ -442,31 +457,33 @@ export function AnalyticsPage({
       capability_tier: tier,
       question_count: b.questionCount,
       graded_question_count: b.gradedCount,
-      avg_score_rate_pct: b.gradedCount > 0 ? Math.round((b.rateSum / b.gradedCount) * 10) / 10 : 0,
+      avg_score_rate_pct: b.maxSum > 0 ? Math.round((b.scoreSum / b.maxSum) * 1000) / 10 : 0,
       weak_count: b.weakCount,
     }));
   })();
 
-  // 按 12 类计组细分题型汇总（优先使用后端 co_type_stats，无返回时按逐题 co_question_type 前端兜底聚合）
+  // 按 14 类计组细分题型汇总（优先使用后端 co_type_stats，无返回时按总满分加权前端兜底聚合）
   const displayedCOTypeStats: AnalyticsCOTypeStat[] = (() => {
     const raw = scopedCOTypeStats ?? analytics.co_type_stats;
     if (raw && raw.length > 0) return raw;
     const buckets = new Map<
       string,
-      { questionCount: number; gradedCount: number; rateSum: number; weakCount: number }
+      { questionCount: number; gradedCount: number; scoreSum: number; maxSum: number; weakCount: number }
     >();
     for (const qs of displayedQuestionStats) {
       if (!qs.co_question_type) continue;
       const b = buckets.get(qs.co_question_type) ?? {
         questionCount: 0,
         gradedCount: 0,
-        rateSum: 0,
+        scoreSum: 0,
+        maxSum: 0,
         weakCount: 0,
       };
       b.questionCount += 1;
       if ((qs.graded_count ?? 0) > 0) {
         b.gradedCount += 1;
-        b.rateSum += qs.score_rate_pct;
+        b.scoreSum += qs.avg_score * (qs.graded_count || 1);
+        b.maxSum += qs.max_score * (qs.graded_count || 1);
         if (qs.score_rate_pct < 70) b.weakCount += 1;
       }
       buckets.set(qs.co_question_type, b);
@@ -475,13 +492,43 @@ export function AnalyticsPage({
       co_question_type: coType,
       question_count: b.questionCount,
       graded_question_count: b.gradedCount,
-      avg_score_rate_pct: b.gradedCount > 0 ? Math.round((b.rateSum / b.gradedCount) * 10) / 10 : 0,
+      avg_score_rate_pct: b.maxSum > 0 ? Math.round((b.scoreSum / b.maxSum) * 1000) / 10 : 0,
       weak_question_count: b.weakCount,
       top_error_tags: [],
     }));
   })();
 
-  // 若暂无 12 类细分题型数据则自动回退到按能力分级视图
+  const displayedPipelineStats = scopedPipelineStats ?? analytics.pipeline_stats ?? null;
+
+  // 针对薄弱 CO 题型生成数据驱动的教学讲评建议
+  const weakCOTypeRecommendations = displayedCOTypeStats
+    .filter((cs) => cs.graded_question_count > 0 && (cs.avg_score_rate_pct < 70 || cs.weak_question_count > 0))
+    .sort((a, b) => a.avg_score_rate_pct - b.avg_score_rate_pct)
+    .map((cs) => {
+      const coMeta = getCOTypeMeta(cs.co_question_type);
+      const tagStats =
+        Array.isArray(cs.error_tag_stats) && cs.error_tag_stats.length > 0
+          ? cs.error_tag_stats.slice(0, 3)
+          : (cs.top_error_tags ?? []).slice(0, 3).map((tag) => ({ tag, count: 0, rate_pct: 0 }));
+      const baseAdvice =
+        CO_TYPE_TEACHING_ADVICE[coMeta.value as COQuestionType] || CO_TYPE_TEACHING_ADVICE.general;
+      const topLabels = tagStats.map((t) => getCOErrorTagLabel(t.tag)).filter(Boolean);
+      const adviceText =
+        topLabels.length > 0
+          ? `高频错因集中在「${topLabels.join('」「')}」。${baseAdvice}`
+          : baseAdvice;
+      return {
+        coType: cs.co_question_type,
+        coMeta,
+        avgRate: cs.avg_score_rate_pct,
+        weakCount: cs.weak_question_count,
+        questionCount: cs.question_count,
+        tagStats,
+        adviceText,
+      };
+    });
+
+  // 若暂无 14 类细分题型数据则自动回退到按能力分级视图
   const effectiveDistMode: 'co_type' | 'tier' =
     distViewMode === 'co_type' && displayedCOTypeStats.length > 0 ? 'co_type' : 'tier';
 
@@ -631,7 +678,7 @@ export function AnalyticsPage({
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  按 12 类计组题型
+                  按 14 类计组题型
                 </button>
                 <button
                   type="button"
@@ -713,14 +760,38 @@ export function AnalyticsPage({
                         </span>
                       )}
                     </div>
-                    {Array.isArray(cs.top_error_tags) && cs.top_error_tags.length > 0 && (
-                      <div className="mt-2 flex flex-wrap gap-1 border-t border-slate-200/70 pt-2">
-                        {cs.top_error_tags.map((tag) => (
-                          <Tag key={tag} color="volcano" className="!mr-0 !text-[10px]">
-                            {getCOErrorTagLabel(tag)}
-                          </Tag>
+                    {Array.isArray(cs.error_tag_stats) && cs.error_tag_stats.length > 0 ? (
+                      <div className="mt-2 space-y-1.5 border-t border-slate-200/70 pt-2">
+                        {cs.error_tag_stats.slice(0, 3).map((st) => (
+                          <div key={st.tag} className="space-y-0.5">
+                            <div className="flex items-center justify-between gap-2 text-[11px]">
+                              <span className="truncate font-medium text-rose-800" title={getCOErrorTagLabel(st.tag)}>
+                                {getCOErrorTagLabel(st.tag)}
+                              </span>
+                              <span className="shrink-0 font-mono text-[10px] text-slate-600">
+                                {st.count}次 · {st.rate_pct}%
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-rose-100">
+                              <div
+                                className="h-full rounded-full bg-rose-500 transition-all"
+                                style={{ width: `${Math.min(100, Math.max(4, st.rate_pct))}%` }}
+                              />
+                            </div>
+                          </div>
                         ))}
                       </div>
+                    ) : (
+                      Array.isArray(cs.top_error_tags) &&
+                      cs.top_error_tags.length > 0 && (
+                        <div className="mt-2 flex flex-wrap gap-1 border-t border-slate-200/70 pt-2">
+                          {cs.top_error_tags.map((tag) => (
+                            <Tag key={tag} color="volcano" className="!mr-0 !text-[10px]">
+                              {getCOErrorTagLabel(tag)}
+                            </Tag>
+                          ))}
+                        </div>
+                      )
                     )}
                   </button>
                 );
@@ -801,6 +872,127 @@ export function AnalyticsPage({
               })}
             </div>
           )}
+        </Card>
+      )}
+
+      {/* 批改流水线健康度卡片（校验器命中率、3 阶段分布、降级率与 Top 降级原因） */}
+      {displayedPipelineStats && displayedPipelineStats.total_graded_count > 0 && (
+        <Card
+          title="批改流水线健康度"
+          extra={
+            <span className="text-xs text-slate-500">
+              统计样本 {displayedPipelineStats.total_graded_count} 条批改记录
+            </span>
+          }
+        >
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+            <div className="grid grid-cols-2 gap-3 lg:col-span-4">
+              <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/50 p-3.5">
+                <div className="text-xs font-medium text-emerald-800">校验器命中率</div>
+                <div className="mt-1.5 text-2xl font-bold text-emerald-900">
+                  {displayedPipelineStats.verifier_hit_rate_pct}%
+                </div>
+                <div className="mt-1 text-[11px] text-slate-600">
+                  命中 {displayedPipelineStats.verifier_hit_count} / 总计{' '}
+                  {displayedPipelineStats.total_graded_count}
+                </div>
+              </div>
+              <div className="rounded-xl border border-amber-200/80 bg-amber-50/50 p-3.5">
+                <div className="text-xs font-medium text-amber-800">语义降级率</div>
+                <div className="mt-1.5 text-2xl font-bold text-amber-900">
+                  {displayedPipelineStats.fallback_rate_pct}%
+                </div>
+                <div className="mt-1 text-[11px] text-slate-600">
+                  降级 {displayedPipelineStats.fallback_count} 条
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-2 rounded-xl border border-slate-200/80 bg-slate-50/60 p-3.5 lg:col-span-5">
+              <div className="text-xs font-semibold text-slate-700">各阶段执行分布</div>
+              <div className="space-y-2">
+                {PIPELINE_STAGE_ORDER.map((stageKey) => {
+                  const stageMeta = PIPELINE_STAGE_META[stageKey];
+                  const cnt = displayedPipelineStats.stage_counts?.[stageKey] ?? 0;
+                  const pct =
+                    displayedPipelineStats.total_graded_count > 0
+                      ? Math.round((cnt / displayedPipelineStats.total_graded_count) * 1000) / 10
+                      : 0;
+                  return (
+                    <div key={stageKey} className="space-y-0.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-1.5">
+                          <Tag color={stageMeta.color} className="!mr-0 !text-[11px]">
+                            {stageMeta.label}
+                          </Tag>
+                        </div>
+                        <span className="font-mono text-[11px] text-slate-600">
+                          {cnt} 条（{pct}%）
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                        <div
+                          className="h-full rounded-full bg-indigo-500 transition-all"
+                          style={{ width: `${Math.min(100, cnt > 0 ? Math.max(3, pct) : 0)}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200/80 bg-slate-50/60 p-3.5 lg:col-span-3">
+              <div className="text-xs font-semibold text-slate-700">主要降级原因</div>
+              {Array.isArray(displayedPipelineStats.top_fallback_reasons) &&
+              displayedPipelineStats.top_fallback_reasons.length > 0 ? (
+                <ul className="mt-2 space-y-1.5">
+                  {displayedPipelineStats.top_fallback_reasons.map((item, idx) => (
+                    <li
+                      key={`${item.reason}-${idx}`}
+                      className="flex items-start justify-between gap-2 rounded-lg border border-amber-200/70 bg-white px-2.5 py-1.5 text-xs"
+                    >
+                      <span className="text-slate-700">{item.reason}</span>
+                      <Tag color="warning" className="!mr-0 shrink-0 !text-[11px]">
+                        {item.count} 次
+                      </Tag>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <div className="mt-3 text-xs text-slate-500">当前无验算器降级记录，运行稳定。</div>
+              )}
+            </div>
+          </div>
+        </Card>
+      )}
+
+      {/* 薄弱计组题型数据驱动教学讲评建议 */}
+      {weakCOTypeRecommendations.length > 0 && (
+        <Card title="薄弱题型教学讲评建议（数据驱动）">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {weakCOTypeRecommendations.map((rec) => (
+              <div
+                key={rec.coType}
+                className="rounded-xl border border-amber-200/80 bg-amber-50/35 p-3.5 space-y-2"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Tag color={rec.coMeta.color} className="!mr-0">
+                      {rec.coMeta.label}
+                    </Tag>
+                    <span className="text-xs text-slate-600">
+                      薄弱 {rec.weakCount} / {rec.questionCount} 题
+                    </span>
+                  </div>
+                  <span className="font-mono text-xs font-semibold text-rose-700">
+                    加权得分率 {rec.avgRate}%
+                  </span>
+                </div>
+                <p className="text-xs leading-relaxed text-slate-700">{rec.adviceText}</p>
+              </div>
+            ))}
+          </div>
         </Card>
       )}
 

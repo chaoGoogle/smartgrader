@@ -562,6 +562,23 @@ type questionPayloadRequest struct {
 }
 
 
+// parseSupportedCOQuestionType 校验并规范化 14 类计组细分题型（兼容后端已注册 12 类及第 40 轮新增 2 类）。
+func parseSupportedCOQuestionType(raw string) (string, bool) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" {
+		return "", false
+	}
+	if parsed, valid := service.ParseCOQuestionType(norm); valid {
+		return string(parsed), true
+	}
+	switch norm {
+	case "virtual_memory", "io_dma_interrupt":
+		return norm, true
+	default:
+		return "", false
+	}
+}
+
 // validateVerifierPluginForTier 校验程序验算器插件是否受支持且与题型能力分级匹配。
 func validateVerifierPluginForTier(tier, plugin string) (int, string) {
 	switch plugin {
@@ -570,7 +587,7 @@ func validateVerifierPluginForTier(tier, plugin string) (int, string) {
 			return http.StatusBadRequest, fmt.Sprintf("题型分级 %s 不支持验算器插件 %s（仅适用于 L1_DIAGRAM_CALC）", tier, plugin)
 		}
 		return 0, ""
-	case "cache_set_assoc", "memory_expansion", "ieee754_float", "pipeline_perf":
+	case "cache_set_assoc", "memory_expansion", "ieee754_float", "pipeline_perf", "virtual_mem_paging", "isa_addressing":
 		if tier != model.TierL1DiagramCalc && tier != model.TierL1Text {
 			return http.StatusBadRequest, fmt.Sprintf("题型分级 %s 不支持验算器插件 %s（仅适用于 L1_DIAGRAM_CALC / L1_TEXT）", tier, plugin)
 		}
@@ -583,6 +600,329 @@ func validateVerifierPluginForTier(tier, plugin string) (int, string) {
 	default:
 		return http.StatusBadRequest, fmt.Sprintf("不支持的验算器插件：%s", plugin)
 	}
+}
+
+// paramAsInt64 将 JSON 解码后的数值字段解析为精确整数，拒绝浮点小数、NaN/Inf、布尔值或非法字符串。
+func paramAsInt64(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), true
+	case int64:
+		return x, true
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) || math.Trunc(x) != x {
+			return 0, false
+		}
+		return int64(x), true
+	case json.Number:
+		i, err := x.Int64()
+		return i, err == nil
+	default:
+		return 0, false
+	}
+}
+
+// paramAsFloat64 将 JSON 解码后的数值字段解析为有限浮点数。
+func paramAsFloat64(v any) (float64, bool) {
+	switch x := v.(type) {
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return 0, false
+		}
+		return x, true
+	case json.Number:
+		f, err := x.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
+	default:
+		return 0, false
+	}
+}
+
+// isPowerOfTwo64 判断正整数是否为 2 的非负整数次幂。
+func isPowerOfTwo64(n int64) bool {
+	return n > 0 && (n&(n-1)) == 0
+}
+
+// log2Int64 计算 2 的整数次幂对应的位宽。
+func log2Int64(n int64) int64 {
+	var bits int64
+	for n > 1 {
+		n >>= 1
+		bits++
+	}
+	return bits
+}
+
+// firstPresentParam 按优先级从 params 中提取首个非 nil 键值（用于兼容旧参数别名）。
+func firstPresentParam(params map[string]any, keys ...string) (string, any, bool) {
+	for _, k := range keys {
+		if v, ok := params[k]; ok && v != nil {
+			return k, v, true
+		}
+	}
+	return "", nil, false
+}
+
+// validateVerifierParams 对题目配置的 verifier_params_json 执行结构化参数校验，
+// 防止非法数值静默落库导致批改阶段 100% 降级。空对象 {} 允许通过以兼容渐进配置。
+func validateVerifierParams(plugin string, params map[string]any) (int, string) {
+	if len(params) == 0 {
+		return 0, ""
+	}
+	switch plugin {
+	case "cache_direct_map":
+		if _, v, ok := firstPresentParam(params, "main_mem_addr_bits", "main_memory_addr_bits"); ok {
+			bits, valid := paramAsInt64(v)
+			if !valid || bits < 1 || bits > 64 {
+				return http.StatusBadRequest, "cache_direct_map 参数 main_mem_addr_bits 必须为 1~64 之间的整数"
+			}
+		}
+		var wpb, cdw int64
+		hasWpb, hasCdw := false, false
+		if v, ok := params["words_per_block"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || n <= 0 {
+				return http.StatusBadRequest, "cache_direct_map 参数 words_per_block 必须为正整数"
+			}
+			wpb, hasWpb = n, true
+		}
+		if v, ok := params["word_size_bits"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || n <= 0 || n%8 != 0 {
+				return http.StatusBadRequest, "cache_direct_map 参数 word_size_bits 必须为 8 的正整数倍"
+			}
+		}
+		if v, ok := params["cache_data_words"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || n <= 0 {
+				return http.StatusBadRequest, "cache_direct_map 参数 cache_data_words 必须为正整数"
+			}
+			cdw, hasCdw = n, true
+		}
+		if hasWpb && hasCdw {
+			if cdw%wpb != 0 || !isPowerOfTwo64(cdw/wpb) {
+				return http.StatusBadRequest, "cache_direct_map 参数 cache_data_words 须能被 words_per_block 整除且 Cache 行数为 2 的整数次幂"
+			}
+		}
+	case "cache_set_assoc":
+		if v, ok := params["main_mem_addr_bits"]; ok && v != nil {
+			bits, valid := paramAsInt64(v)
+			if !valid || bits < 1 || bits > 64 {
+				return http.StatusBadRequest, "cache_set_assoc 参数 main_mem_addr_bits 必须为 1~64 之间的整数"
+			}
+		}
+		var blockBytes, cacheBytes, ways int64
+		hasBlock, hasCache, hasWays := false, false, false
+		if key, v, ok := firstPresentParam(params, "block_size_bytes", "block_bytes"); ok {
+			n, valid := paramAsInt64(v)
+			if !valid || !isPowerOfTwo64(n) {
+				return http.StatusBadRequest, fmt.Sprintf("cache_set_assoc 参数 %s 必须为 2 的正整数次幂", key)
+			}
+			blockBytes, hasBlock = n, true
+		}
+		if key, v, ok := firstPresentParam(params, "cache_data_bytes", "cache_bytes"); ok {
+			n, valid := paramAsInt64(v)
+			if !valid || !isPowerOfTwo64(n) {
+				return http.StatusBadRequest, fmt.Sprintf("cache_set_assoc 参数 %s 必须为 2 的正整数次幂", key)
+			}
+			cacheBytes, hasCache = n, true
+		}
+		if v, ok := params["cache_lines"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || !isPowerOfTwo64(n) {
+				return http.StatusBadRequest, "cache_set_assoc 参数 cache_lines 必须为 2 的正整数次幂"
+			}
+		}
+		if v, ok := params["ways"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || !isPowerOfTwo64(n) {
+				return http.StatusBadRequest, "cache_set_assoc 参数 ways（相联度）必须为 2 的正整数次幂"
+			}
+			ways, hasWays = n, true
+		}
+		if v, ok := params["word_size_bits"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || n <= 0 || n%8 != 0 {
+				return http.StatusBadRequest, "cache_set_assoc 参数 word_size_bits 必须为 8 的正整数倍"
+			}
+		}
+		if hasBlock && hasCache {
+			if cacheBytes < blockBytes || cacheBytes%blockBytes != 0 {
+				return http.StatusBadRequest, "cache_set_assoc 参数 cache_data_bytes 必须大于等于且整除 block_size_bytes"
+			}
+			lines := cacheBytes / blockBytes
+			if hasWays && (lines < ways || lines%ways != 0) {
+				return http.StatusBadRequest, fmt.Sprintf("cache_set_assoc 总行数（%d）不能小于相联度 ways（%d）且须整除", lines, ways)
+			}
+		}
+	case "memory_expansion":
+		var targetWords, chipWords, targetBits, chipBits int64
+		hasTW, hasCW, hasTB, hasCB := false, false, false, false
+		if v, ok := params["target_words"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || !isPowerOfTwo64(n) {
+				return http.StatusBadRequest, "memory_expansion 参数 target_words 必须为 2 的正整数次幂"
+			}
+			targetWords, hasTW = n, true
+		}
+		if v, ok := params["chip_words"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || !isPowerOfTwo64(n) {
+				return http.StatusBadRequest, "memory_expansion 参数 chip_words 必须为 2 的正整数次幂"
+			}
+			chipWords, hasCW = n, true
+		}
+		if hasTW && hasCW && (targetWords < chipWords || targetWords%chipWords != 0) {
+			return http.StatusBadRequest, "memory_expansion 参数 target_words 必须大于等于且整除 chip_words"
+		}
+		if key, v, ok := firstPresentParam(params, "target_word_bits", "target_bits"); ok {
+			n, valid := paramAsInt64(v)
+			if !valid || n <= 0 {
+				return http.StatusBadRequest, fmt.Sprintf("memory_expansion 参数 %s 必须为正整数", key)
+			}
+			targetBits, hasTB = n, true
+		}
+		if key, v, ok := firstPresentParam(params, "chip_word_bits", "chip_bits"); ok {
+			n, valid := paramAsInt64(v)
+			if !valid || n <= 0 {
+				return http.StatusBadRequest, fmt.Sprintf("memory_expansion 参数 %s 必须为正整数", key)
+			}
+			chipBits, hasCB = n, true
+		}
+		if hasTB && hasCB && (targetBits < chipBits || targetBits%chipBits != 0) {
+			return http.StatusBadRequest, "memory_expansion 参数 target_word_bits 必须大于等于且整除 chip_word_bits"
+		}
+	case "virtual_mem_paging":
+		var vaBits, pageSize int64
+		hasVA, hasPage := false, false
+		if v, ok := params["virtual_addr_bits"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || n < 1 || n > 64 {
+				return http.StatusBadRequest, "virtual_mem_paging 参数 virtual_addr_bits 必须为 1~64 之间的整数"
+			}
+			vaBits, hasVA = n, true
+		}
+		if v, ok := params["physical_addr_bits"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || n < 1 || n > 64 {
+				return http.StatusBadRequest, "virtual_mem_paging 参数 physical_addr_bits 必须为 1~64 之间的整数"
+			}
+		}
+		if v, ok := params["page_size_bytes"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || !isPowerOfTwo64(n) {
+				return http.StatusBadRequest, "virtual_mem_paging 参数 page_size_bytes 必须为 2 的正整数次幂"
+			}
+			pageSize, hasPage = n, true
+		}
+		if hasVA && hasPage && log2Int64(pageSize) >= vaBits {
+			return http.StatusBadRequest, "virtual_mem_paging 页内偏移位数必须小于虚拟地址总位数 virtual_addr_bits"
+		}
+		if v, ok := params["pte_size_bytes"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || n <= 0 {
+				return http.StatusBadRequest, "virtual_mem_paging 参数 pte_size_bytes 必须为正整数"
+			}
+		}
+		if v, ok := params["page_table_levels"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || n < 1 || n > 5 {
+				return http.StatusBadRequest, "virtual_mem_paging 参数 page_table_levels 必须为 1~5 之间的整数"
+			}
+		}
+		if v, ok := params["tlb_entries"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || n <= 0 {
+				return http.StatusBadRequest, "virtual_mem_paging 参数 tlb_entries 必须为正整数"
+			}
+		}
+	case "isa_addressing":
+		var instBits, opBits int64
+		hasInst, hasOp := false, false
+		if v, ok := params["instruction_bits"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || n < 4 || n > 128 {
+				return http.StatusBadRequest, "isa_addressing 参数 instruction_bits 必须为 4~128 之间的整数"
+			}
+			instBits, hasInst = n, true
+		}
+		if v, ok := params["opcode_bits"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || n < 1 || n > 64 {
+				return http.StatusBadRequest, "isa_addressing 参数 opcode_bits 必须为 1~64 之间的整数"
+			}
+			opBits, hasOp = n, true
+		}
+		if hasInst && hasOp && opBits >= instBits {
+			return http.StatusBadRequest, "isa_addressing 参数 opcode_bits 必须小于 instruction_bits"
+		}
+		if v, ok := params["address_count"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || n < 0 || n > 4 {
+				return http.StatusBadRequest, "isa_addressing 参数 address_count 必须为 0~4 之间的整数"
+			}
+		}
+	case "pipeline_perf":
+		if v, ok := params["stages"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || n < 1 || n > 64 {
+				return http.StatusBadRequest, "pipeline_perf 参数 stages 必须为 1~64 之间的整数"
+			}
+		}
+		if v, ok := params["instruction_count"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || n <= 0 {
+				return http.StatusBadRequest, "pipeline_perf 参数 instruction_count 必须为正整数"
+			}
+		}
+		if v, ok := params["stall_cycles"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || n < 0 {
+				return http.StatusBadRequest, "pipeline_perf 参数 stall_cycles 必须为非负整数"
+			}
+		}
+		if v, ok := params["clock_cycle_ns"]; ok && v != nil {
+			f, valid := paramAsFloat64(v)
+			if !valid || f <= 0 {
+				return http.StatusBadRequest, "pipeline_perf 参数 clock_cycle_ns 必须为大于 0 的有限数值"
+			}
+		}
+		if v, ok := params["stage_delays_ns"]; ok && v != nil {
+			arr, isArr := v.([]any)
+			if !isArr || len(arr) == 0 {
+				return http.StatusBadRequest, "pipeline_perf 参数 stage_delays_ns 必须为非空正数数组"
+			}
+			for idx, elem := range arr {
+				f, valid := paramAsFloat64(elem)
+				if !valid || f <= 0 {
+					return http.StatusBadRequest, fmt.Sprintf("pipeline_perf 参数 stage_delays_ns[%d] 必须为大于 0 的有限数值", idx)
+				}
+			}
+		}
+	case "ieee754_float":
+		if v, ok := params["precision"]; ok && v != nil {
+			s, okStr := v.(string)
+			norm := strings.ToLower(strings.TrimSpace(s))
+			if !okStr || (norm != "single" && norm != "float32" && norm != "double" && norm != "float64") {
+				return http.StatusBadRequest, "ieee754_float 参数 precision 仅支持 single / float32 / double / float64"
+			}
+		}
+	case "sign_mag_mul":
+		if v, ok := params["guard_bits"]; ok && v != nil {
+			n, valid := paramAsInt64(v)
+			if !valid || (n != 1 && n != 2) {
+				return http.StatusBadRequest, "sign_mag_mul 参数 guard_bits 仅支持 1 或 2"
+			}
+		}
+	}
+	return 0, ""
 }
 
 func (s *Server) validateQuestionPayload(req *questionPayloadRequest, ownerID int64) (int, string) {
@@ -624,13 +964,18 @@ func (s *Server) validateQuestionPayload(req *questionPayloadRequest, ownerID in
 	if req.VerifierParamsJSON == nil {
 		req.VerifierParamsJSON = map[string]any{}
 	}
+	if req.VerifierPlugin != nil {
+		if st, msg := validateVerifierParams(*req.VerifierPlugin, req.VerifierParamsJSON); st != 0 {
+			return st, msg
+		}
+	}
 	if req.ChecklistItemsJSON == nil {
 		req.ChecklistItemsJSON = []model.ChecklistItem{}
 	}
 	if req.RubricFlagsJSON == nil {
 		req.RubricFlagsJSON = map[string]any{}
 	}
-	// 校验教师显式指定的计组细分题型覆盖值（空字符串视为自动识别并清除覆盖）
+	// 校验教师显式指定的计组细分题型覆盖值（支持 14 类计组题型，空字符串视为自动识别并清除覆盖）
 	if rawCO, exists := req.RubricFlagsJSON["co_question_type"]; exists && rawCO != nil {
 		rawStr, ok := rawCO.(string)
 		if !ok {
@@ -640,11 +985,11 @@ func (s *Server) validateQuestionPayload(req *questionPayloadRequest, ownerID in
 		if trimmed == "" {
 			delete(req.RubricFlagsJSON, "co_question_type")
 		} else {
-			parsed, valid := service.ParseCOQuestionType(trimmed)
+			parsed, valid := parseSupportedCOQuestionType(trimmed)
 			if !valid {
 				return http.StatusBadRequest, fmt.Sprintf("不支持的计组细分题型：%s", trimmed)
 			}
-			req.RubricFlagsJSON["co_question_type"] = string(parsed)
+			req.RubricFlagsJSON["co_question_type"] = parsed
 		}
 	}
 	if len(req.ChecklistItemsJSON) > 0 {

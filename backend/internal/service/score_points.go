@@ -272,9 +272,6 @@ func l1DimensionsFor(q *model.AssignmentQuestion) []l1DimSpec {
 	return deriveDimensionsFromRubricText(q)
 }
 
-// dimensionScorePoints 由命中/漏掉维度清单生成得分点明细：命中项在 OCR 原文中
-// 摘录证据片段（供颜色加重），漏掉项注明未见的相关表述。关键词与分值优先取
-// 题目自身采分清单（l1DimensionsFor），清单未覆盖的维度退化为名称分词与均分。
 // parseDimensionScores 兼容 []DimensionScore 与 JSON 反序列化后的 []any 两种形态。
 func parseDimensionScores(v any) []DimensionScore {
 	switch t := v.(type) {
@@ -308,6 +305,9 @@ func parseDimensionScores(v any) []DimensionScore {
 	return nil
 }
 
+// dimensionScorePoints 由命中/漏掉维度清单或细粒度 dimension_scores 生成得分点明细：
+// 命中项在 OCR 原文中摘录证据片段（供颜色加重），漏掉项注明未见的相关表述。
+// 当使用 dimension_scores 且题目配置了 checklist 时，自动补齐未被提及的 checklist 维度项并标记为 0 分/未命中。
 func dimensionScorePoints(q *model.AssignmentQuestion, diff map[string]any, qText string) []ScorePoint {
 	if dsList := parseDimensionScores(diff["dimension_scores"]); len(dsList) > 0 {
 		dims := l1DimensionsFor(q)
@@ -316,17 +316,44 @@ func dimensionScorePoints(q *model.AssignmentQuestion, diff map[string]any, qTex
 			byName[d.Name] = d
 			byName[strings.ToLower(d.Name)] = d
 		}
-		evenPoints := 0.0
-		if q != nil && q.MaxScore > 0 {
-			evenPoints = math.Round(q.MaxScore/float64(len(dsList))*10) / 10
-		}
-		out := make([]ScorePoint, 0, len(dsList))
-		allEven := true
+		// 统计合并 checklist 后总条目数，用于无单点分值时的均分计算
+		seenLower := make(map[string]bool, len(dsList)+len(dims))
+		validDS := make([]DimensionScore, 0, len(dsList))
 		for _, ds := range dsList {
 			name := normalizeDimName(ds.Label)
 			if name == "" {
 				continue
 			}
+			low := strings.ToLower(name)
+			if seenLower[low] {
+				continue
+			}
+			seenLower[low] = true
+			if d, ok := byName[low]; ok {
+				name = d.Name
+			}
+			ds.Label = name
+			validDS = append(validDS, ds)
+		}
+		var missingChecklistDims []l1DimSpec
+		if q != nil && len(q.ChecklistItems) > 0 {
+			for _, d := range dims {
+				if !seenLower[strings.ToLower(d.Name)] {
+					missingChecklistDims = append(missingChecklistDims, d)
+				}
+			}
+		}
+
+		totalCount := len(validDS) + len(missingChecklistDims)
+		evenPoints := 0.0
+		if q != nil && q.MaxScore > 0 && totalCount > 0 {
+			evenPoints = math.Round(q.MaxScore/float64(totalCount)*10) / 10
+		}
+
+		out := make([]ScorePoint, 0, totalCount)
+		allEven := true
+		for _, ds := range validDS {
+			name := ds.Label
 			d, ok := byName[name]
 			if !ok {
 				d = byName[strings.ToLower(name)]
@@ -374,6 +401,30 @@ func dimensionScorePoints(q *model.AssignmentQuestion, diff map[string]any, qTex
 				sp.Note = fmt.Sprintf("未见「%s」相关表述，未计入得分", joined)
 			}
 			out = append(out, sp)
+		}
+		// 补齐 checklist 中未被 dimension_scores 提及的维度项，保留并标为 0 分/未命中
+		for _, d := range missingChecklistDims {
+			pts := d.Points
+			if pts <= 0 {
+				pts = evenPoints
+			} else {
+				allEven = false
+			}
+			kws := d.Keywords
+			if len(kws) == 0 {
+				kws = rubricKeywordTokens(d.Name)
+			}
+			joined := strings.Join(kws, " / ")
+			if joined == "" {
+				joined = d.Name
+			}
+			out = append(out, ScorePoint{
+				Label:        d.Name,
+				Points:       pts,
+				EarnedPoints: 0,
+				Status:       ScorePointMiss,
+				Note:         fmt.Sprintf("未见「%s」相关表述，未计入得分", joined),
+			})
 		}
 		if allEven && len(out) > 1 && q != nil && q.MaxScore > 0 {
 			prefix := 0.0
@@ -489,7 +540,7 @@ var verifierFieldLabels = map[string]string{
 	"decimal_value":         "十进制真值",
 	"tag_bits":              "主存标记位宽 (Tag)",
 	"set_index_bits":        "组号位宽 (Set Index)",
-	"offset_bits":           "块内偏移位宽 (Offset)",
+	"offset_bits":           "块内/页内偏移位宽 (Offset)",
 	"hit_count":             "Cache 命中次数",
 	"hit_rate":              "Cache 命中率",
 	"word_groups":           "字扩展组数",
@@ -499,6 +550,14 @@ var verifierFieldLabels = map[string]string{
 	"total_addr_lines":      "系统总地址线位数",
 	"decoder_inputs":        "译码器输入位数",
 	"group_ranges":          "各芯片组地址范围",
+	"vpn_bits":              "虚页号位宽 (VPN)",
+	"pfn_bits":              "页框号位宽 (PFN)",
+	"page_table_size_str":   "页表总容量",
+	"pa_hex":                "物理地址 (PA)",
+	"eat_ns":                "有效访存时间 (EAT)",
+	"max_one_addr_count":    "最多一地址指令条数",
+	"max_zero_addr_count":   "最多零地址指令条数",
+	"ea_hex":                "有效地址 (EA)",
 }
 
 var verifierFieldPoints = map[string]float64{
@@ -533,6 +592,14 @@ var verifierFieldPoints = map[string]float64{
 	"total_addr_lines":      2,
 	"decoder_inputs":        2,
 	"group_ranges":          4,
+	"vpn_bits":              2,
+	"pfn_bits":              2,
+	"page_table_size_str":   3,
+	"pa_hex":                3,
+	"eat_ns":                3,
+	"max_one_addr_count":    4,
+	"max_zero_addr_count":   4,
+	"ea_hex":                4,
 }
 
 // checkStatusToScorePointStatus 把验算器字段状态映射为得分点状态。
@@ -796,17 +863,45 @@ func round1Service(v float64) float64 {
 	return math.Round(v*10) / 10
 }
 
+// syncDimensionsFromScorePoints 在对账调整采分点状态后，同步更新 diff 中的 matched_dimensions 与 missed_dimensions，
+// 防止向下缩放总分导致 score_points 变 miss 后与 matched_dimensions 出现矛盾。
+func syncDimensionsFromScorePoints(diff map[string]any, points []ScorePoint) {
+	if diff == nil || len(points) == 0 {
+		return
+	}
+	_, hasMatched := diff["matched_dimensions"]
+	_, hasMissed := diff["missed_dimensions"]
+	if !hasMatched && !hasMissed {
+		return
+	}
+	matched := make([]string, 0, len(points))
+	missed := make([]string, 0, len(points))
+	for _, sp := range points {
+		if sp.Status == ScorePointManual || strings.TrimSpace(sp.Label) == "" {
+			continue
+		}
+		if sp.Status == ScorePointHit || sp.Status == ScorePointPartial {
+			matched = append(matched, sp.Label)
+		} else {
+			missed = append(missed, sp.Label)
+		}
+	}
+	diff["matched_dimensions"] = matched
+	diff["missed_dimensions"] = missed
+}
+
 // reconcileOutcomeScorePoints 保证最终输出满足：
-//  1. 0 <= out.Score <= q.MaxScore（保留 1 位小数）；
-//  2. 若 !relevant 或 out.Score <= 0，清零所有 earned_points 并清理 matched_dimensions；
-//  3. 若 len(score_points) > 0，协调各条 score_points[i].EarnedPoints ∈ [0, Points]，
-//     且 round1(sum(EarnedPoints)) == out.Score。
+//  1. 0 <= out.Score <= q.MaxScore（当 q.MaxScore > 0 时，保留 1 位小数）；
+//  2. 若 !relevant 或 out.Score <= 0，清零所有 earned_points 并同步清理 matched_dimensions / missed_dimensions；
+//  3. 深拷贝 score_points 后再对账，绝不原地修改调用方传入的原始 rubric Points 切片；
+//  4. 若 len(score_points) > 0，协调各条 score_points[i].EarnedPoints ∈ [0, Points]，
+//     且 round1(sum(EarnedPoints)) == out.Score，并同步更新 matched_dimensions / missed_dimensions。
 func reconcileOutcomeScorePoints(q *model.AssignmentQuestion, out *gradeOutcome) {
 	if out == nil {
 		return
 	}
 	maxScore := 0.0
-	if q != nil && q.MaxScore > 0 {
+	if q != nil && !math.IsNaN(q.MaxScore) && !math.IsInf(q.MaxScore, 0) && q.MaxScore > 0 {
 		maxScore = round1Service(q.MaxScore)
 	}
 	appendAttnReason := func(msg string) {
@@ -820,7 +915,10 @@ func reconcileOutcomeScorePoints(q *model.AssignmentQuestion, out *gradeOutcome)
 	if math.IsNaN(out.Score) || math.IsInf(out.Score, 0) || out.Score < 0 {
 		out.Score = 0
 	}
-	if q != nil && out.Score > maxScore {
+	// 守卫 maxScore <= 0：题目满分配置非正数时将得分钳制为 0，避免出现无上限得分或后续除零/NaN
+	if q != nil && maxScore <= 0 {
+		out.Score = 0
+	} else if maxScore > 0 && out.Score > maxScore {
 		out.Score = maxScore
 		appendAttnReason("模型总分超出满分上限已截断，待人工核对")
 	}
@@ -841,13 +939,17 @@ func reconcileOutcomeScorePoints(q *model.AssignmentQuestion, out *gradeOutcome)
 		out.Score = 0.0
 	}
 
-	points, hasPoints := out.Diff["score_points"].([]ScorePoint)
-	if !hasPoints || len(points) == 0 {
+	rawPoints, hasPoints := out.Diff["score_points"].([]ScorePoint)
+	if !hasPoints || len(rawPoints) == 0 {
 		if !relevant {
 			out.Diff["matched_dimensions"] = []string{}
 		}
 		return
 	}
+
+	// 深拷贝原始 score_points，严禁原地修改调用方或 rubric 传入的底层切片
+	points := make([]ScorePoint, len(rawPoints))
+	copy(points, rawPoints)
 
 	tier := ""
 	if q != nil {
@@ -856,9 +958,6 @@ func reconcileOutcomeScorePoints(q *model.AssignmentQuestion, out *gradeOutcome)
 
 	if !relevant || out.Score <= 0 {
 		out.Score = 0.0
-		if !relevant || tier != model.TierL3CircuitDrawing {
-			out.Diff["matched_dimensions"] = []string{}
-		}
 		for i := range points {
 			points[i].EarnedPoints = 0.0
 			if !relevant || tier != model.TierL3CircuitDrawing {
@@ -866,6 +965,10 @@ func reconcileOutcomeScorePoints(q *model.AssignmentQuestion, out *gradeOutcome)
 			} else if points[i].Status == ScorePointHit {
 				points[i].Status = ScorePointManual
 			}
+		}
+		if !relevant || tier != model.TierL3CircuitDrawing {
+			syncDimensionsFromScorePoints(out.Diff, points)
+			out.Diff["matched_dimensions"] = []string{}
 		}
 		out.Diff["score_points"] = points
 		return
@@ -921,7 +1024,7 @@ func reconcileOutcomeScorePoints(q *model.AssignmentQuestion, out *gradeOutcome)
 					points[i].Status = ScorePointHit
 				}
 			}
-			// 若仍存在未归属正差额，追加独立的待核对提示项，同时确保总 Points 不超过 MaxScore 且强制转人工复核
+			// 若仍存在未归属正差额，追加独立的待核对提示项，同时确保副本总 Points 不超过 MaxScore 且强制转人工复核
 			if need >= 0.05 {
 				points = append(points, ScorePoint{
 					Label:        "未归属分差（待人工核对）",
@@ -937,7 +1040,7 @@ func reconcileOutcomeScorePoints(q *model.AssignmentQuestion, out *gradeOutcome)
 						sumPts = round1Service(sumPts + points[i].Points)
 					}
 					if excess := round1Service(sumPts - maxScore); excess >= 0.05 {
-						// 从未获满分的既有采分点余量（Points - EarnedPoints）中扣减超出部分，保持每项 EarnedPoints <= Points 且不改状态
+						// 在拷贝副本上从未获满分的既有采分点余量（Points - EarnedPoints）中扣减超出部分
 						for i := len(points) - 2; i >= 0 && excess >= 0.05; i-- {
 							room := round1Service(points[i].Points - points[i].EarnedPoints)
 							if room <= 0 {
@@ -950,8 +1053,8 @@ func reconcileOutcomeScorePoints(q *model.AssignmentQuestion, out *gradeOutcome)
 					}
 				}
 			}
-		} else {
-			// out.Score < curSum: 按比例调减并由尾部吸收舍入误差
+		} else if curSum > 0 {
+			// out.Score < curSum: 守卫 curSum > 0 防除零，按比例调减并由尾部吸收舍入误差
 			posIdx := make([]int, 0, len(points))
 			for i := range points {
 				if points[i].EarnedPoints > 0 {
@@ -1006,6 +1109,8 @@ func reconcileOutcomeScorePoints(q *model.AssignmentQuestion, out *gradeOutcome)
 				}
 			}
 		}
+		// 同步更新 matched_dimensions / missed_dimensions，防止缩放后维度列表与采分点状态失配
+		syncDimensionsFromScorePoints(out.Diff, points)
 	}
 
 	out.Diff["score_points"] = points

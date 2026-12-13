@@ -311,8 +311,8 @@ describe('App 行为：safeQuestionIdx clamp', () => {
 
     await user.click(screen.getByRole('button', { name: '题目与标准' }));
     expect(await screen.findByText('题目列表 (3)')).toBeInTheDocument();
-    await user.click(screen.getByText('Cache 直接映射'));
-    const q2Btn = screen.getByText('Cache 直接映射').closest('button') as HTMLButtonElement;
+    const q2Btn = screen.getByRole('button', { name: /第2题.*Cache 直接映射/ }) as HTMLButtonElement;
+    await user.click(q2Btn);
     expect(q2Btn.parentElement?.className).toContain('border-[#3291ff]');
 
     await user.click(screen.getByRole('button', { name: /进入人工复核/ }));
@@ -589,7 +589,7 @@ describe('App Milestone 3：提示词保存、参考图进度与采分点隔离�
     expect(await screen.findByText('35 / 100 分')).toBeInTheDocument();
 
     // 切换到第 2 题（L1_DIAGRAM_CALC, 满分 25, 清单合计 20）
-    await user.click(screen.getByText('Cache 直接映射'));
+    await user.click(screen.getByRole('button', { name: /第2题.*Cache 直接映射/ }));
     expect(await screen.findByText('合计 20 / 25 分')).toBeInTheDocument();
 
     // 一键按满分对齐 -> 合计 25 / 25 分
@@ -656,7 +656,7 @@ describe('App Milestone 3：提示词保存、参考图进度与采分点隔离�
     expect(await screen.findByText(/正在上传标准参考图（35%）/)).toBeInTheDocument();
 
     // 上传进行中：左侧切题按钮与「新增题目」均被禁用，点击第 2 题不会切走
-    const q2SwitchBtn = screen.getByText('Cache 直接映射').closest('button') as HTMLButtonElement;
+    const q2SwitchBtn = screen.getByRole('button', { name: /第2题.*Cache 直接映射/ }) as HTMLButtonElement;
     const addQuestionBtn = screen.getByRole('button', { name: /新增题目/ });
     expect(q2SwitchBtn).toBeDisabled();
     expect(addQuestionBtn).toBeDisabled();

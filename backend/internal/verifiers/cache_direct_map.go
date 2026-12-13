@@ -109,6 +109,7 @@ type CacheDirectMapReport struct {
 	AttentionReason          string               `json:"attention_reason"`
 	TotalIndependentErrors   int                  `json:"total_independent_errors"`
 	TotalCarryOverExemptions int                  `json:"total_carry_over_exemptions"`
+	TotalOCRUncertain        int                  `json:"total_ocr_uncertain"`
 	TotalScore               float64              `json:"total_score"`
 	SuggestedScore           float64              `json:"suggested_score"`
 	MaxScore                 float64              `json:"max_score"`
@@ -120,6 +121,7 @@ type CacheDirectMapReport struct {
 	ExpectedTotalBits        int64                `json:"expected_total_bits"`
 	ExpectedTotalKbitsLabel  string               `json:"expected_total_kbits_label"`
 	Checks                   []WeightedFieldCheck `json:"checks"`
+	ErrorTags                []string             `json:"error_tags,omitempty"`
 }
 
 func classifyBoxRole(label string) string {
@@ -127,15 +129,16 @@ func classifyBoxRole(label string) string {
 	if strings.Contains(s, "块内") || strings.Contains(s, "字块内") || strings.Contains(s, "offset") || strings.Contains(s, "偏移") {
 		return "offset"
 	}
-	// 优先识别「主存块号/主存字块号/主存字块标记」等主存高位标记，避免被「块号」抢先归入 index。
-	if strings.Contains(s, "主存") || strings.Contains(s, "tag") || strings.Contains(s, "区号") {
-		return "tag"
-	}
-	if strings.Contains(s, "cache") || strings.Contains(s, "行号") || strings.Contains(s, "index") || strings.Contains(s, "组号") || strings.Contains(s, "块号") || strings.Contains(s, "字块号") || strings.Contains(s, "槽号") {
+	// 优先识别 Cache 行号/索引类描述（如 "主存块在Cache中的行号"、"Cache字块标记"、"行号"），避免被 "主存" 误归入 tag。
+	if strings.Contains(s, "cache") || strings.Contains(s, "行号") || strings.Contains(s, "index") || strings.Contains(s, "组号") || strings.Contains(s, "槽号") {
 		return "index"
 	}
-	if strings.Contains(s, "标记") {
+	// 其次识别主存高位标记（如 "主存块号"、"主存字块标记"、"区号"、"Tag"）。
+	if strings.Contains(s, "主存") || strings.Contains(s, "tag") || strings.Contains(s, "区号") || strings.Contains(s, "标记") {
 		return "tag"
+	}
+	if strings.Contains(s, "块号") || strings.Contains(s, "字块号") {
+		return "index"
 	}
 	return "unknown"
 }
@@ -283,11 +286,13 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 	}
 
 	checks := make([]WeightedFieldCheck, 0, len(nominals))
+	errorTags := make([]string, 0, len(nominals))
 	independentErrors := 0
 	carryExemptions := 0
+	ocrUncertain := 0
 	totalEarned := 0.0
 
-	// 1. 三格地址结构框核对。
+	// 1. 三格地址结构框核对：若三框顺序与标注均正确且框内数值与学生自算位宽一致，则仅在 address_bit_widths 扣分，避免双重扣分。
 	if req.DiagramAsScoringPoint {
 		w := nextWeight()
 		boxOrderOK := len(boxRoles) == 3 && boxRoles[0] == "tag" && boxRoles[1] == "index" && boxRoles[2] == "offset"
@@ -295,6 +300,9 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 		idxV, hasIdx := boxMap["index"]
 		offV, hasOff := boxMap["offset"]
 		boxValsOK := hasTag && hasIdx && hasOff && tagV == expTag && idxV == expIndex && offV == expOffset
+		boxMatchesDerived := hasTag && hasIdx && hasOff &&
+			effTag != nil && effIndex != nil && effOffset != nil &&
+			tagV == *effTag && idxV == *effIndex && offV == *effOffset
 		if boxOrderOK && boxValsOK {
 			totalEarned += w
 			checks = append(checks, WeightedFieldCheck{
@@ -309,8 +317,26 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 				WeightPoints: w,
 				EarnedPoints: w,
 			})
+		} else if boxOrderOK && boxMatchesDerived {
+			// 三格框结构与顺序完全正确，位宽偏差由 address_bit_widths 单独扣分，此处连带免扣避免双重扣分。
+			carryExemptions++
+			totalEarned += w
+			checks = append(checks, WeightedFieldCheck{
+				FieldCheckResult: FieldCheckResult{
+					FieldName:         "three_box_diagram",
+					Status:            StatusCarryOverExempt,
+					ExpectedStandard:  strPtr(fmt.Sprintf("%d|%d|%d", expTag, expIndex, expOffset)),
+					ExpectedCarryOver: strPtr(fmt.Sprintf("%d|%d|%d", tagV, idxV, offV)),
+					Actual:            strPtr(fmt.Sprintf("%d|%d|%d", tagV, idxV, offV)),
+					Deducted:          false,
+					Message:           "三格地址结构框顺序与标注正确，框内位宽随地址位宽推导连带一致，免重复扣分",
+				},
+				WeightPoints: w,
+				EarnedPoints: w,
+			})
 		} else {
 			independentErrors++
+			errorTags = appendUniqueTag(errorTags, "three_box_diagram_error")
 			checks = append(checks, WeightedFieldCheck{
 				FieldCheckResult: FieldCheckResult{
 					FieldName:        "three_box_diagram",
@@ -318,7 +344,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 					ExpectedStandard: strPtr(fmt.Sprintf("Tag(%d)|Index(%d)|Offset(%d)", expTag, expIndex, expOffset)),
 					Actual:           strPtr(formatBoxesActual(req.StudentBoxes)),
 					Deducted:         true,
-					Message:          "三格地址结构框缺失、顺序错误或框内位数有误",
+					Message:          "三格地址结构框缺失、顺序错误或框内位数与推导值不符",
 				},
 				WeightPoints: w,
 				EarnedPoints: 0.0,
@@ -346,6 +372,15 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 			})
 		} else {
 			independentErrors++
+			if effOffset == nil || *effOffset != expOffset {
+				errorTags = appendUniqueTag(errorTags, "offset_error")
+			}
+			if effIndex == nil || *effIndex != expIndex {
+				errorTags = appendUniqueTag(errorTags, "index_bits_error")
+			}
+			if effTag == nil || *effTag != expTag {
+				errorTags = appendUniqueTag(errorTags, "tag_error")
+			}
 			checks = append(checks, WeightedFieldCheck{
 				FieldCheckResult: FieldCheckResult{
 					FieldName:        "address_bit_widths",
@@ -371,6 +406,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 		w := nextWeight()
 		if stuEntryBits == nil {
 			independentErrors++
+			errorTags = appendUniqueTag(errorTags, "tag_entry_bits_error")
 			checks = append(checks, WeightedFieldCheck{
 				FieldCheckResult: FieldCheckResult{
 					FieldName:        "tag_entry_bits",
@@ -399,6 +435,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 		} else if req.WriteBack && *stuEntryBits == expEntryBits-1 {
 			missedDirtyBit = true
 			independentErrors++
+			errorTags = appendUniqueTag(errorTags, "missed_dirty_bit")
 			deduct := round1(w * (4.0 / 6.0))
 			earned := math.Max(0.0, round1(w-deduct))
 			totalEarned += earned
@@ -416,6 +453,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 			})
 		} else {
 			independentErrors++
+			errorTags = appendUniqueTag(errorTags, "tag_entry_bits_error")
 			checks = append(checks, WeightedFieldCheck{
 				FieldCheckResult: FieldCheckResult{
 					FieldName:        "tag_entry_bits",
@@ -431,7 +469,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 		}
 	}
 
-	// 4. 总容量核对（支持 148K位 / 18.5KB 等价换算及基于学生每行标记项位宽的连带容错）。
+	// 4. 总容量核对（支持 148K位 / 18.5KB 等价换算、OCR 存疑保护及基于学生每行标记项位宽的连带免扣）。
 	expKbitsLabel := FormatCapacityLabel(expTotalBits)
 	effEntryForCarry := expEntryBits
 	if stuEntryBits != nil {
@@ -443,6 +481,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 		w := nextWeight()
 		if req.StudentTotalCapacity == nil {
 			independentErrors++
+			errorTags = appendUniqueTag(errorTags, "total_capacity_error")
 			checks = append(checks, WeightedFieldCheck{
 				FieldCheckResult: FieldCheckResult{
 					FieldName:        "total_capacity",
@@ -458,18 +497,20 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 			capStr := fmt.Sprintf("%v", req.StudentTotalCapacity)
 			stuBits, err := ParseCapacityToBits(req.StudentTotalCapacity, req.WordSizeBits)
 			if err != nil {
-				independentErrors++
+				// 无法自动解析的表达式按 OCR 存疑处理：暂不扣分，标红转人工核对。
+				ocrUncertain++
+				totalEarned += w
 				checks = append(checks, WeightedFieldCheck{
 					FieldCheckResult: FieldCheckResult{
 						FieldName:        "total_capacity",
-						Status:           StatusIndependentError,
+						Status:           StatusOCRUncertain,
 						ExpectedStandard: strPtr(expKbitsLabel),
 						Actual:           strPtr(capStr),
-						Deducted:         true,
-						Message:          fmt.Sprintf("学生总容量表达式 '%s' 无法自动解析，请教师目视核对（标准答案 %s）", capStr, expKbitsLabel),
+						Deducted:         false,
+						Message:          fmt.Sprintf("学生总容量表达式 %q 无法自动解析，暂不扣分，请教师目视核对（标准答案 %s）", capStr, expKbitsLabel),
 					},
 					WeightPoints: w,
-					EarnedPoints: 0.0,
+					EarnedPoints: w,
 				})
 			} else if stuBits == expTotalBits {
 				totalEarned += w
@@ -486,15 +527,13 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 					EarnedPoints: w,
 				})
 			} else if stuEntryBits != nil && *stuEntryBits != expEntryBits && stuBits == carryTotalBits {
-				// 放宽总容量连带容错：只要学生按自算的每行标记项位宽正确套用总容量公式，均触发连带容错保留步骤分。
+				// 触发连带免扣且 Deducted=false 时全额保留该项权重，不再扣减 1/3。
 				carryExemptions++
-				deduct := round1(w * (2.0 / 6.0))
-				earned := math.Max(0.0, round1(w-deduct))
-				totalEarned += earned
+				totalEarned += w
 				carryLabel := FormatCapacityLabel(carryTotalBits)
-				msg := fmt.Sprintf("受每行标记项位宽（实算 %d 位/行）连带影响算得 %s，总容量公式正确，触发连带容错保留步骤分", *stuEntryBits, carryLabel)
+				msg := fmt.Sprintf("受每行标记项位宽（实算 %d 位/行）连带影响算得 %s，总容量公式正确，触发连带免扣", *stuEntryBits, carryLabel)
 				if missedDirtyBit {
-					msg = fmt.Sprintf("受漏加脏位连带影响算得 %s，总容量公式正确，触发连带容错保留步骤分", carryLabel)
+					msg = fmt.Sprintf("受漏加脏位连带影响算得 %s，总容量公式正确，触发连带免扣", carryLabel)
 				}
 				checks = append(checks, WeightedFieldCheck{
 					FieldCheckResult: FieldCheckResult{
@@ -507,10 +546,11 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 						Message:           msg,
 					},
 					WeightPoints: w,
-					EarnedPoints: earned,
+					EarnedPoints: w,
 				})
 			} else {
 				independentErrors++
+				errorTags = appendUniqueTag(errorTags, "total_capacity_error")
 				checks = append(checks, WeightedFieldCheck{
 					FieldCheckResult: FieldCheckResult{
 						FieldName:        "total_capacity",
@@ -541,6 +581,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 		}
 		if outOfBounds {
 			independentErrors++
+			errorTags = appendUniqueTag(errorTags, "address_decomposition_error")
 			rangeDesc := ">= 0"
 			if upper > 0 {
 				rangeDesc = fmt.Sprintf("0 ~ %d", upper-1)
@@ -566,6 +607,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 			if req.StudentAddrTag == nil && req.StudentAddrIndex == nil && req.StudentAddrOffset == nil {
 				// 未提供任何学生分解字段时不得循环自证判对，记为缺失待复核。
 				independentErrors++
+				errorTags = appendUniqueTag(errorTags, "address_decomposition_error")
 				checks = append(checks, WeightedFieldCheck{
 					FieldCheckResult: FieldCheckResult{
 						FieldName:        "address_decomposition",
@@ -617,6 +659,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 				} else if missingCount > 0 && wrongCount == 0 {
 					// 部分缺失且已填项均正确：标记 StatusMissing 并按正确项比例计分，不给满分。
 					independentErrors++
+					errorTags = appendUniqueTag(errorTags, "address_decomposition_error")
 					earned := math.Min(w, round1(w*float64(correctCount)/3.0))
 					if earned >= w && w > 0 {
 						earned = math.Max(0.0, round1(w-0.1))
@@ -636,6 +679,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 					})
 				} else {
 					independentErrors++
+					errorTags = appendUniqueTag(errorTags, "address_decomposition_error")
 					checks = append(checks, WeightedFieldCheck{
 						FieldCheckResult: FieldCheckResult{
 							FieldName:        "address_decomposition",
@@ -659,10 +703,14 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 	} else {
 		suggested = 0.0
 	}
-	passed := independentErrors == 0
+	passed := independentErrors == 0 && ocrUncertain == 0
 	attentionReason := ""
-	if !passed {
+	if independentErrors > 0 && ocrUncertain > 0 {
+		attentionReason = fmt.Sprintf("Cache 验算检出 %d 处独立错误，另有 %d 项存在 OCR 噪声待人工核对", independentErrors, ocrUncertain)
+	} else if independentErrors > 0 {
 		attentionReason = "Cache 位宽、地址分解或回写脏位待复核"
+	} else if ocrUncertain > 0 {
+		attentionReason = fmt.Sprintf("Cache 验算有 %d 项无法自动解析，暂不扣分，待人工核对", ocrUncertain)
 	}
 
 	return &CacheDirectMapReport{
@@ -673,6 +721,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 		AttentionReason:          attentionReason,
 		TotalIndependentErrors:   independentErrors,
 		TotalCarryOverExemptions: carryExemptions,
+		TotalOCRUncertain:        ocrUncertain,
 		TotalScore:               suggested,
 		SuggestedScore:           suggested,
 		MaxScore:                 req.MaxScore,
@@ -688,5 +737,6 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 		ExpectedTotalBits:       expTotalBits,
 		ExpectedTotalKbitsLabel: expKbitsLabel,
 		Checks:                  checks,
+		ErrorTags:               NormalizeErrorTags(errorTags),
 	}, nil
 }

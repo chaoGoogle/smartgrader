@@ -1,6 +1,7 @@
 package verifiers
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
@@ -9,7 +10,7 @@ import (
 	"strings"
 )
 
-// FieldStatus represents the deterministic verification status of a field or step.
+// FieldStatus 表示单个字段或计算步骤的确定性验算状态。
 type FieldStatus string
 
 const (
@@ -17,19 +18,19 @@ const (
 	StatusCarryOverExempt  FieldStatus = "carry_over_exempt"
 	StatusIndependentError FieldStatus = "independent_error"
 	StatusMissing          FieldStatus = "missing"
-	// StatusOCRUncertain 表示该行/字段 OCR 未识别到，无法判断是学生漏写还是转写丢失：
+	// StatusOCRUncertain 表示该行/字段 OCR 未识别到或存在无法解析的识别噪声：
 	// 不扣分，但必须转人工确认。
 	StatusOCRUncertain FieldStatus = "ocr_uncertain"
 )
 
-// BitMismatchDetail records a single 0-based bit mismatch.
+// BitMismatchDetail 记录单个从 0 开始计数的二进制错位详情。
 type BitMismatchDetail struct {
 	Index       int    `json:"index"`
 	ExpectedBit string `json:"expected_bit"`
 	ActualBit   string `json:"actual_bit"`
 }
 
-// BitDiffResult holds the bit-by-bit comparison of two binary strings.
+// BitDiffResult 保存两个二进制字符串的逐位比对结果。
 type BitDiffResult struct {
 	Expected        string              `json:"expected"`
 	Actual          string              `json:"actual"`
@@ -38,7 +39,7 @@ type BitDiffResult struct {
 	Mismatches      []BitMismatchDetail `json:"mismatches"`
 }
 
-// FieldCheckResult holds the verification outcome for a single named field.
+// FieldCheckResult 保存单个命名字段的验算结论。
 type FieldCheckResult struct {
 	FieldName         string         `json:"field_name"`
 	Status            FieldStatus    `json:"status"`
@@ -51,10 +52,10 @@ type FieldCheckResult struct {
 }
 
 var (
-	bitNoiseRe    = regexp.MustCompile(`[\s._,]`)
-	capacityRe    = regexp.MustCompile(`^(\d+(?:\.\d+)?)([KkMmGg]i?)?(字节|Bytes|Byte|bytes|byte|B|比特|位|bits|bit|b|字|words|word)?$`)
-	capParenRe    = regexp.MustCompile(`[（(]([^（）()]+)[）)]`)
-	signNormRepl  = strings.NewReplacer("−", "-", "–", "-", "—", "-", "－", "-", "＋", "+")
+	bitNoiseRe   = regexp.MustCompile(`[\s._,]`)
+	capacityRe   = regexp.MustCompile(`(?i)^([+-]?\d+(?:\.\d+)?)([kmg]i?)?(字节|bytes|byte|b|比特|位|bits|bit|字|words|word)?$`)
+	capParenRe   = regexp.MustCompile(`[（(]([^（）()]+)[）)]`)
+	signNormRepl = strings.NewReplacer("−", "-", "–", "-", "—", "-", "－", "-", "＋", "+")
 )
 
 // normalizeSignPrefix 将全角或 Unicode 正负号归一化为 ASCII '+'/'-'，便于前缀判断。
@@ -74,7 +75,7 @@ func formatFloatCompact(v float64) string {
 	return strconv.FormatFloat(v, 'f', -1, 64)
 }
 
-// NormalizeBits strips whitespace, dots, underscores, and commas, and ensures only '0'/'1' remain.
+// NormalizeBits 去除空白、小数点、下划线和逗号，并确保剩余字符仅包含 '0'/'1'。
 func NormalizeBits(raw string) (string, error) {
 	cleaned := bitNoiseRe.ReplaceAllString(strings.TrimSpace(raw), "")
 	if cleaned == "" {
@@ -88,7 +89,7 @@ func NormalizeBits(raw string) (string, error) {
 	return cleaned, nil
 }
 
-// DiffBits compares two binary strings bit by bit and returns all 0-based mismatch indices.
+// DiffBits 逐位比对两个二进制字符串，返回所有 0-based 错位下标。
 func DiffBits(expected, actual string) (BitDiffResult, error) {
 	expN, err := NormalizeBits(expected)
 	if err != nil {
@@ -131,8 +132,7 @@ func DiffBits(expected, actual string) (BitDiffResult, error) {
 	}, nil
 }
 
-// ParseSignedFraction parses a fixed-point binary fraction (e.g. "+0.1101", "-0.1011")
-// and returns (signBit, intPart, fracPart).
+// ParseSignedFraction 解析带符号二进制定点小数（如 "+0.1101"、"-0.1011"），返回 (符号位, 整数部分, 小数部分)。
 func ParseSignedFraction(raw string) (int, string, string, error) {
 	replacer := strings.NewReplacer(
 		"_", "",
@@ -175,7 +175,7 @@ func ParseSignedFraction(raw string) (int, string, string, error) {
 	return signBit, intPart, fracPart, nil
 }
 
-// ParsePureFraction parses a pure fixed-point binary fraction (|value| < 1) and returns (signBit, fracPart).
+// ParsePureFraction 解析纯定点二进制小数（|真值| < 1），返回 (符号位, 小数部分)。
 func ParsePureFraction(raw string) (int, string, error) {
 	signBit, intPart, fracPart, err := ParseSignedFraction(raw)
 	if err != nil {
@@ -187,8 +187,11 @@ func ParsePureFraction(raw string) (int, string, error) {
 	return signBit, fracPart, nil
 }
 
-// FormatCapacityLabel formats totalBits as G/M/K位 only when evenly divisible by 1024^k, else "<n>位".
+// FormatCapacityLabel 将总位数格式化为 G/M/K位（仅在非零且能整除 1024^k 时使用），0 固定返回 "0位"。
 func FormatCapacityLabel(totalBits int64) string {
+	if totalBits == 0 {
+		return "0位"
+	}
 	type unitDef struct {
 		label   string
 		divisor int64
@@ -206,7 +209,7 @@ func FormatCapacityLabel(totalBits int64) string {
 	return fmt.Sprintf("%d位", totalBits)
 }
 
-// AddBinaryMod adds two binary strings modulo 2^width and returns a width-bit binary string.
+// AddBinaryMod 在模 2^width 下对两个二进制字符串求和，返回固定 width 位宽的结果。
 func AddBinaryMod(aBits, bBits string, width int) (string, error) {
 	if width <= 0 {
 		return "", fmt.Errorf("非法二进制位宽：%d", width)
@@ -233,7 +236,7 @@ func AddBinaryMod(aBits, bBits string, width int) (string, error) {
 	return formatBigBinary(sum, width), nil
 }
 
-// IntToTwos converts a signed integer to a width-bit two's-complement binary string.
+// IntToTwos 将有符号整数转换为 width 位补码二进制字符串。
 func IntToTwos(value int64, width int) string {
 	if width <= 0 {
 		return ""
@@ -255,28 +258,55 @@ func formatBigBinary(v *big.Int, width int) string {
 	return strings.Repeat("0", width-len(s)) + s
 }
 
-// ParseCapacityToBits converts a capacity expression (e.g. "148K位", "18.5KB", "4K字", or number) to exact bits.
+// ParseCapacityToBits 将容量表达式（如 "148K位"、"148KBit"、"18.5KB"、"4K字" 或非负整数）换算为精确比特数。
+// 拒绝负数输入与非整数浮点输入；按字换算时要求 wordSizeBits > 0。
 func ParseCapacityToBits(value any, wordSizeBits int) (int64, error) {
 	switch v := value.(type) {
 	case bool:
 		return 0, fmt.Errorf("非法容量值：%v", v)
 	case int:
+		if v < 0 {
+			return 0, fmt.Errorf("容量值不能为负数：%d", v)
+		}
 		return int64(v), nil
 	case int64:
+		if v < 0 {
+			return 0, fmt.Errorf("容量值不能为负数：%d", v)
+		}
 		return v, nil
 	case float64:
 		if math.IsNaN(v) || math.IsInf(v, 0) {
 			return 0, fmt.Errorf("非法容量值：%v", v)
 		}
+		if v < 0 {
+			return 0, fmt.Errorf("容量值不能为负数：%v", v)
+		}
+		if math.Trunc(v) != v {
+			return 0, fmt.Errorf("无单位容量数值不能包含小数：%v", v)
+		}
+		if v > float64(math.MaxInt64) {
+			return 0, fmt.Errorf("容量数值超出 64 位整数上限：%v", v)
+		}
 		return int64(v), nil
+	case json.Number:
+		return parseSingleCapacityToken(v.String(), wordSizeBits)
 	case string:
 		raw := strings.TrimSpace(v)
+		if raw == "" {
+			return 0, fmt.Errorf("容量表达式不能为空")
+		}
+		if strings.HasPrefix(normalizeSignPrefix(raw), "-") {
+			return 0, fmt.Errorf("容量值不能为负数：%q", v)
+		}
 		if bits, err := parseSingleCapacityToken(raw, wordSizeBits); err == nil {
 			return bits, nil
 		}
 		// 支持等价多单位写法（如 "148K位 = 18.5KB"、"18.5KB (148K位)"、"18.5 KiB（148K 比特）"）
 		candidates := splitCapacityCandidates(raw)
 		for _, cand := range candidates {
+			if strings.HasPrefix(normalizeSignPrefix(cand), "-") {
+				return 0, fmt.Errorf("容量值不能为负数：%q", v)
+			}
 			if bits, err := parseSingleCapacityToken(cand, wordSizeBits); err == nil {
 				return bits, nil
 			}
@@ -311,15 +341,22 @@ func splitCapacityCandidates(raw string) []string {
 }
 
 func parseSingleCapacityToken(raw string, wordSizeBits int) (int64, error) {
-	text := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(raw), ",", ""), " ", "")
+	text := normalizeSignPrefix(raw)
+	text = strings.ReplaceAll(strings.ReplaceAll(text, ",", ""), " ", "")
 	m := capacityRe.FindStringSubmatch(text)
 	if m == nil {
 		return 0, fmt.Errorf("无法解析容量表达式：%q", raw)
 	}
 	numStr, prefix, unit := m[1], m[2], m[3]
+	if strings.HasPrefix(numStr, "-") {
+		return 0, fmt.Errorf("容量值不能为负数：%q", raw)
+	}
 	rat, ok := new(big.Rat).SetString(numStr)
 	if !ok {
 		return 0, fmt.Errorf("无法解析容量表达式：%q", raw)
+	}
+	if rat.Sign() < 0 {
+		return 0, fmt.Errorf("容量值不能为负数：%q", raw)
 	}
 	var mult int64 = 1
 	switch strings.ToUpper(strings.TrimSuffix(strings.ToLower(prefix), "i")) {
@@ -331,11 +368,17 @@ func parseSingleCapacityToken(raw string, wordSizeBits int) (int64, error) {
 		mult = 1024 * 1024 * 1024
 	}
 	var unitBits int64 = 1
-	switch unit {
-	case "B", "字节", "Byte", "Bytes", "byte", "bytes":
+	lowerUnit := strings.ToLower(unit)
+	switch {
+	case unit == "B" || unit == "字节" || lowerUnit == "byte" || lowerUnit == "bytes":
 		unitBits = 8
-	case "字", "word", "words":
+	case unit == "字" || lowerUnit == "word" || lowerUnit == "words":
+		if wordSizeBits <= 0 {
+			return 0, fmt.Errorf("按字换算容量时 wordSizeBits 必须为正整数，当前为 %d", wordSizeBits)
+		}
 		unitBits = int64(wordSizeBits)
+	case unit == "" || unit == "b" || unit == "位" || unit == "比特" || lowerUnit == "bit" || lowerUnit == "bits":
+		unitBits = 1
 	}
 	rat.Mul(rat, new(big.Rat).SetInt64(mult*unitBits))
 	if !rat.IsInt() {

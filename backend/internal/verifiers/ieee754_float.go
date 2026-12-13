@@ -153,7 +153,7 @@ func parseSimpleDecimalOrFraction(s string) (float64, error) {
 	return val, nil
 }
 
-// parseStudentDecimalValue 解析学生填写的十进制真值（支持小数、科学计数法、分数 a/b，以及 a×2^b、a*2^b、a×10^b、a*10^b）。
+// parseStudentDecimalValue 解析十进制真值（支持小数、科学计数法、分数 a/b、±∞/NaN、纯幂次 2^-3/2^(-3) 及 a×2^b、a*10^b）。
 func parseStudentDecimalValue(raw string) (float64, error) {
 	s := normalizeSignPrefix(raw)
 	s = strings.ReplaceAll(s, " ", "")
@@ -164,6 +164,17 @@ func parseStudentDecimalValue(raw string) (float64, error) {
 	s = strings.ReplaceAll(s, "⋅", "*")
 	if s == "" {
 		return 0, fmt.Errorf("十进制值为空")
+	}
+
+	// 支持正负无穷与 NaN 的中英文常见写法（如 "+∞"、"-∞"、"∞"、"+Inf"、"-Inf"、"NaN"）。
+	lowerS := strings.ToLower(s)
+	switch lowerS {
+	case "∞", "+∞", "inf", "+inf", "infinity", "+infinity":
+		return math.Inf(1), nil
+	case "-∞", "-inf", "-infinity":
+		return math.Inf(-1), nil
+	case "nan", "+nan", "-nan":
+		return math.NaN(), nil
 	}
 
 	// 优先支持 a*2^b 与 a*10^b 写法（含 × 归一化后的 *）。
@@ -183,6 +194,36 @@ func parseStudentDecimalValue(raw string) (float64, error) {
 				return 0, fmt.Errorf("无法解析幂次表达式：%q", raw)
 			}
 			res := coeff * math.Pow(sep.base, expVal)
+			if math.IsNaN(res) {
+				return 0, fmt.Errorf("幂次表达式结果非法：%q", raw)
+			}
+			return res, nil
+		}
+	}
+
+	// 支持无显式系数的纯幂次写法（如 "2^-3"、"2^(-3)"、"-2^-3"、"10^(-2)"）。
+	signMult := 1.0
+	unsigned := s
+	if strings.HasPrefix(unsigned, "+") {
+		unsigned = unsigned[1:]
+	} else if strings.HasPrefix(unsigned, "-") {
+		signMult = -1.0
+		unsigned = unsigned[1:]
+	}
+	for _, pfx := range []struct {
+		token string
+		base  float64
+	}{
+		{"10^", 10.0},
+		{"2^", 2.0},
+	} {
+		if strings.HasPrefix(unsigned, pfx.token) {
+			right := stripOuterParens(unsigned[len(pfx.token):])
+			expVal, err := strconv.ParseFloat(right, 64)
+			if err != nil || math.IsNaN(expVal) || math.IsInf(expVal, 0) {
+				return 0, fmt.Errorf("无法解析幂次表达式：%q", raw)
+			}
+			res := signMult * math.Pow(pfx.base, expVal)
 			if math.IsNaN(res) {
 				return 0, fmt.Errorf("幂次表达式结果非法：%q", raw)
 			}
@@ -270,20 +311,17 @@ func VerifyIEEE754Float(req IEEE754FloatRequest) (*IEEE754FloatReport, error) {
 		if cleaned == "" {
 			return nil, fmt.Errorf("input_value 不能为空")
 		}
+		// 支持小数、科学计数法、分数（如 "-27/32"）、±∞ 及 2^-3 / 2^(-3) 等表达式输入。
+		parsedVal, err := parseStudentDecimalValue(cleaned)
+		if err != nil {
+			return nil, fmt.Errorf("十进制输入 %q 解析失败：%w", req.InputValue, err)
+		}
 		if precision == "single" {
-			f, err := strconv.ParseFloat(cleaned, 32)
-			if err != nil {
-				return nil, fmt.Errorf("十进制输入 %q 解析为单精度浮点数失败：%w", req.InputValue, err)
-			}
-			u32 := math.Float32bits(float32(f))
+			u32 := math.Float32bits(float32(parsedVal))
 			bitsVal = uint64(u32)
 			expectedVal = float64(math.Float32frombits(u32))
 		} else {
-			f, err := strconv.ParseFloat(cleaned, 64)
-			if err != nil {
-				return nil, fmt.Errorf("十进制输入 %q 解析为双精度浮点数失败：%w", req.InputValue, err)
-			}
-			bitsVal = math.Float64bits(f)
+			bitsVal = math.Float64bits(parsedVal)
 			expectedVal = math.Float64frombits(bitsVal)
 		}
 	} else {
@@ -336,7 +374,11 @@ func VerifyIEEE754Float(req IEEE754FloatRequest) (*IEEE754FloatReport, error) {
 		return true, norm, rawTrimmed, false
 	}
 
-	// 解析移码阶码字段：优先按纯 01 位串解析；若非纯 01 位串但为合法十进制移码（0 <= val < 1<<expWidth），则按 expWidth 位宽转为二进制。
+	// 解析移码阶码字段：
+	// 1) 若去除分隔符后恰好为 expWidth 位纯 0/1 串，按二进制移码解析；
+	// 2) 否则若为无前导零（除单字符 "0" 外）的合法十进制移码整数（0 <= val < 1<<expWidth），
+	//    即使仅含数字 0/1（如单精度 "100"、双精度 "1010"）也正确按十进制移码转为 expWidth 位二进制；
+	// 3) 其余纯 0/1 串按错误位宽二进制返回供 DiffBits 报错。
 	parseExponentField := func(raw *string) (provided bool, normalized string, rawTrimmed string, ocrErr bool) {
 		if raw == nil {
 			return false, "", "", false
@@ -345,13 +387,19 @@ func VerifyIEEE754Float(req IEEE754FloatRequest) (*IEEE754FloatReport, error) {
 		if rawTrimmed == "" {
 			return false, "", "", false
 		}
-		if norm, err := NormalizeBits(rawTrimmed); err == nil {
-			return true, norm, rawTrimmed, false
+		normBits, bitErr := NormalizeBits(rawTrimmed)
+		if bitErr == nil && len(normBits) == expWidth {
+			return true, normBits, rawTrimmed, false
 		}
-		// 非纯 01 位串时，尝试按十进制移码整数解析。
 		decStr := strings.ReplaceAll(rawTrimmed, " ", "")
-		if val, err := strconv.Atoi(decStr); err == nil && val >= 0 && val < (1<<uint(expWidth)) {
-			return true, fmt.Sprintf("%0*b", expWidth, val), rawTrimmed, false
+		hasLeadingZero := len(decStr) > 1 && decStr[0] == '0'
+		if !hasLeadingZero {
+			if val, err := strconv.Atoi(decStr); err == nil && val >= 0 && val < (1<<uint(expWidth)) {
+				return true, fmt.Sprintf("%0*b", expWidth, val), rawTrimmed, false
+			}
+		}
+		if bitErr == nil {
+			return true, normBits, rawTrimmed, false
 		}
 		return true, "", rawTrimmed, true
 	}
@@ -712,6 +760,6 @@ func VerifyIEEE754Float(req IEEE754FloatRequest) (*IEEE754FloatReport, error) {
 		ExpectedHex:          expHex,
 		ExpectedDecimal:      expDecStr,
 		Checks:               checks,
-		ErrorTags:            errorTags,
+		ErrorTags:            NormalizeErrorTags(errorTags),
 	}, nil
 }

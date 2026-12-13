@@ -32,6 +32,7 @@ import {
   CO_TYPE_OPTIONS,
   computeCachePreview,
   getAnalysisStrategyMeta,
+  getCOTypeMeta,
   inferRecommendedPipeline,
   type COQuestionTemplate,
 } from '../utils/coProfiles';
@@ -62,6 +63,8 @@ function isVerifierCompatible(tier: string, plugin: string | null): boolean {
       plugin === 'cache_direct_map' ||
       plugin === 'cache_set_assoc' ||
       plugin === 'memory_expansion' ||
+      plugin === 'virtual_mem_paging' ||
+      plugin === 'isa_addressing' ||
       plugin === 'ieee754_float' ||
       plugin === 'pipeline_perf'
     );
@@ -71,6 +74,8 @@ function isVerifierCompatible(tier: string, plugin: string | null): boolean {
     return (
       plugin === 'cache_set_assoc' ||
       plugin === 'memory_expansion' ||
+      plugin === 'virtual_mem_paging' ||
+      plugin === 'isa_addressing' ||
       plugin === 'ieee754_float' ||
       plugin === 'pipeline_perf'
     );
@@ -81,11 +86,70 @@ function isVerifierCompatible(tier: string, plugin: string | null): boolean {
   return false;
 }
 
+/** 判断指定计组细分题型是否与目标能力分级兼容，切换分级时用于清理过期标签。 */
+function isCOTypeCompatibleWithTier(tier: string, coType: string): boolean {
+  const key = coType.trim().toLowerCase();
+  if (!key) return true;
+  if (tier === 'L2_BINARY_VERTICAL') {
+    return key === 'binary_vertical';
+  }
+  if (tier === 'L3_CIRCUIT_DRAWING') {
+    return (
+      key === 'circuit_timing' ||
+      key === 'memory_expansion' ||
+      key === 'datapath_control' ||
+      key === 'general'
+    );
+  }
+  if (tier === 'L1_TEXT') {
+    return key !== 'binary_vertical' && key !== 'circuit_timing';
+  }
+  if (tier === 'L1_DIAGRAM_CALC') {
+    return key !== 'binary_vertical';
+  }
+  return true;
+}
+
+/** 规范化提交保存前的验算器参数键名（将旧键名无损迁移为后端规范字段）。 */
+function normalizeVerifierParamsForSave(
+  plugin: string | null,
+  params: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!plugin) return {};
+  const next = { ...(params || {}) };
+  if (plugin === 'cache_set_assoc') {
+    if (next.block_size_bytes === undefined && next.block_bytes !== undefined) {
+      next.block_size_bytes = next.block_bytes;
+    }
+    if (next.cache_data_bytes === undefined && next.cache_bytes !== undefined) {
+      next.cache_data_bytes = next.cache_bytes;
+    }
+    delete next.block_bytes;
+    delete next.cache_bytes;
+  } else if (plugin === 'memory_expansion') {
+    if (next.target_word_bits === undefined && next.target_bits !== undefined) {
+      next.target_word_bits = next.target_bits;
+    }
+    if (next.chip_word_bits === undefined && next.chip_bits !== undefined) {
+      next.chip_word_bits = next.chip_bits;
+    }
+    if (next.base_address === undefined && next.base_addr_hex !== undefined) {
+      next.base_address = next.base_addr_hex;
+    }
+    delete next.target_bits;
+    delete next.chip_bits;
+    delete next.base_addr_hex;
+  }
+  return next;
+}
+
 const VERIFIER_OPTIONS_BY_TIER: Record<string, Array<{ value: string; label: string }>> = {
   L1_TEXT: [
     { value: '', label: '不使用验算器（仅语义判分）' },
     { value: 'cache_set_assoc', label: 'Cache 组相联映射与命中率验算器 (cache_set_assoc)' },
     { value: 'memory_expansion', label: '主存字位扩展片数与地址范围验算器 (memory_expansion)' },
+    { value: 'virtual_mem_paging', label: '虚拟存储器分页与页表验算器 (virtual_mem_paging)' },
+    { value: 'isa_addressing', label: '指令格式与寻址方式验算器 (isa_addressing)' },
     { value: 'ieee754_float', label: 'IEEE 754 浮点数编码验算器 (ieee754_float)' },
     { value: 'pipeline_perf', label: '指令流水线性能与 CPI 验算器 (pipeline_perf)' },
   ],
@@ -94,6 +158,8 @@ const VERIFIER_OPTIONS_BY_TIER: Record<string, Array<{ value: string; label: str
     { value: 'cache_direct_map', label: 'Cache 直接映射地址与容量验算器 (cache_direct_map)' },
     { value: 'cache_set_assoc', label: 'Cache 组相联映射与命中率验算器 (cache_set_assoc)' },
     { value: 'memory_expansion', label: '主存字位扩展片数与地址范围验算器 (memory_expansion)' },
+    { value: 'virtual_mem_paging', label: '虚拟存储器分页与页表验算器 (virtual_mem_paging)' },
+    { value: 'isa_addressing', label: '指令格式与寻址方式验算器 (isa_addressing)' },
     { value: 'ieee754_float', label: 'IEEE 754 浮点数编码验算器 (ieee754_float)' },
     { value: 'pipeline_perf', label: '指令流水线性能与 CPI 验算器 (pipeline_perf)' },
   ],
@@ -118,8 +184,8 @@ function defaultVerifierParams(plugin: string | null): Record<string, unknown> {
     case 'cache_set_assoc':
       return {
         main_mem_addr_bits: 32,
-        block_bytes: 64,
-        cache_bytes: 32768,
+        block_size_bytes: 64,
+        cache_data_bytes: 32768,
         ways: 4,
         replacement_policy: 'LRU',
         write_back: true,
@@ -127,10 +193,25 @@ function defaultVerifierParams(plugin: string | null): Record<string, unknown> {
     case 'memory_expansion':
       return {
         target_words: 65536,
-        target_bits: 16,
+        target_word_bits: 16,
         chip_words: 16384,
-        chip_bits: 8,
-        base_addr_hex: '0x0000',
+        chip_word_bits: 8,
+        base_address: '0x0000',
+      };
+    case 'virtual_mem_paging':
+      return {
+        virtual_addr_bits: 32,
+        physical_addr_bits: 24,
+        page_size_bytes: 4096,
+        pte_size_bytes: 4,
+        page_table_levels: 1,
+      };
+    case 'isa_addressing':
+      return {
+        instruction_bits: 16,
+        opcode_bits: 4,
+        address_count: 1,
+        addressing_mode: 'relative',
       };
     case 'ieee754_float':
       return { precision: 'single', direction: 'dec_to_ieee', input_value: '-12.625' };
@@ -355,7 +436,8 @@ export function RubricPage({
         form.standard_answer.trim() !== '' ||
         form.custom_prompt.trim() !== '' ||
         form.checklist_items_json.length > 0 ||
-        form.reference_image_id !== null
+        form.reference_image_id !== null ||
+        Object.keys(form.rubric_flags_json || {}).length > 0
       );
     }
     if (!activeQuestion) return false;
@@ -369,6 +451,7 @@ export function RubricPage({
       verifier_plugin: f.verifier_plugin,
       verifier_params_json: f.verifier_params_json,
       checklist_items_json: f.checklist_items_json,
+      rubric_flags_json: f.rubric_flags_json,
       custom_prompt: f.custom_prompt,
       standard_answer: f.standard_answer,
     });
@@ -703,7 +786,7 @@ export function RubricPage({
       reference_image_id: form.reference_image_id,
       diagram_as_scoring_point: form.diagram_as_scoring_point,
       verifier_plugin: form.verifier_plugin,
-      verifier_params_json: form.verifier_params_json,
+      verifier_params_json: normalizeVerifierParamsForSave(form.verifier_plugin, form.verifier_params_json),
       checklist_items_json: normalizedItems,
       rubric_flags_json: form.rubric_flags_json,
       custom_prompt: form.custom_prompt,
@@ -805,11 +888,27 @@ export function RubricPage({
                           {getTierLabel(q.capability_tier)}
                         </span>
                         {(() => {
-                          const meta = getAnalysisStrategyMeta(q.capability_tier, q.verifier_plugin);
+                          const explicitCO =
+                            typeof q.rubric_flags_json?.co_question_type === 'string'
+                              ? q.rubric_flags_json.co_question_type.trim()
+                              : '';
+                          const meta = getAnalysisStrategyMeta(
+                            q.capability_tier,
+                            q.verifier_plugin,
+                            explicitCO || null,
+                          );
+                          const coMeta = explicitCO ? getCOTypeMeta(explicitCO) : null;
                           return (
-                            <Tag color={meta.color} className="!mr-0 !text-[11px] !leading-4">
-                              {meta.badge}
-                            </Tag>
+                            <>
+                              <Tag color={meta.color} className="!mr-0 !text-[11px] !leading-4">
+                                {meta.badge}
+                              </Tag>
+                              {coMeta && coMeta.label !== meta.badge && (
+                                <Tag color={coMeta.color} className="!mr-0 !text-[11px] !leading-4">
+                                  {coMeta.label}
+                                </Tag>
+                              )}
+                            </>
                           );
                         })()}
                       </div>
@@ -1001,11 +1100,18 @@ export function RubricPage({
                   value={form.capability_tier}
                   onChange={(v: string) => {
                     const keepVerifier = isVerifierCompatible(v, form.verifier_plugin);
+                    const nextFlags = { ...(form.rubric_flags_json || {}) };
+                    const curCO =
+                      typeof nextFlags.co_question_type === 'string' ? nextFlags.co_question_type : '';
+                    if (curCO && !isCOTypeCompatibleWithTier(v, curCO)) {
+                      delete nextFlags.co_question_type;
+                    }
                     setForm({
                       ...form,
                       capability_tier: v,
                       verifier_plugin: keepVerifier ? form.verifier_plugin : null,
                       verifier_params_json: keepVerifier ? form.verifier_params_json : {},
+                      rubric_flags_json: nextFlags,
                     });
                   }}
                   options={TIER_OPTIONS.map((opt) => ({ value: opt.value, label: opt.label }))}
@@ -1027,7 +1133,7 @@ export function RubricPage({
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2 md:items-end">
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-700">
-                    计组细分题型（自动识别 / 12 类手动指定）
+                    计组细分题型（自动识别 / 14 类手动指定）
                   </label>
                   <Select
                     className="w-full"
@@ -1264,16 +1370,21 @@ export function RubricPage({
                         className="w-full"
                         min={1}
                         precision={0}
-                        value={Number(form.verifier_params_json.block_bytes ?? 64)}
-                        onChange={(v) =>
+                        value={Number(
+                          form.verifier_params_json.block_size_bytes ??
+                            form.verifier_params_json.block_bytes ??
+                            64,
+                        )}
+                        onChange={(v) => {
+                          const { block_bytes: _stale, ...rest } = form.verifier_params_json;
                           setForm({
                             ...form,
                             verifier_params_json: {
-                              ...form.verifier_params_json,
-                              block_bytes: v ?? 64,
+                              ...rest,
+                              block_size_bytes: v ?? 64,
                             },
-                          })
-                        }
+                          });
+                        }}
                       />
                     </div>
                     <div>
@@ -1282,16 +1393,21 @@ export function RubricPage({
                         className="w-full"
                         min={1}
                         precision={0}
-                        value={Number(form.verifier_params_json.cache_bytes ?? 32768)}
-                        onChange={(v) =>
+                        value={Number(
+                          form.verifier_params_json.cache_data_bytes ??
+                            form.verifier_params_json.cache_bytes ??
+                            32768,
+                        )}
+                        onChange={(v) => {
+                          const { cache_bytes: _stale, ...rest } = form.verifier_params_json;
                           setForm({
                             ...form,
                             verifier_params_json: {
-                              ...form.verifier_params_json,
-                              cache_bytes: v ?? 32768,
+                              ...rest,
+                              cache_data_bytes: v ?? 32768,
                             },
-                          })
-                        }
+                          });
+                        }}
                       />
                     </div>
                     <div>
@@ -1381,16 +1497,21 @@ export function RubricPage({
                         className="w-full"
                         min={1}
                         precision={0}
-                        value={Number(form.verifier_params_json.target_bits ?? 16)}
-                        onChange={(v) =>
+                        value={Number(
+                          form.verifier_params_json.target_word_bits ??
+                            form.verifier_params_json.target_bits ??
+                            16,
+                        )}
+                        onChange={(v) => {
+                          const { target_bits: _stale, ...rest } = form.verifier_params_json;
                           setForm({
                             ...form,
                             verifier_params_json: {
-                              ...form.verifier_params_json,
-                              target_bits: v ?? 16,
+                              ...rest,
+                              target_word_bits: v ?? 16,
                             },
-                          })
-                        }
+                          });
+                        }}
                       />
                     </div>
                     <div>
@@ -1417,32 +1538,42 @@ export function RubricPage({
                         className="w-full"
                         min={1}
                         precision={0}
-                        value={Number(form.verifier_params_json.chip_bits ?? 8)}
-                        onChange={(v) =>
+                        value={Number(
+                          form.verifier_params_json.chip_word_bits ??
+                            form.verifier_params_json.chip_bits ??
+                            8,
+                        )}
+                        onChange={(v) => {
+                          const { chip_bits: _stale, ...rest } = form.verifier_params_json;
                           setForm({
                             ...form,
                             verifier_params_json: {
-                              ...form.verifier_params_json,
-                              chip_bits: v ?? 8,
+                              ...rest,
+                              chip_word_bits: v ?? 8,
                             },
-                          })
-                        }
+                          });
+                        }}
                       />
                     </div>
                     <div>
                       <label className="mb-1 block text-xs font-medium text-slate-700">起始地址 (Hex)</label>
                       <Input
-                        value={String(form.verifier_params_json.base_addr_hex ?? '0x0000')}
+                        value={String(
+                          form.verifier_params_json.base_address ??
+                            form.verifier_params_json.base_addr_hex ??
+                            '0x0000',
+                        )}
                         placeholder="例如 0x0000"
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const { base_addr_hex: _stale, ...rest } = form.verifier_params_json;
                           setForm({
                             ...form,
                             verifier_params_json: {
-                              ...form.verifier_params_json,
-                              base_addr_hex: e.target.value,
+                              ...rest,
+                              base_address: e.target.value,
                             },
-                          })
-                        }
+                          });
+                        }}
                       />
                     </div>
                   </div>
@@ -1510,7 +1641,7 @@ export function RubricPage({
                 )}
 
                 {form.verifier_plugin === 'pipeline_perf' && (
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
                     <div>
                       <label className="mb-1 block text-xs font-medium text-slate-700">流水线段数 (stages)</label>
                       <InputNumber
@@ -1564,6 +1695,251 @@ export function RubricPage({
                             },
                           })
                         }
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">
+                        时钟周期 ns (clock_cycle_ns)
+                      </label>
+                      <InputNumber
+                        className="w-full"
+                        min={0.01}
+                        step={0.5}
+                        placeholder="留空按最慢段计算"
+                        value={
+                          form.verifier_params_json.clock_cycle_ns !== undefined &&
+                          form.verifier_params_json.clock_cycle_ns !== null &&
+                          form.verifier_params_json.clock_cycle_ns !== ''
+                            ? Number(form.verifier_params_json.clock_cycle_ns)
+                            : null
+                        }
+                        onChange={(v) => {
+                          const next = { ...form.verifier_params_json };
+                          if (v === null || v === undefined) {
+                            delete next.clock_cycle_ns;
+                          } else {
+                            next.clock_cycle_ns = v;
+                          }
+                          setForm({ ...form, verifier_params_json: next });
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">
+                        各段延迟 ns (stage_delays_ns)
+                      </label>
+                      <Input
+                        placeholder="如 10,8,12,10,6"
+                        value={
+                          Array.isArray(form.verifier_params_json.stage_delays_ns)
+                            ? (form.verifier_params_json.stage_delays_ns as unknown[]).join(',')
+                            : ''
+                        }
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          const next = { ...form.verifier_params_json };
+                          if (!raw) {
+                            delete next.stage_delays_ns;
+                          } else {
+                            const nums = raw
+                              .split(/[,，\s]+/)
+                              .map((s) => Number(s))
+                              .filter((n) => Number.isFinite(n) && n > 0);
+                            if (nums.length > 0) {
+                              next.stage_delays_ns = nums;
+                            } else {
+                              delete next.stage_delays_ns;
+                            }
+                          }
+                          setForm({ ...form, verifier_params_json: next });
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {form.verifier_plugin === 'virtual_mem_paging' && (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">虚拟地址位数</label>
+                      <InputNumber
+                        className="w-full"
+                        min={8}
+                        max={64}
+                        precision={0}
+                        value={Number(form.verifier_params_json.virtual_addr_bits ?? 32)}
+                        onChange={(v) =>
+                          setForm({
+                            ...form,
+                            verifier_params_json: {
+                              ...form.verifier_params_json,
+                              virtual_addr_bits: v ?? 32,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">物理地址位数</label>
+                      <InputNumber
+                        className="w-full"
+                        min={8}
+                        max={64}
+                        precision={0}
+                        value={Number(form.verifier_params_json.physical_addr_bits ?? 24)}
+                        onChange={(v) =>
+                          setForm({
+                            ...form,
+                            verifier_params_json: {
+                              ...form.verifier_params_json,
+                              physical_addr_bits: v ?? 24,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">页面大小 (Bytes)</label>
+                      <InputNumber
+                        className="w-full"
+                        min={16}
+                        precision={0}
+                        value={Number(form.verifier_params_json.page_size_bytes ?? 4096)}
+                        onChange={(v) =>
+                          setForm({
+                            ...form,
+                            verifier_params_json: {
+                              ...form.verifier_params_json,
+                              page_size_bytes: v ?? 4096,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">页表项大小 (Bytes)</label>
+                      <InputNumber
+                        className="w-full"
+                        min={1}
+                        max={64}
+                        precision={0}
+                        value={Number(form.verifier_params_json.pte_size_bytes ?? 4)}
+                        onChange={(v) =>
+                          setForm({
+                            ...form,
+                            verifier_params_json: {
+                              ...form.verifier_params_json,
+                              pte_size_bytes: v ?? 4,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">页表级数</label>
+                      <InputNumber
+                        className="w-full"
+                        min={1}
+                        max={4}
+                        precision={0}
+                        value={Number(form.verifier_params_json.page_table_levels ?? 1)}
+                        onChange={(v) =>
+                          setForm({
+                            ...form,
+                            verifier_params_json: {
+                              ...form.verifier_params_json,
+                              page_table_levels: v ?? 1,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {form.verifier_plugin === 'isa_addressing' && (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">指令字长 (bits)</label>
+                      <InputNumber
+                        className="w-full"
+                        min={8}
+                        max={64}
+                        precision={0}
+                        value={Number(form.verifier_params_json.instruction_bits ?? 16)}
+                        onChange={(v) =>
+                          setForm({
+                            ...form,
+                            verifier_params_json: {
+                              ...form.verifier_params_json,
+                              instruction_bits: v ?? 16,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">操作码位数</label>
+                      <InputNumber
+                        className="w-full"
+                        min={1}
+                        max={32}
+                        precision={0}
+                        value={Number(form.verifier_params_json.opcode_bits ?? 4)}
+                        onChange={(v) =>
+                          setForm({
+                            ...form,
+                            verifier_params_json: {
+                              ...form.verifier_params_json,
+                              opcode_bits: v ?? 4,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">地址码个数</label>
+                      <InputNumber
+                        className="w-full"
+                        min={0}
+                        max={3}
+                        precision={0}
+                        value={Number(form.verifier_params_json.address_count ?? 1)}
+                        onChange={(v) =>
+                          setForm({
+                            ...form,
+                            verifier_params_json: {
+                              ...form.verifier_params_json,
+                              address_count: v ?? 1,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">寻址方式</label>
+                      <Select
+                        className="w-full"
+                        value={String(form.verifier_params_json.addressing_mode ?? 'relative')}
+                        onChange={(v: string) =>
+                          setForm({
+                            ...form,
+                            verifier_params_json: {
+                              ...form.verifier_params_json,
+                              addressing_mode: v,
+                            },
+                          })
+                        }
+                        options={[
+                          { value: 'immediate', label: '立即寻址 (immediate)' },
+                          { value: 'direct', label: '直接寻址 (direct)' },
+                          { value: 'indirect', label: '间接寻址 (indirect)' },
+                          { value: 'register', label: '寄存器寻址 (register)' },
+                          { value: 'register_indirect', label: '寄存器间址 (register_indirect)' },
+                          { value: 'relative', label: '相对寻址 (relative)' },
+                          { value: 'indexed', label: '变址寻址 (indexed)' },
+                          { value: 'base', label: '基址寻址 (base)' },
+                        ]}
                       />
                     </div>
                   </div>

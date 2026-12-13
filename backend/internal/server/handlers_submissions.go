@@ -83,25 +83,52 @@ type AnalyticsTierStat struct {
 	WeakCount           int     `json:"weak_count"`
 }
 
-// AnalyticsCOTypeStat 表示按 12 类计组细分题型聚合的学情分布与高频错因统计。
+// ErrorTagStat 表示带频次与占比的高频错因标签统计。
+type ErrorTagStat struct {
+	Tag     string  `json:"tag"`
+	Count   int     `json:"count"`
+	RatePct float64 `json:"rate_pct"`
+}
+
+// AnalyticsPipelineFallbackReason 表示批改流水线中触发降级的 Top 原因及频次。
+type AnalyticsPipelineFallbackReason struct {
+	Reason string `json:"reason"`
+	Count  int    `json:"count"`
+}
+
+// AnalyticsPipelineStats 表示批改流水线健康度与三阶段分布统计。
+type AnalyticsPipelineStats struct {
+	TotalGradedCount   int                               `json:"total_graded_count"`
+	VerifierHitCount   int                               `json:"verifier_hit_count"`
+	VerifierHitRatePct float64                           `json:"verifier_hit_rate_pct"`
+	FallbackCount      int                               `json:"fallback_count"`
+	FallbackRatePct    float64                           `json:"fallback_rate_pct"`
+	StageCounts        map[string]int                    `json:"stage_counts"`
+	TopFallbackReasons []AnalyticsPipelineFallbackReason `json:"top_fallback_reasons"`
+}
+
+// AnalyticsCOTypeStat 表示按 14 类计组细分题型聚合的学情分布与高频错因统计。
 type AnalyticsCOTypeStat struct {
-	COQuestionType      string   `json:"co_question_type"`
-	QuestionCount       int      `json:"question_count"`
-	GradedQuestionCount int      `json:"graded_question_count"`
-	AvgScoreRatePct     float64  `json:"avg_score_rate_pct"`
-	WeakQuestionCount   int      `json:"weak_question_count"`
-	TopErrorTags        []string `json:"top_error_tags"`
+	COQuestionType      string         `json:"co_question_type"`
+	QuestionCount       int            `json:"question_count"`
+	GradedQuestionCount int            `json:"graded_question_count"`
+	AvgScoreRatePct     float64        `json:"avg_score_rate_pct"`
+	WeakQuestionCount   int            `json:"weak_question_count"`
+	TopErrorTags        []string       `json:"top_error_tags"`
+	ErrorTagStats       []ErrorTagStat `json:"error_tag_stats,omitempty"`
 }
 
 // AnalyticsResponse matches frontend AnalyticsResponse.
 type AnalyticsResponse struct {
-	Summary           AssignmentSummary      `json:"summary"`
-	ConfirmedAvgScore float64                `json:"confirmed_avg_score"`
-	StatsScope        string                 `json:"stats_scope"`
-	QuestionStats     []AnalyticsQuestionRow `json:"question_stats"`
-	StudentRows       []AnalyticsStudentRow  `json:"student_rows"`
-	COTierStats       []AnalyticsTierStat    `json:"co_tier_stats,omitempty"`
-	COTypeStats       []AnalyticsCOTypeStat  `json:"co_type_stats"`
+	Summary           AssignmentSummary       `json:"summary"`
+	ConfirmedAvgScore float64                 `json:"confirmed_avg_score"`
+	AvgScoreRatePct   float64                 `json:"avg_score_rate_pct"`
+	StatsScope        string                  `json:"stats_scope"`
+	QuestionStats     []AnalyticsQuestionRow  `json:"question_stats"`
+	StudentRows       []AnalyticsStudentRow   `json:"student_rows"`
+	COTierStats       []AnalyticsTierStat     `json:"co_tier_stats,omitempty"`
+	COTypeStats       []AnalyticsCOTypeStat   `json:"co_type_stats"`
+	PipelineStats     *AnalyticsPipelineStats `json:"pipeline_stats,omitempty"`
 }
 
 type AnalyticsQuestionRow struct {
@@ -118,6 +145,8 @@ type AnalyticsQuestionRow struct {
 	NeedsAttentionCount  int                    `json:"needs_attention_count,omitempty"`
 	TeacherAdjustedCount int                    `json:"teacher_adjusted_count,omitempty"`
 	TopMissedPoints      []AnalyticsMissedPoint `json:"top_missed_points,omitempty"`
+	TopErrorTags         []string               `json:"top_error_tags,omitempty"`
+	ErrorTagStats        []ErrorTagStat         `json:"error_tag_stats,omitempty"`
 	Advice               string                 `json:"advice"`
 }
 
@@ -1342,7 +1371,22 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 			Label  string `json:"label"`
 			Status string `json:"status"`
 		} `json:"score_points"`
-		ErrorTags []string `json:"error_tags"`
+		ErrorTags              []string `json:"error_tags"`
+		PluginID               string   `json:"plugin_id"`
+		PipelineStage          string   `json:"pipeline_stage"`
+		VerifierFallbackReason string   `json:"verifier_fallback_reason"`
+		AnalysisProfile        *struct {
+			Mode                   string `json:"mode"`
+			PipelineStage          string `json:"pipeline_stage"`
+			ExtractionStage        string `json:"extraction_stage"`
+			VerifierFallbackReason string `json:"verifier_fallback_reason"`
+		} `json:"analysis_profile"`
+	}
+
+	// 建立题目能力分级映射，便于流水线阶段兜底归类
+	qTierByID := make(map[int64]string, len(questions))
+	for _, q := range questions {
+		qTierByID[q.ID] = q.CapabilityTier
 	}
 
 	qSum := make(map[int64]float64, len(questions))
@@ -1352,70 +1396,193 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 	qPointMap := make(map[int64]map[string]*pointAgg, len(questions))
 	qErrorTagMap := make(map[int64]map[string]int, len(questions))
 
+	// 批改流水线阶段与降级原因统计
+	stageCounts := map[string]int{
+		"stage1_regex":        0,
+		"stage2_llm_extract":  0,
+		"stage3_llm_fallback": 0,
+		"direct_llm":          0,
+		"l3_visual":           0,
+	}
+	fallbackReasonCounts := make(map[string]int)
+	totalGradedRecords := 0
+	verifierHitCount := 0
+	fallbackCount := 0
+
 	gRows, err := s.db.Query(gradeQuery, assignmentID)
-	if err == nil {
-		for gRows.Next() {
-			var qid int64
-			var sc float64
-			var diffRaw sql.NullString
-			var needsAttnInt, teacherAdjInt int
-			if gRows.Scan(&qid, &sc, &diffRaw, &needsAttnInt, &teacherAdjInt) == nil {
-				qSum[qid] += sc
-				qCnt[qid]++
-				if needsAttnInt != 0 {
-					qNeedsAttn[qid]++
-				}
-				if teacherAdjInt != 0 {
-					qTeacherAdj[qid]++
-				}
-				if diffRaw.Valid && strings.TrimSpace(diffRaw.String) != "" {
-					var parsed diffScorePoints
-					if json.Unmarshal([]byte(diffRaw.String), &parsed) == nil {
-						if len(parsed.ScorePoints) > 0 {
-							pm := qPointMap[qid]
-							if pm == nil {
-								pm = make(map[string]*pointAgg)
-								qPointMap[qid] = pm
-							}
-							for _, sp := range parsed.ScorePoints {
-								lbl := strings.TrimSpace(sp.Label)
-								if lbl == "" {
-									continue
-								}
-								agg := pm[lbl]
-								if agg == nil {
-									agg = &pointAgg{}
-									pm[lbl] = agg
-								}
-								agg.total++
-								st := strings.ToLower(strings.TrimSpace(sp.Status))
-								if st == "miss" || st == "partial" {
-									agg.miss++
-								}
-							}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询分题批改记录失败")
+		return
+	}
+	defer gRows.Close()
+
+	for gRows.Next() {
+		var qid int64
+		var sc float64
+		var diffRaw sql.NullString
+		var needsAttnInt, teacherAdjInt int
+		if scanErr := gRows.Scan(&qid, &sc, &diffRaw, &needsAttnInt, &teacherAdjInt); scanErr != nil {
+			writeError(w, http.StatusInternalServerError, "读取分题批改记录失败")
+			return
+		}
+		qSum[qid] += sc
+		qCnt[qid]++
+		totalGradedRecords++
+		if needsAttnInt != 0 {
+			qNeedsAttn[qid]++
+		}
+		if teacherAdjInt != 0 {
+			qTeacherAdj[qid]++
+		}
+
+		var parsed diffScorePoints
+		parsedOK := false
+		if diffRaw.Valid && strings.TrimSpace(diffRaw.String) != "" {
+			if json.Unmarshal([]byte(diffRaw.String), &parsed) == nil {
+				parsedOK = true
+				if len(parsed.ScorePoints) > 0 {
+					pm := qPointMap[qid]
+					if pm == nil {
+						pm = make(map[string]*pointAgg)
+						qPointMap[qid] = pm
+					}
+					for _, sp := range parsed.ScorePoints {
+						lbl := strings.TrimSpace(sp.Label)
+						if lbl == "" {
+							continue
 						}
-						if len(parsed.ErrorTags) > 0 {
-							tm := qErrorTagMap[qid]
-							if tm == nil {
-								tm = make(map[string]int)
-								qErrorTagMap[qid] = tm
-							}
-							for _, rawTag := range parsed.ErrorTags {
-								tag := strings.TrimSpace(rawTag)
-								if tag == "" {
-									continue
-								}
-								tm[tag]++
-							}
+						agg := pm[lbl]
+						if agg == nil {
+							agg = &pointAgg{}
+							pm[lbl] = agg
 						}
+						agg.total++
+						st := strings.ToLower(strings.TrimSpace(sp.Status))
+						if st == "miss" || st == "partial" {
+							agg.miss++
+						}
+					}
+				}
+				if len(parsed.ErrorTags) > 0 {
+					tm := qErrorTagMap[qid]
+					if tm == nil {
+						tm = make(map[string]int)
+						qErrorTagMap[qid] = tm
+					}
+					for _, rawTag := range parsed.ErrorTags {
+						tag := strings.TrimSpace(rawTag)
+						if tag == "" {
+							continue
+						}
+						tm[tag]++
 					}
 				}
 			}
 		}
-		_ = gRows.Close()
+
+		// 归类本条评分记录的流水线阶段与降级原因
+		fallbackReason := ""
+		stage := ""
+		if parsedOK {
+			fallbackReason = strings.TrimSpace(parsed.VerifierFallbackReason)
+			if fallbackReason == "" && parsed.AnalysisProfile != nil {
+				fallbackReason = strings.TrimSpace(parsed.AnalysisProfile.VerifierFallbackReason)
+			}
+			if parsed.AnalysisProfile != nil && strings.TrimSpace(parsed.AnalysisProfile.PipelineStage) != "" {
+				stage = strings.ToLower(strings.TrimSpace(parsed.AnalysisProfile.PipelineStage))
+			} else if strings.TrimSpace(parsed.PipelineStage) != "" {
+				stage = strings.ToLower(strings.TrimSpace(parsed.PipelineStage))
+			}
+		}
+		if _, known := stageCounts[stage]; !known {
+			// 按真实运行特征回推阶段，兼容历史批次批改记录
+			mode := ""
+			extractStage := ""
+			if parsedOK && parsed.AnalysisProfile != nil {
+				mode = strings.ToLower(strings.TrimSpace(parsed.AnalysisProfile.Mode))
+				extractStage = strings.ToLower(strings.TrimSpace(parsed.AnalysisProfile.ExtractionStage))
+			}
+			switch {
+			case fallbackReason != "":
+				stage = "stage3_llm_fallback"
+			case mode == "diagram_visual_check" || qTierByID[qid] == model.TierL3CircuitDrawing:
+				stage = "l3_visual"
+			case (parsedOK && strings.TrimSpace(parsed.PluginID) != "") ||
+				mode == "deterministic_verifier" || mode == "hybrid_extract_verify":
+				if extractStage == "llm" || extractStage == "stage2_llm_extract" {
+					stage = "stage2_llm_extract"
+				} else {
+					stage = "stage1_regex"
+				}
+			default:
+				stage = "direct_llm"
+			}
+		}
+		stageCounts[stage]++
+		if stage == "stage1_regex" || stage == "stage2_llm_extract" {
+			verifierHitCount++
+		}
+		if stage == "stage3_llm_fallback" || fallbackReason != "" {
+			fallbackCount++
+			reasonKey := fallbackReason
+			if reasonKey == "" {
+				reasonKey = "未记录具体降级原因"
+			}
+			fallbackReasonCounts[reasonKey]++
+		}
+	}
+	if err := gRows.Err(); err != nil {
+		writeError(w, http.StatusInternalServerError, "遍历分题批改记录失败")
+		return
+	}
+
+	// 构建带频次与占比的 Top 错因统计辅助函数
+	buildErrorTagStats := func(counts map[string]int, denom int, limit int) ([]string, []ErrorTagStat) {
+		if len(counts) == 0 {
+			return []string{}, nil
+		}
+		type tagFreq struct {
+			tag string
+			cnt int
+		}
+		freqs := make([]tagFreq, 0, len(counts))
+		for tag, cnt := range counts {
+			if cnt > 0 {
+				freqs = append(freqs, tagFreq{tag: tag, cnt: cnt})
+			}
+		}
+		sort.Slice(freqs, func(i, j int) bool {
+			if freqs[i].cnt != freqs[j].cnt {
+				return freqs[i].cnt > freqs[j].cnt
+			}
+			return freqs[i].tag < freqs[j].tag
+		})
+		if limit > 0 && len(freqs) > limit {
+			freqs = freqs[:limit]
+		}
+		names := make([]string, 0, len(freqs))
+		stats := make([]ErrorTagStat, 0, len(freqs))
+		for _, item := range freqs {
+			names = append(names, item.tag)
+			ratePct := 0.0
+			if denom > 0 {
+				ratePct = round1(float64(item.cnt) * 100.0 / float64(denom))
+				if ratePct > 100.0 {
+					ratePct = 100.0
+				}
+			}
+			stats = append(stats, ErrorTagStat{
+				Tag:     item.tag,
+				Count:   item.cnt,
+				RatePct: ratePct,
+			})
+		}
+		return names, stats
 	}
 
 	qStats := make([]AnalyticsQuestionRow, 0, len(questions))
+	overallEarnedSum := 0.0
+	overallPossibleSum := 0.0
 	for _, q := range questions {
 		cnt := qCnt[q.ID]
 		avg := 0.0
@@ -1454,6 +1621,8 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 			avg = qSum[q.ID] / float64(cnt)
 			if q.MaxScore > 0 {
 				rate = (avg / q.MaxScore) * 100.0
+				overallEarnedSum += qSum[q.ID]
+				overallPossibleSum += q.MaxScore * float64(cnt)
 			}
 			advice = "掌握良好"
 			if rate < 70.0 {
@@ -1465,7 +1634,7 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 				advice = fmt.Sprintf("%s（高频失分：%s）", advice, topMissed[0].Label)
 			}
 		}
-		// 调用统一计组题型分类器计算本题的 12 类细分题型
+		// 调用统一计组题型分类器计算本题细分题型，同时保留第 40 轮新增 2 类显式标记
 		coCls := service.ClassifyCOQuestion(&model.AssignmentQuestion{
 			ID:             q.ID,
 			AssignmentID:   q.AssignmentID,
@@ -1481,12 +1650,19 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 			CustomPrompt:   q.CustomPrompt,
 			StandardAnswer: q.StandardAnswer,
 		})
+		resolvedCOType := string(coCls.QuestionType)
+		if rawFlag, ok := q.RubricFlagsJSON["co_question_type"].(string); ok {
+			if parsedCO, valid := parseSupportedCOQuestionType(rawFlag); valid {
+				resolvedCOType = parsedCO
+			}
+		}
+		qTopTagNames, qErrorTagStats := buildErrorTagStats(qErrorTagMap[q.ID], cnt, 5)
 		qStats = append(qStats, AnalyticsQuestionRow{
 			QuestionID:           q.ID,
 			QuestionNo:           q.QuestionNo,
 			Title:                q.Title,
 			CapabilityTier:       q.CapabilityTier,
-			COQuestionType:       string(coCls.QuestionType),
+			COQuestionType:       resolvedCOType,
 			VerifierPlugin:       q.VerifierPlugin,
 			MaxScore:             q.MaxScore,
 			GradedCount:          cnt,
@@ -1495,15 +1671,18 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 			NeedsAttentionCount:  qNeedsAttn[q.ID],
 			TeacherAdjustedCount: qTeacherAdj[q.ID],
 			TopMissedPoints:      topMissed,
+			TopErrorTags:         qTopTagNames,
+			ErrorTagStats:        qErrorTagStats,
 			Advice:               advice,
 		})
 	}
 
-	// 按计组能力分级聚合题型分布与薄弱题统计
+	// 按计组能力分级聚合题型分布与加权平均得分率（按总满分加权）
 	type tierAgg struct {
 		questionCount int
 		gradedQCount  int
-		rateSum       float64
+		earnedSum     float64
+		possibleSum   float64
 		weakCount     int
 	}
 	tierBuckets := make(map[string]*tierAgg)
@@ -1516,7 +1695,8 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 		b.questionCount++
 		if qs.GradedCount > 0 {
 			b.gradedQCount++
-			b.rateSum += qs.ScoreRatePct
+			b.earnedSum += qSum[qs.QuestionID]
+			b.possibleSum += qs.MaxScore * float64(qs.GradedCount)
 			if qs.ScoreRatePct < 70.0 {
 				b.weakCount++
 			}
@@ -1549,8 +1729,8 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 	for _, t := range tierOrder {
 		b := tierBuckets[t]
 		avgRate := 0.0
-		if b.gradedQCount > 0 {
-			avgRate = round1(b.rateSum / float64(b.gradedQCount))
+		if b.possibleSum > 0 {
+			avgRate = round1((b.earnedSum / b.possibleSum) * 100.0)
 		}
 		coTierStats = append(coTierStats, AnalyticsTierStat{
 			CapabilityTier:      t,
@@ -1561,11 +1741,13 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	// 按 12 类计组细分题型聚合题量、已评题数、均率、薄弱题数与 Top 3 错因标签
+	// 按 14 类计组细分题型聚合题量、已评题数、加权得分率、薄弱题数与高频错因标签统计
 	type coTypeAgg struct {
 		questionCount     int
 		gradedQCount      int
-		rateSum           float64
+		gradedRecordCount int
+		earnedSum         float64
+		possibleSum       float64
 		weakQuestionCount int
 		errorTagCounts    map[string]int
 	}
@@ -1583,7 +1765,9 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 		b.questionCount++
 		if qs.GradedCount > 0 {
 			b.gradedQCount++
-			b.rateSum += qs.ScoreRatePct
+			b.gradedRecordCount += qs.GradedCount
+			b.earnedSum += qSum[qs.QuestionID]
+			b.possibleSum += qs.MaxScore * float64(qs.GradedCount)
 			if qs.ScoreRatePct < 70.0 {
 				b.weakQuestionCount++
 			}
@@ -1598,10 +1782,12 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 		string(service.COTypeCacheDirectMap),
 		string(service.COTypeCacheSetAssoc),
 		string(service.COTypeMemoryExpansion),
+		"virtual_memory",
 		string(service.COTypePipelineHazard),
 		string(service.COTypeHammingECC),
 		string(service.COTypeISAAddressing),
 		string(service.COTypeDatapathControl),
+		"io_dma_interrupt",
 		string(service.COTypeConceptCompare),
 		string(service.COTypeCircuitTiming),
 		string(service.COTypeGeneral),
@@ -1623,32 +1809,16 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 	sort.Strings(extraCOTypes)
 	coTypeOrder = append(coTypeOrder, extraCOTypes...)
 
-	type tagFreq struct {
-		tag string
-		cnt int
-	}
 	coTypeStats := make([]AnalyticsCOTypeStat, 0, len(coTypeOrder))
 	for _, ct := range coTypeOrder {
 		b := coTypeBuckets[ct]
 		avgRate := 0.0
-		if b.gradedQCount > 0 {
-			avgRate = round1(b.rateSum / float64(b.gradedQCount))
+		if b.possibleSum > 0 {
+			avgRate = round1((b.earnedSum / b.possibleSum) * 100.0)
 		}
-		topTags := make([]string, 0, 3)
-		if len(b.errorTagCounts) > 0 {
-			freqs := make([]tagFreq, 0, len(b.errorTagCounts))
-			for tag, cnt := range b.errorTagCounts {
-				freqs = append(freqs, tagFreq{tag: tag, cnt: cnt})
-			}
-			sort.Slice(freqs, func(i, j int) bool {
-				if freqs[i].cnt != freqs[j].cnt {
-					return freqs[i].cnt > freqs[j].cnt
-				}
-				return freqs[i].tag < freqs[j].tag
-			})
-			for i := 0; i < len(freqs) && i < 3; i++ {
-				topTags = append(topTags, freqs[i].tag)
-			}
+		topTags, errorTagStats := buildErrorTagStats(b.errorTagCounts, b.gradedRecordCount, 5)
+		if len(topTags) > 3 {
+			topTags = topTags[:3]
 		}
 		coTypeStats = append(coTypeStats, AnalyticsCOTypeStat{
 			COQuestionType:      ct,
@@ -1657,17 +1827,59 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 			AvgScoreRatePct:     avgRate,
 			WeakQuestionCount:   b.weakQuestionCount,
 			TopErrorTags:        topTags,
+			ErrorTagStats:       errorTagStats,
 		})
+	}
+
+	// 组装批改流水线健康度统计
+	topFallbacks := make([]AnalyticsPipelineFallbackReason, 0, len(fallbackReasonCounts))
+	for reason, cnt := range fallbackReasonCounts {
+		topFallbacks = append(topFallbacks, AnalyticsPipelineFallbackReason{
+			Reason: reason,
+			Count:  cnt,
+		})
+	}
+	sort.Slice(topFallbacks, func(i, j int) bool {
+		if topFallbacks[i].Count != topFallbacks[j].Count {
+			return topFallbacks[i].Count > topFallbacks[j].Count
+		}
+		return topFallbacks[i].Reason < topFallbacks[j].Reason
+	})
+	if len(topFallbacks) > 5 {
+		topFallbacks = topFallbacks[:5]
+	}
+
+	hitRatePct := 0.0
+	fallbackRatePct := 0.0
+	if totalGradedRecords > 0 {
+		hitRatePct = round1(float64(verifierHitCount) * 100.0 / float64(totalGradedRecords))
+		fallbackRatePct = round1(float64(fallbackCount) * 100.0 / float64(totalGradedRecords))
+	}
+	overallAvgScoreRatePct := 0.0
+	if overallPossibleSum > 0 {
+		overallAvgScoreRatePct = round1((overallEarnedSum / overallPossibleSum) * 100.0)
+	}
+
+	pipelineStats := &AnalyticsPipelineStats{
+		TotalGradedCount:   totalGradedRecords,
+		VerifierHitCount:   verifierHitCount,
+		VerifierHitRatePct: hitRatePct,
+		FallbackCount:      fallbackCount,
+		FallbackRatePct:    fallbackRatePct,
+		StageCounts:        stageCounts,
+		TopFallbackReasons: topFallbacks,
 	}
 
 	writeJSON(w, http.StatusOK, AnalyticsResponse{
 		Summary:           *sum,
 		ConfirmedAvgScore: confirmedAvg,
+		AvgScoreRatePct:   overallAvgScoreRatePct,
 		StatsScope:        statsScope,
 		QuestionStats:     qStats,
 		StudentRows:       studentRows,
 		COTierStats:       coTierStats,
 		COTypeStats:       coTypeStats,
+		PipelineStats:     pipelineStats,
 	})
 }
 
