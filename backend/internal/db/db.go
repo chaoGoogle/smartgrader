@@ -42,7 +42,8 @@ func Open(databaseURL string) (*sql.DB, error) {
 			"&_pragma=foreign_keys(1)" +
 			"&_pragma=busy_timeout(15000)" +
 			"&_pragma=temp_store(MEMORY)" +
-			"&_pragma=cache_size(-32000)"
+			"&_pragma=cache_size(-32000)" +
+			"&_txlock=immediate"
 	}
 
 	conn, err := sql.Open("sqlite", openDSN)

@@ -117,7 +117,11 @@ func TestGradeL2StructuredStepsStayDeterministic(t *testing.T) {
 		LLMConfig{Mode: LLMModeLocal, BaseURL: "http://localhost:1234/v1", ModelName: "mmpro"},
 		&http.Client{Transport: st},
 	)
-	q := &model.AssignmentQuestion{Title: "原码一位乘", MaxScore: 30}
+	q := &model.AssignmentQuestion{
+		Title:          "原码一位乘",
+		MaxScore:       30,
+		VerifierParams: map[string]any{"x": "+0.1101", "y": "+0.1011"},
+	}
 	text := "第1轮: y=1 +X 001101 -> 右移 000110 | 1101 | 1(丢)\n" +
 		"第2轮: y=1 +X 010011 -> 右移 001001 | 1110 | 1(丢)\n" +
 		"第3轮: y=0 +0 001011 -> 右移 000101 | 1111 | 0(丢)\n" +

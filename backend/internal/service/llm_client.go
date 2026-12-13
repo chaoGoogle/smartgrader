@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"smartgrader/backend/internal/applog"
 	"smartgrader/backend/internal/config"
@@ -145,12 +146,6 @@ func (c *LLMClient) resolveModelName(ctx context.Context) string {
 	return ""
 }
 
-const l1RefineSystemPrompt = "你是高校《计算机组成原理》课程的 L1 语义初评助手。根据题目、满分值与" +
-	"学生作答文本做语义判分：按题目采分点清单逐项判断作答是否命中采分点（语义命中即可，不要求逐字关键词），" +
-	"给出 0 到满分的总分与供教师复核的中文反馈。" +
-	`只输出一个 JSON 对象：{"score": 数值, "feedback": 字符串, "matched_dimensions": [字符串], "missed_dimensions": [字符串], "uncertain": 布尔, "relevant": 布尔}。` +
-	"matched_dimensions / missed_dimensions 用清单 label 原文逐项填写。"
-
 var jsonFenceRe = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
 
 // buildChecklistPromptSection 把题目采分核查清单拼入用户提示词：逐项 label/desc/分值，
@@ -260,16 +255,26 @@ func extractBalancedJSONObjects(s string) []string {
 	return out
 }
 
-// llmRefineResult 是 LLM 语义精修结果：精修分数、反馈、降级/相关性标记，
-// 以及模型给出的命中/漏掉维度（覆盖基准关键词判定，驱动得分点明细）。
+// DimensionScore 表示 LLM 对单个采分维度给出的精细判定（支持 hit/partial/miss 与实际得分）。
+type DimensionScore struct {
+	Label        string  `json:"label"`
+	Status       string  `json:"status"`
+	EarnedPoints float64 `json:"earned_points"`
+}
+
+// llmRefineResult 是 LLM 语义精修结果：精修分数、反馈、降级/相关性标记、
+// 命中/漏掉维度、可选细粒度维度分值、错因标签与 OCR 截断标志。
 type llmRefineResult struct {
-	Score     float64
-	Feedback  string
-	Degraded  bool
-	Relevant  bool
-	Uncertain bool
-	Matched   []string
-	Missed    []string
+	Score           float64
+	Feedback        string
+	Degraded        bool
+	Relevant        bool
+	Uncertain       bool
+	Matched         []string
+	Missed          []string
+	DimensionScores []DimensionScore
+	ErrorTags       []string
+	OCRTruncated    bool
 }
 
 // RefineL1Text refines an L1 text question's baseline score and feedback via the configured LLM.
@@ -277,6 +282,31 @@ type llmRefineResult struct {
 // On any error in local mode, it gracefully degrades to the baseline (Degraded=true).
 func (c *LLMClient) RefineL1Text(
 	ctx context.Context,
+	questionTitle string,
+	customPrompt string,
+	standardAnswer string,
+	ocrText string,
+	baseScore float64,
+	maxScore float64,
+	baseFeedback string,
+	checklistItems []model.ChecklistItem,
+) llmRefineResult {
+	coType := ClassifyCOQuestion(&model.AssignmentQuestion{
+		Title:          questionTitle,
+		StandardAnswer: standardAnswer,
+		ChecklistItems: checklistItems,
+		CapabilityTier: model.TierL1Text,
+	}).QuestionType
+	return c.RefineL1TextWithCOType(
+		ctx, coType, questionTitle, customPrompt, standardAnswer, ocrText,
+		baseScore, maxScore, baseFeedback, checklistItems,
+	)
+}
+
+// RefineL1TextWithCOType 按指定的计组细分题型构造自适应系统提示词并执行 L1 语义精修。
+func (c *LLMClient) RefineL1TextWithCOType(
+	ctx context.Context,
+	coType COQuestionType,
 	questionTitle string,
 	customPrompt string,
 	standardAnswer string,
@@ -299,20 +329,30 @@ func (c *LLMClient) RefineL1Text(
 		standardSection = "\n标准答案：\n" + truncateStr(standardAnswer, 1000)
 	}
 	checklistSection := buildChecklistPromptSection(checklistItems)
+	const maxOCRRunes = 2000
+	ocrTruncated := utf8.RuneCountInString(ocrText) > maxOCRRunes
 	// 不向 LLM 注入机械关键词 baseScore，避免锚定偏差；由模型结合题干、标准答案与采分点清单独立语义判分。
 	userPrompt := fmt.Sprintf(
 		"题目：%s\n满分：%g%s%s%s\n学生作答：\n%s",
-		questionTitle, maxScore, customSection, standardSection, checklistSection, truncateStr(ocrText, 2000),
+		questionTitle, maxScore, customSection, standardSection, checklistSection, truncateStr(ocrText, maxOCRRunes),
 	)
 
-	parsed, ok := c.chatJSON(ctx, l1RefineSystemPrompt, userPrompt)
+	sysPrompt := buildL1RefineSystemPrompt(coType)
+	parsed, ok := c.chatJSON(ctx, sysPrompt, userPrompt)
 	if !ok {
-		return llmRefineResult{Score: baseScore, Feedback: baseFeedback, Degraded: true}
+		// 降级兜底保留基准分时必须保持 Relevant=true，避免上游误判为答非所问清零。
+		return llmRefineResult{
+			Score:        baseScore,
+			Feedback:     baseFeedback,
+			Degraded:     true,
+			Relevant:     true,
+			OCRTruncated: ocrTruncated,
+		}
 	}
 
 	relevant := true
-	if v, ok := parsed["relevant"].(bool); ok {
-		relevant = v
+	if rawRel, exists := parsed["relevant"]; exists && rawRel != nil {
+		relevant = parseTolerantBool(rawRel)
 	}
 	score := baseScore
 	if rawScore, exists := parsed["score"]; exists && rawScore != nil {
@@ -326,6 +366,9 @@ func (c *LLMClient) RefineL1Text(
 		}
 		score = s
 	}
+	if !relevant {
+		score = 0
+	}
 
 	feedback := baseFeedback
 	if fb, ok := parsed["feedback"].(string); ok && strings.TrimSpace(fb) != "" {
@@ -333,17 +376,65 @@ func (c *LLMClient) RefineL1Text(
 	}
 
 	uncertain := false
-	if u, ok := parsed["uncertain"].(bool); ok {
-		uncertain = u
+	if rawUnc, exists := parsed["uncertain"]; exists && rawUnc != nil {
+		uncertain = parseTolerantBool(rawUnc)
+	}
+
+	// 解析可选错因标签（去空去重）
+	var errorTags []string
+	if rawTags := asStringSlice(parsed["error_tags"]); len(rawTags) > 0 {
+		seenTag := make(map[string]bool, len(rawTags))
+		for _, tg := range rawTags {
+			tg = strings.TrimSpace(tg)
+			if tg == "" || seenTag[tg] {
+				continue
+			}
+			seenTag[tg] = true
+			errorTags = append(errorTags, tg)
+		}
+	}
+
+	// 解析可选细粒度维度分值（支持 hit|partial|miss 与 earned_points）
+	var dimScores []DimensionScore
+	if rawDS, ok := parsed["dimension_scores"].([]any); ok && len(rawDS) > 0 {
+		for _, item := range rawDS {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			label := strings.TrimSpace(fmt.Sprint(m["label"]))
+			if label == "" || label == "<nil>" {
+				continue
+			}
+			st := strings.ToLower(strings.TrimSpace(fmt.Sprint(m["status"])))
+			switch st {
+			case ScorePointHit, ScorePointPartial, ScorePointMiss:
+			default:
+				st = ScorePointMiss
+			}
+			earned := safeFloat(m["earned_points"], 0)
+			if math.IsNaN(earned) || math.IsInf(earned, 0) || earned < 0 {
+				earned = 0
+			}
+			earned = math.Round(earned*10) / 10
+			dimScores = append(dimScores, DimensionScore{
+				Label:        label,
+				Status:       st,
+				EarnedPoints: earned,
+			})
+		}
 	}
 
 	return llmRefineResult{
-		Score:     score,
-		Feedback:  feedback,
-		Relevant:  relevant,
-		Uncertain: uncertain,
-		Matched:   asStringSlice(parsed["matched_dimensions"]),
-		Missed:    asStringSlice(parsed["missed_dimensions"]),
+		Score:           score,
+		Feedback:        feedback,
+		Relevant:        relevant,
+		Uncertain:       uncertain,
+		Matched:         asStringSlice(parsed["matched_dimensions"]),
+		Missed:          asStringSlice(parsed["missed_dimensions"]),
+		DimensionScores: dimScores,
+		ErrorTags:       errorTags,
+		OCRTruncated:    ocrTruncated,
 	}
 }
 
@@ -456,12 +547,6 @@ type RubricAnalysisInput struct {
 	ImageBytes     []byte
 }
 
-const analyzeChecklistSystemPrompt = "你是高校《计算机组成原理》课程的命题与阅卷助手。根据题目信息、满分值、标准答案与（可选）标准参考图，" +
-	"推导本题的采分核查清单：逐项给出 label（采分点名称，简短）、desc（判定说明，含标准要点）、" +
-	"points（分值，全部项合计约等于满分）、mode（ai_precheck=器件/标注预检、human_visual=连线目视核查、" +
-	"code_verify=确定性代码验算、l1_semantic=语义要点核查）。" +
-	`只输出一个 JSON 对象：{"checklist_items": [{"label": 字符串, "desc": 字符串, "points": 数值, "mode": 字符串}], "note": 字符串}。`
-
 // defaultChecklistMode 按题型给出清单缺省核查方式。
 func defaultChecklistMode(tier string) string {
 	switch tier {
@@ -520,10 +605,13 @@ func (c *LLMClient) AnalyzeChecklist(ctx context.Context, in RubricAnalysisInput
 		}
 	}
 
-	sysPrompt := strings.TrimSpace(c.Config.AnalyzeRubricPrompt)
-	if sysPrompt == "" {
-		sysPrompt = analyzeChecklistSystemPrompt
-	}
+	coType := ClassifyCOQuestion(&model.AssignmentQuestion{
+		Title:          in.Title,
+		CapabilityTier: in.CapabilityTier,
+		StandardAnswer: in.StandardAnswer,
+		ChecklistItems: in.CurrentItems,
+	}).QuestionType
+	sysPrompt := buildAnalyzeChecklistSystemPrompt(coType, c.Config.AnalyzeRubricPrompt)
 
 	parsed, ok := c.chatJSON(ctx, sysPrompt, userContent)
 	if !ok {
@@ -776,6 +864,7 @@ type L2VerticalExtract struct {
 	FinalSignBit  string
 	FinalProduct  string
 	FinalQuotient string
+	OCRUncertain  bool // 若 LLM 将二进制串输出为 JSON 数值（float64），可能丢失前导/尾随零，置为 true
 }
 
 // ExtractL2VerticalSteps 使用 LLM 将多行手写二进制竖式（原码一位乘 / 补码 Booth 乘 / 恢复余数法除法）
@@ -791,11 +880,11 @@ func (c *LLMClient) ExtractL2VerticalSteps(ctx context.Context, pluginID string,
 	var sysPrompt string
 	switch pluginID {
 	case "sign_mag_mul":
-		sysPrompt = "你是《计算机组成原理》原码一位乘手写竖式抽取助手。请如实抽取学生每轮竖式计算结果（不要替学生纠错）：" +
-			`只输出一个 JSON 对象：{"steps": [{"step": 1, "operation": "+X或+0", "sum_after_add": "二进制串", "shifted_partial_product": "右移后部分积高位二进制串", "shifted_multiplier_low": "右移后乘数低位二进制串"}], "final_sign_bit": "0或1或空", "final_product": "+0.xxxx或-0.xxxx或空"}。`
+		sysPrompt = "你是《计算机组成原理》原码一位乘手写竖式抽取助手。请如实抽取学生每轮竖式计算结果（不要替学生纠错，含该轮逻辑右移丢弃的乘数末位 dropped_bit）：" +
+			`只输出一个 JSON 对象：{"steps": [{"step": 1, "operation": "+X或+0", "sum_after_add": "二进制串", "shifted_partial_product": "右移后部分积高位二进制串", "shifted_multiplier_low": "右移后乘数低位二进制串", "dropped_bit": "0或1或空"}], "final_sign_bit": "0或1或空", "final_product": "+0.xxxx或-0.xxxx或空"}。`
 	case "booth_mul":
-		sysPrompt = "你是《计算机组成原理》补码 Booth 一位乘手写竖式抽取助手。请如实抽取学生每步计算结果（不要替学生纠错）：" +
-			`只输出一个 JSON 对象：{"steps": [{"step": 1, "after_step_p": "本步右移后部分积二进制串", "after_step_q": "本步右移后乘数寄存器二进制串"}]}。`
+		sysPrompt = "你是《计算机组成原理》补码 Booth 一位乘手写竖式抽取助手。请如实抽取学生每步计算结果（不要替学生纠错；注意第 n+1 步只加减不右移，step n+1 does not shift right）：" +
+			`只输出一个 JSON 对象：{"steps": [{"step": 1, "after_step_p": "本步完成后的部分积二进制串", "after_step_q": "本步完成后的乘数寄存器二进制串"}], "final_product": "+0.xxxx或-0.xxxx或补码串或空"}。`
 	case "restoring_div":
 		sysPrompt = "你是《计算机组成原理》原码恢复/加减交替除法手写竖式抽取助手。请如实抽取学生每步商位与余数（不要替学生纠错；step 从 0 开始，step=0 为初减 |X|-|Y| 判溢出步，step=1..n 为各小数商位步）：" +
 			`只输出一个 JSON 对象：{"steps": [{"step": 0, "quotient_bit": "0", "remainder": "二进制余数串"}, {"step": 1, "quotient_bit": "0或1", "remainder": "二进制余数串"}], "final_quotient": "+0.xxxx或-0.xxxx或空"}。`
@@ -835,38 +924,262 @@ func (c *LLMClient) ExtractL2VerticalSteps(ctx context.Context, pluginID string,
 			if !ok {
 				continue
 			}
-			cleaned := make(map[string]any, len(m))
-			for k, v := range m {
-				cleaned[k] = v
+			rawStep, hasStep := m["step"]
+			if !hasStep {
+				continue
 			}
-			if rawStep, hasStep := m["step"]; hasStep {
-				if s, ok := stringifyScalar(rawStep); ok {
-					if f, err := strconv.ParseFloat(s, 64); err == nil {
-						cleaned["step"] = int(f)
-					}
-				}
+			sStep, ok := stringifyScalar(rawStep)
+			if !ok {
+				continue
 			}
+			fStep, err := strconv.ParseFloat(sStep, 64)
+			if err != nil || math.IsNaN(fStep) || math.IsInf(fStep, 0) {
+				continue
+			}
+			cleaned := make(map[string]any, len(stepStringFields)+2)
+			cleaned["step"] = int(fStep)
+			stepUncertain := false
 			for _, f := range stepStringFields {
 				if rawVal, exists := m[f]; exists && rawVal != nil {
+					if _, isFloat := rawVal.(float64); isFloat {
+						// JSON 数值反序列化为 float64 会丢失二进制串前导零/尾随零，标记 ocr_uncertain
+						stepUncertain = true
+						ext.OCRUncertain = true
+					}
 					if s, ok := stringifyScalar(rawVal); ok {
 						cleaned[f] = s
 					}
 				}
 			}
+			if stepUncertain {
+				cleaned["ocr_uncertain"] = true
+			}
 			ext.Steps = append(ext.Steps, cleaned)
 		}
 	}
-	if s, ok := stringifyScalar(parsed["final_sign_bit"]); ok {
-		ext.FinalSignBit = s
+	if rawVal, exists := parsed["final_sign_bit"]; exists && rawVal != nil {
+		if _, isFloat := rawVal.(float64); isFloat {
+			ext.OCRUncertain = true
+		}
+		if s, ok := stringifyScalar(rawVal); ok {
+			ext.FinalSignBit = s
+		}
 	}
-	if s, ok := stringifyScalar(parsed["final_product"]); ok {
-		ext.FinalProduct = s
+	if rawVal, exists := parsed["final_product"]; exists && rawVal != nil {
+		if _, isFloat := rawVal.(float64); isFloat {
+			ext.OCRUncertain = true
+		}
+		if s, ok := stringifyScalar(rawVal); ok {
+			ext.FinalProduct = s
+		}
 	}
-	if s, ok := stringifyScalar(parsed["final_quotient"]); ok {
-		ext.FinalQuotient = s
+	if rawVal, exists := parsed["final_quotient"]; exists && rawVal != nil {
+		if _, isFloat := rawVal.(float64); isFloat {
+			ext.OCRUncertain = true
+		}
+		if s, ok := stringifyScalar(rawVal); ok {
+			ext.FinalQuotient = s
+		}
 	}
 	hasAny := len(ext.Steps) > 0 || ext.FinalProduct != "" || ext.FinalQuotient != ""
 	return ext, hasAny
+}
+
+
+// stringifyExtractedScalar 将 LLM 返回的字符串或标量数值规范化为去空白字符串。
+func stringifyExtractedScalar(v any) (string, bool) {
+	switch t := v.(type) {
+	case string:
+		s := strings.TrimSpace(t)
+		return s, s != ""
+	case float64:
+		if math.IsNaN(t) || math.IsInf(t, 0) {
+			return "", false
+		}
+		return strings.TrimSpace(strconv.FormatFloat(t, 'f', -1, 64)), true
+	case int:
+		return strconv.Itoa(t), true
+	case int64:
+		return strconv.FormatInt(t, 10), true
+	case json.Number:
+		s := strings.TrimSpace(t.String())
+		return s, s != ""
+	default:
+		return "", false
+	}
+}
+
+// ExtractIEEE754 使用轻量 LLM 从学生手写 OCR 文本中补抽 IEEE 754 浮点数结构化字段（严格白名单清洗）。
+func (c *LLMClient) ExtractIEEE754(ctx context.Context, q *model.AssignmentQuestion, ocrText string) (map[string]any, bool) {
+	if c == nil || strings.TrimSpace(ocrText) == "" {
+		return nil, false
+	}
+	title := ""
+	if q != nil {
+		title = q.Title
+	}
+	sysPrompt := "你是《计算机组成原理》IEEE 754 浮点数题结构化抽取助手。请如实抽取学生作答中的最终字段（不要替学生纠错或补算，未写出的字段留 null 或空字符串）：" +
+		"student_sign_bit（符号位 0 或 1）、student_exponent_bits（移码阶码二进制串）、student_mantissa_bits（尾数二进制串）、" +
+		"student_hex（十六进制机器码，如 C14C0000）、student_decimal（十进制真值，如 -12.75）。" +
+		`只输出一个 JSON 对象：{"student_sign_bit": "1", "student_exponent_bits": "10000010", "student_mantissa_bits": "10011000000000000000000", "student_hex": "C14C0000", "student_decimal": "-12.75"}。`
+	userPrompt := fmt.Sprintf("题目：%s\n学生作答 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, 2000))
+	parsed, ok := c.chatJSON(ctx, sysPrompt, userPrompt)
+	if !ok {
+		return nil, false
+	}
+	out := make(map[string]any, 5)
+	if s, ok := stringifyExtractedScalar(parsed["student_sign_bit"]); ok {
+		if s == "0" || s == "1" {
+			out["student_sign_bit"] = s
+		}
+	}
+	if s, ok := stringifyExtractedScalar(parsed["student_exponent_bits"]); ok {
+		out["student_exponent_bits"] = s
+	}
+	if s, ok := stringifyExtractedScalar(parsed["student_mantissa_bits"]); ok {
+		out["student_mantissa_bits"] = s
+	}
+	if s, ok := stringifyExtractedScalar(parsed["student_hex"]); ok {
+		cleanHex := strings.ToUpper(strings.TrimSuffix(strings.TrimPrefix(strings.ToUpper(strings.ReplaceAll(s, " ", "")), "0X"), "H"))
+		if cleanHex != "" {
+			out["student_hex"] = cleanHex
+		}
+	}
+	if s, ok := stringifyExtractedScalar(parsed["student_decimal"]); ok {
+		out["student_decimal"] = s
+	}
+	return out, len(out) > 0
+}
+
+// ExtractPipelinePerf 使用轻量 LLM 从学生手写 OCR 文本中补抽流水线性能指标（严格白名单清洗并保留原始表达式字符串）。
+func (c *LLMClient) ExtractPipelinePerf(ctx context.Context, q *model.AssignmentQuestion, ocrText string) (map[string]any, bool) {
+	if c == nil || strings.TrimSpace(ocrText) == "" {
+		return nil, false
+	}
+	title := ""
+	if q != nil {
+		title = q.Title
+	}
+	sysPrompt := "你是《计算机组成原理》指令流水线性能题结构化抽取助手。请如实抽取学生写出的最终数值表达式字符串（保留分数如 10/14 或百分数如 75%，不要替学生纠错，未写留空）：" +
+		"student_clock_cycle_ns（时钟周期）、student_total_time_ns（总执行时间）、student_throughput（吞吐率 TP）、" +
+		"student_speedup（加速比 S）、student_efficiency（效率 E）、student_cpi（CPI）。" +
+		`只输出一个 JSON 对象：{"student_clock_cycle_ns": "20ns", "student_total_time_ns": "280ns", "student_throughput": "10/280", "student_speedup": "50/14", "student_efficiency": "71.4%", "student_cpi": "1.4"}。`
+	userPrompt := fmt.Sprintf("题目：%s\n学生作答 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, 2000))
+	parsed, ok := c.chatJSON(ctx, sysPrompt, userPrompt)
+	if !ok {
+		return nil, false
+	}
+	whitelist := []string{
+		"student_clock_cycle_ns",
+		"student_total_time_ns",
+		"student_throughput",
+		"student_speedup",
+		"student_efficiency",
+		"student_cpi",
+	}
+	out := make(map[string]any, len(whitelist))
+	for _, key := range whitelist {
+		if s, ok := stringifyExtractedScalar(parsed[key]); ok {
+			out[key] = s
+		}
+	}
+	return out, len(out) > 0
+}
+
+// ExtractCacheSetAssoc 使用轻量 LLM 从学生手写 OCR 文本中补抽 Cache 组相联/全相联结构化字段（严格白名单清洗）。
+func (c *LLMClient) ExtractCacheSetAssoc(ctx context.Context, q *model.AssignmentQuestion, ocrText string) (map[string]any, bool) {
+	if c == nil || strings.TrimSpace(ocrText) == "" {
+		return nil, false
+	}
+	title := ""
+	if q != nil {
+		title = q.Title
+	}
+	sysPrompt := "你是《计算机组成原理》Cache 组相联/全相联题结构化抽取助手。请如实抽取学生写出的最终数值（不要替学生纠错，未写留 null 或空串）：" +
+		"student_tag_bits（主存标记 Tag 位宽，正整数）、student_set_index_bits（组号 Set Index 位宽，非负整数，全相联为 0）、" +
+		"student_offset_bits（块内偏移 Offset 位宽，正整数）、student_tag_entry_bits（每行标记项总位数，正整数）、" +
+		"student_total_capacity（总容量字符串，如 148K位 或 18.5KB）、student_hit_count（命中次数，非负整数）、student_hit_rate（命中率字符串，如 75% 或 3/4）。" +
+		`只输出一个 JSON 对象：{"student_tag_bits": 20, "student_set_index_bits": 8, "student_offset_bits": 4, "student_tag_entry_bits": 22, "student_total_capacity": "150K位", "student_hit_count": 6, "student_hit_rate": "75%"}。`
+	userPrompt := fmt.Sprintf("题目：%s\n学生作答 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, 2000))
+	parsed, ok := c.chatJSON(ctx, sysPrompt, userPrompt)
+	if !ok {
+		return nil, false
+	}
+	out := make(map[string]any, 7)
+	for _, key := range []string{"student_tag_bits", "student_offset_bits", "student_tag_entry_bits"} {
+		if v, exists := parsed[key]; exists && v != nil {
+			if n := safeInt(v, -1); n > 0 {
+				out[key] = n
+			}
+		}
+	}
+	for _, key := range []string{"student_set_index_bits", "student_hit_count"} {
+		if v, exists := parsed[key]; exists && v != nil {
+			if n := safeInt(v, -1); n >= 0 {
+				out[key] = n
+			}
+		}
+	}
+	for _, key := range []string{"student_total_capacity", "student_hit_rate"} {
+		if s, ok := stringifyExtractedScalar(parsed[key]); ok {
+			out[key] = s
+		}
+	}
+	return out, len(out) > 0
+}
+
+// ExtractMemoryExpansion 使用轻量 LLM 从学生手写 OCR 文本中补抽主存扩展结构化字段（严格白名单清洗）。
+func (c *LLMClient) ExtractMemoryExpansion(ctx context.Context, q *model.AssignmentQuestion, ocrText string) (map[string]any, bool) {
+	if c == nil || strings.TrimSpace(ocrText) == "" {
+		return nil, false
+	}
+	title := ""
+	if q != nil {
+		title = q.Title
+	}
+	sysPrompt := "你是《计算机组成原理》主存扩展题结构化抽取助手。请如实抽取学生写出的最终数值（不要替学生纠错，未写留 null 或空数组）：" +
+		"student_word_groups（字扩展组数，正整数）、student_bit_chips_per_group（位扩展每组片数，正整数）、" +
+		"student_total_chips（芯片总片数，正整数）、student_chip_addr_lines（单片地址线位数，正整数）、" +
+		"student_total_addr_lines（系统总地址线位数，正整数）、student_decoder_inputs（译码器输入位数，非负整数）、" +
+		"student_group_ranges（各组地址范围字符串数组，如 [\"0000H-3FFFH\", \"4000H-7FFFH\"]）。" +
+		`只输出一个 JSON 对象：{"student_word_groups": 4, "student_bit_chips_per_group": 2, "student_total_chips": 8, "student_chip_addr_lines": 14, "student_total_addr_lines": 16, "student_decoder_inputs": 2, "student_group_ranges": ["0000H-3FFFH", "4000H-7FFFH", "8000H-BFFFH", "C000H-FFFFH"]}。`
+	userPrompt := fmt.Sprintf("题目：%s\n学生作答 OCR：\n%s", truncateStr(title, 200), truncateStr(ocrText, 2000))
+	parsed, ok := c.chatJSON(ctx, sysPrompt, userPrompt)
+	if !ok {
+		return nil, false
+	}
+	out := make(map[string]any, 7)
+	for _, key := range []string{
+		"student_word_groups",
+		"student_bit_chips_per_group",
+		"student_total_chips",
+		"student_chip_addr_lines",
+		"student_total_addr_lines",
+	} {
+		if v, exists := parsed[key]; exists && v != nil {
+			if n := safeInt(v, -1); n > 0 {
+				out[key] = n
+			}
+		}
+	}
+	if v, exists := parsed["student_decoder_inputs"]; exists && v != nil {
+		if n := safeInt(v, -1); n >= 0 {
+			out["student_decoder_inputs"] = n
+		}
+	}
+	if rawRanges := asStringSlice(parsed["student_group_ranges"]); len(rawRanges) > 0 {
+		cleaned := make([]string, 0, len(rawRanges))
+		for _, r := range rawRanges {
+			r = strings.TrimSpace(r)
+			if r != "" {
+				cleaned = append(cleaned, r)
+			}
+		}
+		if len(cleaned) > 0 {
+			out["student_group_ranges"] = cleaned
+		}
+	}
+	return out, len(out) > 0
 }
 
 // L3VisualCheckItem 表示多模态 VLM 对单个 ai_precheck 清单项的视觉核查结果。
@@ -900,6 +1213,9 @@ func (c *LLMClient) PrecheckL3Drawing(
 	var sb strings.Builder
 	if q != nil {
 		fmt.Fprintf(&sb, "题目：%s\n", truncateStr(q.Title, 200))
+		if strings.TrimSpace(q.StandardAnswer) != "" {
+			fmt.Fprintf(&sb, "标准答案参考：%s\n", truncateStr(q.StandardAnswer, 600))
+		}
 		if strings.TrimSpace(q.CustomPrompt) != "" {
 			fmt.Fprintf(&sb, "教师补充要求：%s\n", truncateStr(q.CustomPrompt, 300))
 		}
@@ -959,7 +1275,7 @@ func (c *LLMClient) PrecheckL3Drawing(
 		if id == "" || id == "<nil>" {
 			continue
 		}
-		checked, _ := m["checked"].(bool)
+		checked := parseTolerantBool(m["checked"])
 		reason, _ := m["reason"].(string)
 		out[id] = L3VisualCheckItem{
 			Checked: checked,
@@ -967,6 +1283,28 @@ func (c *LLMClient) PrecheckL3Drawing(
 		}
 	}
 	return out, len(out) > 0
+}
+
+// parseTolerantBool 宽容解析模型返回的布尔字段（兼容 bool、"true"/"false"、1/0）。
+func parseTolerantBool(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return t
+	case string:
+		s := strings.ToLower(strings.TrimSpace(t))
+		return s == "true" || s == "1" || s == "yes"
+	case float64:
+		return t != 0 && !math.IsNaN(t)
+	case int:
+		return t != 0
+	case int64:
+		return t != 0
+	case json.Number:
+		if f, err := t.Float64(); err == nil {
+			return f != 0
+		}
+	}
+	return false
 }
 
 // HealthCheck probes GET {base}/models for OpenAI-compatible LLM readiness.

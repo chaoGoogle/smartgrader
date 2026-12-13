@@ -1,7 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Card, Empty, Input, Progress, Select, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { AnalyticsResponse, AssignmentDetail, downloadAssignmentExcel, fetchAnalytics } from '../api/client';
+import {
+  AnalyticsCOTypeStat,
+  AnalyticsResponse,
+  AnalyticsTierStat,
+  AssignmentDetail,
+  downloadAssignmentExcel,
+  fetchAnalytics,
+} from '../api/client';
 import { EmptyState } from '../components/EmptyState';
 import { GlassButton, GlassCard } from '../components/liquid-glass';
 import { getTierLabel } from '../types';
@@ -11,6 +18,11 @@ import {
   buildRosterMap,
   formatStudentClassLabel,
 } from '../utils/roster';
+import {
+  getAnalysisStrategyMeta,
+  getCOErrorTagLabel,
+  getCOTypeMeta,
+} from '../utils/coProfiles';
 
 interface AnalyticsPageProps {
   detail: AssignmentDetail | null;
@@ -33,6 +45,14 @@ export function AnalyticsPage({
   const [selectedClass, setSelectedClass] = useState<string>('all');
   const [statsScope, setStatsScope] = useState<'all' | 'confirmed'>(analytics?.stats_scope ?? 'all');
   const [scopedStats, setScopedStats] = useState<AnalyticsResponse['question_stats'] | null>(null);
+  const [scopedTierStats, setScopedTierStats] = useState<AnalyticsTierStat[] | null>(null);
+  const [scopedCOTypeStats, setScopedCOTypeStats] = useState<AnalyticsCOTypeStat[] | null>(null);
+  const [distViewMode, setDistViewMode] = useState<'co_type' | 'tier'>('co_type');
+  const [activeDistFilter, setActiveDistFilter] = useState<{
+    kind: 'co_type' | 'tier';
+    value: string;
+    label: string;
+  } | null>(null);
   const [scopeLoading, setScopeLoading] = useState(false);
   const mountedRef = useRef(true);
   const scopeReqSeqRef = useRef(0);
@@ -49,6 +69,8 @@ export function AnalyticsPage({
     setScopeLoading(false);
     setStatsScope(analytics?.stats_scope ?? 'all');
     setScopedStats(null);
+    setScopedTierStats(null);
+    setScopedCOTypeStats(null);
   }, [analytics]);
 
   useEffect(() => {
@@ -60,6 +82,7 @@ export function AnalyticsPage({
     setStudentStatusFilter('all');
     setSelectedGrade('all');
     setSelectedClass('all');
+    setActiveDistFilter(null);
   }, [detail?.id]);
 
   const rosterMap = useMemo(
@@ -111,12 +134,20 @@ export function AnalyticsPage({
       {
         title: '题目与题型',
         key: 'title',
-        render: (_v, qs) => (
-          <div>
-            <div className="font-medium text-slate-900">{qs.title}</div>
-            <div className="text-xs text-slate-600">{getTierLabel(qs.capability_tier)}</div>
-          </div>
-        ),
+        render: (_v, qs) => {
+          const meta = getAnalysisStrategyMeta(qs.capability_tier, qs.verifier_plugin);
+          return (
+            <div>
+              <div className="font-medium text-slate-900">{qs.title}</div>
+              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-600">
+                <span>{getTierLabel(qs.capability_tier)}</span>
+                <Tag color={meta.color} className="!mr-0 !text-[11px] !leading-4" title={meta.strategyLabel}>
+                  {meta.badge}
+                </Tag>
+              </div>
+            </div>
+          );
+        },
       },
       {
         title: '平均分 / 满分',
@@ -350,6 +381,8 @@ export function AnalyticsPage({
     setStatsScope(nextScope);
     if (nextScope === (analytics.stats_scope ?? 'all')) {
       setScopedStats(null);
+      setScopedTierStats(null);
+      setScopedCOTypeStats(null);
       setScopeLoading(false);
       return;
     }
@@ -361,6 +394,8 @@ export function AnalyticsPage({
       const res = await fetchAnalytics(summary.id, controller.signal, nextScope);
       if (mountedRef.current && reqSeq === scopeReqSeqRef.current) {
         setScopedStats(res.question_stats);
+        setScopedTierStats(res.co_tier_stats ?? null);
+        setScopedCOTypeStats(res.co_type_stats ?? null);
       }
     } catch (err) {
       if (controller.signal.aborted || !mountedRef.current || reqSeq !== scopeReqSeqRef.current) {
@@ -379,6 +414,90 @@ export function AnalyticsPage({
     }
   };
   const displayedQuestionStats = scopedStats ?? question_stats;
+
+  // 按计组能力分级汇总（优先使用后端 co_tier_stats，无返回时由逐题统计前端兜底聚合）
+  const displayedTierStats: AnalyticsTierStat[] = (() => {
+    const raw = scopedTierStats ?? analytics.co_tier_stats;
+    if (raw && raw.length > 0) return raw;
+    const buckets = new Map<
+      string,
+      { questionCount: number; gradedCount: number; rateSum: number; weakCount: number }
+    >();
+    for (const qs of displayedQuestionStats) {
+      const b = buckets.get(qs.capability_tier) ?? {
+        questionCount: 0,
+        gradedCount: 0,
+        rateSum: 0,
+        weakCount: 0,
+      };
+      b.questionCount += 1;
+      if ((qs.graded_count ?? 0) > 0) {
+        b.gradedCount += 1;
+        b.rateSum += qs.score_rate_pct;
+        if (qs.score_rate_pct < 70) b.weakCount += 1;
+      }
+      buckets.set(qs.capability_tier, b);
+    }
+    return [...buckets.entries()].map(([tier, b]) => ({
+      capability_tier: tier,
+      question_count: b.questionCount,
+      graded_question_count: b.gradedCount,
+      avg_score_rate_pct: b.gradedCount > 0 ? Math.round((b.rateSum / b.gradedCount) * 10) / 10 : 0,
+      weak_count: b.weakCount,
+    }));
+  })();
+
+  // 按 12 类计组细分题型汇总（优先使用后端 co_type_stats，无返回时按逐题 co_question_type 前端兜底聚合）
+  const displayedCOTypeStats: AnalyticsCOTypeStat[] = (() => {
+    const raw = scopedCOTypeStats ?? analytics.co_type_stats;
+    if (raw && raw.length > 0) return raw;
+    const buckets = new Map<
+      string,
+      { questionCount: number; gradedCount: number; rateSum: number; weakCount: number }
+    >();
+    for (const qs of displayedQuestionStats) {
+      if (!qs.co_question_type) continue;
+      const b = buckets.get(qs.co_question_type) ?? {
+        questionCount: 0,
+        gradedCount: 0,
+        rateSum: 0,
+        weakCount: 0,
+      };
+      b.questionCount += 1;
+      if ((qs.graded_count ?? 0) > 0) {
+        b.gradedCount += 1;
+        b.rateSum += qs.score_rate_pct;
+        if (qs.score_rate_pct < 70) b.weakCount += 1;
+      }
+      buckets.set(qs.co_question_type, b);
+    }
+    return [...buckets.entries()].map(([coType, b]) => ({
+      co_question_type: coType,
+      question_count: b.questionCount,
+      graded_question_count: b.gradedCount,
+      avg_score_rate_pct: b.gradedCount > 0 ? Math.round((b.rateSum / b.gradedCount) * 10) / 10 : 0,
+      weak_question_count: b.weakCount,
+      top_error_tags: [],
+    }));
+  })();
+
+  // 若暂无 12 类细分题型数据则自动回退到按能力分级视图
+  const effectiveDistMode: 'co_type' | 'tier' =
+    distViewMode === 'co_type' && displayedCOTypeStats.length > 0 ? 'co_type' : 'tier';
+
+  // 点击分布卡片后联动筛选下方逐题统计表
+  const filteredQuestionStats = activeDistFilter
+    ? displayedQuestionStats.filter((qs) =>
+        activeDistFilter.kind === 'co_type'
+          ? (qs.co_question_type || 'general') === activeDistFilter.value
+          : qs.capability_tier === activeDistFilter.value,
+      )
+    : displayedQuestionStats;
+
+  // 汇总存在高频失分采分点的题目列表
+  const questionsWithMissedPoints = displayedQuestionStats.filter(
+    (qs) => Array.isArray(qs.top_missed_points) && qs.top_missed_points.length > 0,
+  );
 
   return (
     <div className="space-y-6">
@@ -493,6 +612,198 @@ export function AnalyticsPage({
         </div>
       </div>
 
+      {/* 按计组题型与分析策略分布（使用 data-co-rate-level，绝不复用逐题 data-score-rate-level 选择器） */}
+      {(displayedTierStats.length > 0 || displayedCOTypeStats.length > 0) && (
+        <Card
+          title="按计组题型与分析策略分布"
+          extra={
+            displayedCOTypeStats.length > 0 && displayedTierStats.length > 0 ? (
+              <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDistViewMode('co_type');
+                    setActiveDistFilter(null);
+                  }}
+                  className={`rounded-md px-2.5 py-1 font-medium transition ${
+                    effectiveDistMode === 'co_type'
+                      ? 'bg-white text-indigo-700 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  按 12 类计组题型
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDistViewMode('tier');
+                    setActiveDistFilter(null);
+                  }}
+                  className={`rounded-md px-2.5 py-1 font-medium transition ${
+                    effectiveDistMode === 'tier'
+                      ? 'bg-white text-indigo-700 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  按能力分级
+                </button>
+              </div>
+            ) : null
+          }
+        >
+          {effectiveDistMode === 'co_type' ? (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              {displayedCOTypeStats.map((cs) => {
+                const coMeta = getCOTypeMeta(cs.co_question_type);
+                const hasGraded = cs.graded_question_count > 0;
+                const tone = hasGraded ? getScoreRateTone(cs.avg_score_rate_pct) : null;
+                const isSelected =
+                  activeDistFilter?.kind === 'co_type' &&
+                  activeDistFilter.value === cs.co_question_type;
+                return (
+                  <button
+                    key={cs.co_question_type}
+                    type="button"
+                    onClick={() =>
+                      setActiveDistFilter((prev) =>
+                        prev?.kind === 'co_type' && prev.value === cs.co_question_type
+                          ? null
+                          : {
+                              kind: 'co_type',
+                              value: cs.co_question_type,
+                              label: coMeta.label,
+                            },
+                      )
+                    }
+                    className={`w-full rounded-xl border p-3.5 text-left transition ${
+                      isSelected
+                        ? 'border-indigo-400 bg-indigo-50/70 ring-2 ring-indigo-200'
+                        : 'border-slate-200 bg-slate-50/70 hover:border-indigo-300 hover:bg-white'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-slate-900">{coMeta.label}</span>
+                      <Tag color={coMeta.color} className="!mr-0 !text-[11px]">
+                        {cs.co_question_type}
+                      </Tag>
+                    </div>
+                    <div className="mt-1 text-xs text-slate-600">{coMeta.analysisModeDesc}</div>
+                    <div className="mt-2.5 flex items-center justify-between gap-2 text-xs">
+                      <span className="text-slate-600">
+                        共 <strong className="text-slate-900">{cs.question_count}</strong> 题
+                        {cs.weak_question_count > 0 && (
+                          <span className="ml-1.5 font-medium text-rose-700">
+                            · 薄弱 {cs.weak_question_count} 题
+                          </span>
+                        )}
+                      </span>
+                      {hasGraded && tone ? (
+                        <span
+                          data-co-rate-level={tone.level}
+                          className={`inline-block rounded-md border px-2 py-0.5 text-xs font-semibold ${tone.badgeClass}`}
+                        >
+                          均率 {cs.avg_score_rate_pct}%
+                        </span>
+                      ) : (
+                        <span
+                          data-co-rate-level="neutral"
+                          className="inline-block rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-500"
+                        >
+                          均率 --
+                        </span>
+                      )}
+                    </div>
+                    {Array.isArray(cs.top_error_tags) && cs.top_error_tags.length > 0 && (
+                      <div className="mt-2 flex flex-wrap gap-1 border-t border-slate-200/70 pt-2">
+                        {cs.top_error_tags.map((tag) => (
+                          <Tag key={tag} color="volcano" className="!mr-0 !text-[10px]">
+                            {getCOErrorTagLabel(tag)}
+                          </Tag>
+                        ))}
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              {displayedTierStats.map((ts) => {
+                const meta = getAnalysisStrategyMeta(ts.capability_tier);
+                const gradedCount =
+                  ts.graded_question_count !== undefined
+                    ? ts.graded_question_count
+                    : displayedQuestionStats.filter(
+                        (q) => q.capability_tier === ts.capability_tier && (q.graded_count ?? 0) > 0,
+                      ).length;
+                const hasGraded = gradedCount > 0;
+                const tone = hasGraded ? getScoreRateTone(ts.avg_score_rate_pct) : null;
+                const isSelected =
+                  activeDistFilter?.kind === 'tier' &&
+                  activeDistFilter.value === ts.capability_tier;
+                return (
+                  <button
+                    key={ts.capability_tier}
+                    type="button"
+                    onClick={() =>
+                      setActiveDistFilter((prev) =>
+                        prev?.kind === 'tier' && prev.value === ts.capability_tier
+                          ? null
+                          : {
+                              kind: 'tier',
+                              value: ts.capability_tier,
+                              label: getTierLabel(ts.capability_tier),
+                            },
+                      )
+                    }
+                    className={`w-full rounded-xl border p-3.5 text-left transition ${
+                      isSelected
+                        ? 'border-indigo-400 bg-indigo-50/70 ring-2 ring-indigo-200'
+                        : 'border-slate-200 bg-slate-50/70 hover:border-indigo-300 hover:bg-white'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-slate-900">
+                        {getTierLabel(ts.capability_tier)}
+                      </span>
+                      <Tag color={meta.color} className="!mr-0 !text-[11px]">
+                        {meta.badge}
+                      </Tag>
+                    </div>
+                    <div className="mt-1 text-xs text-slate-600">{meta.strategyLabel}</div>
+                    <div className="mt-2.5 flex items-center justify-between gap-2 text-xs">
+                      <span className="text-slate-600">
+                        共 <strong className="text-slate-900">{ts.question_count}</strong> 题
+                        {ts.weak_count > 0 && (
+                          <span className="ml-1.5 font-medium text-rose-700">
+                            · 薄弱 {ts.weak_count} 题
+                          </span>
+                        )}
+                      </span>
+                      {hasGraded && tone ? (
+                        <span
+                          data-co-rate-level={tone.level}
+                          className={`inline-block rounded-md border px-2 py-0.5 text-xs font-semibold ${tone.badgeClass}`}
+                        >
+                          均率 {ts.avg_score_rate_pct}%
+                        </span>
+                      ) : (
+                        <span
+                          data-co-rate-level="neutral"
+                          className="inline-block rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-500"
+                        >
+                          均率 --
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </Card>
+      )}
+
       {/* 逐题得分统计 */}
       <Card
         styles={{ body: { padding: 0 } }}
@@ -502,6 +813,16 @@ export function AnalyticsPage({
             <Tag color={statsScope === 'confirmed' ? 'green' : 'blue'} className="!mr-0">
               {statsScope === 'confirmed' ? '仅已终审口径' : '全部已评口径'}
             </Tag>
+            {activeDistFilter && (
+              <Tag
+                color="indigo"
+                closable
+                onClose={() => setActiveDistFilter(null)}
+                className="!mr-0"
+              >
+                筛选：{activeDistFilter.label}
+              </Tag>
+            )}
           </div>
         }
         extra={
@@ -519,9 +840,12 @@ export function AnalyticsPage({
           />
         }
       >
-        {displayedQuestionStats.length === 0 ? (
+        {filteredQuestionStats.length === 0 ? (
           <div className="px-6 py-10">
-            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无题目统计数据" />
+            <Empty
+              image={Empty.PRESENTED_IMAGE_SIMPLE}
+              description={activeDistFilter ? `筛选「${activeDistFilter.label}」下暂无题目` : '暂无题目统计数据'}
+            />
           </div>
         ) : (
           <Table
@@ -530,11 +854,58 @@ export function AnalyticsPage({
             loading={scopeLoading}
             pagination={false}
             columns={questionColumns}
-            dataSource={displayedQuestionStats}
+            dataSource={filteredQuestionStats}
             scroll={{ x: 820 }}
           />
         )}
       </Card>
+
+      {/* 高频失分知识点（薄弱采分点） */}
+      {questionsWithMissedPoints.length > 0 && (
+        <Card title="高频失分知识点（薄弱采分点）">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {questionsWithMissedPoints.map((qs) => (
+              <div
+                key={qs.question_id}
+                className="rounded-xl border border-rose-200/80 bg-rose-50/30 p-3.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-sm font-semibold text-slate-900">
+                    {qs.question_no} · {qs.title}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {qs.needs_attention_count ? (
+                      <Tag color="warning" className="!mr-0 !text-[11px]">
+                        需关注 {qs.needs_attention_count} 人
+                      </Tag>
+                    ) : null}
+                    {qs.teacher_adjusted_count ? (
+                      <Tag color="geekblue" className="!mr-0 !text-[11px]">
+                        人工改分 {qs.teacher_adjusted_count} 人
+                      </Tag>
+                    ) : null}
+                  </div>
+                </div>
+                <ul className="mt-2 space-y-1.5">
+                  {(qs.top_missed_points ?? []).map((mp, idx) => (
+                    <li
+                      key={`${qs.question_id}-${mp.label}-${idx}`}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-rose-100 bg-white px-2.5 py-1.5 text-xs"
+                    >
+                      <span className="truncate font-medium text-slate-800" title={mp.label}>
+                        {mp.label}
+                      </span>
+                      <span className="shrink-0 font-semibold text-rose-700">
+                        失分 {mp.miss_count}/{mp.total_count}（{mp.miss_rate_pct}%）
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
 
       {/* 按年级 / 班级成绩对比（存在年级/班级分类时展示） */}
       {gradeClassTree.hasClassification && classComparisonRows.length > 0 && (

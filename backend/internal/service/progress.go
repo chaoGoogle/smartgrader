@@ -25,10 +25,12 @@ var gradeProgressStore = struct {
 	items                map[int64]*GradeProgress
 	activeSingleRegrades map[int64]int
 	activeSubmissions    map[int64]bool
+	activeMutations      map[int64]int
 }{
 	items:                make(map[int64]*GradeProgress),
 	activeSingleRegrades: make(map[int64]int),
 	activeSubmissions:    make(map[int64]bool),
+	activeMutations:      make(map[int64]int),
 }
 
 // StartGradeProgress 标记某任务开始批量初评。
@@ -54,7 +56,7 @@ func TryStartGradeProgress(assignmentID int64, total int) bool {
 	if cur, ok := gradeProgressStore.items[assignmentID]; ok && cur.Running {
 		return false
 	}
-	if gradeProgressStore.activeSingleRegrades[assignmentID] > 0 {
+	if gradeProgressStore.activeSingleRegrades[assignmentID] > 0 || gradeProgressStore.activeMutations[assignmentID] > 0 {
 		return false
 	}
 	gradeProgressStore.items[assignmentID] = &GradeProgress{
@@ -161,6 +163,9 @@ func TryStartSubmissionRegrade(assignmentID, submissionID int64) bool {
 	if cur, ok := gradeProgressStore.items[assignmentID]; ok && cur.Running {
 		return false
 	}
+	if gradeProgressStore.activeMutations[assignmentID] > 0 {
+		return false
+	}
 	if gradeProgressStore.activeSubmissions[submissionID] {
 		return false
 	}
@@ -181,6 +186,32 @@ func FinishSubmissionRegrade(assignmentID, submissionID int64) {
 		gradeProgressStore.activeSingleRegrades[assignmentID]--
 	} else {
 		delete(gradeProgressStore.activeSingleRegrades, assignmentID)
+	}
+}
+
+// TryStartAssignmentMutation 原子占位任务结构变更锁（增删改题、上传/删除答卷、删除任务），
+// 防止与批量批改或单份改判产生 TOCTOU 并发冲突。
+func TryStartAssignmentMutation(assignmentID int64) bool {
+	gradeProgressStore.Lock()
+	defer gradeProgressStore.Unlock()
+	if cur, ok := gradeProgressStore.items[assignmentID]; ok && cur.Running {
+		return false
+	}
+	if gradeProgressStore.activeSingleRegrades[assignmentID] > 0 {
+		return false
+	}
+	gradeProgressStore.activeMutations[assignmentID]++
+	return true
+}
+
+// FinishAssignmentMutation 释放任务结构变更锁。
+func FinishAssignmentMutation(assignmentID int64) {
+	gradeProgressStore.Lock()
+	defer gradeProgressStore.Unlock()
+	if gradeProgressStore.activeMutations[assignmentID] > 1 {
+		gradeProgressStore.activeMutations[assignmentID]--
+	} else {
+		delete(gradeProgressStore.activeMutations, assignmentID)
 	}
 }
 

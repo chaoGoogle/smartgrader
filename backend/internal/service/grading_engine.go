@@ -205,16 +205,26 @@ func ReverseEngineerRubricFromTier(tier string) map[string]any {
 }
 
 type gradeOutcome struct {
-	Score              float64
-	NeedsAttention     bool
-	AttentionReason    string
-	Feedback           string
-	Diff               map[string]any
-	ChecklistState     []model.ChecklistItem
-	CroppedDiagramPath *string
+	Score                  float64
+	NeedsAttention         bool
+	AttentionReason        string
+	Feedback               string
+	Diff                   map[string]any
+	ChecklistState         []model.ChecklistItem
+	CroppedDiagramPath     *string
+	ActualStrategyID       string
+	ActualMode             AnalysisMode
+	VerifierFallbackReason string
 }
 
 func gradeL1Text(ctx context.Context, q *model.AssignmentQuestion, text string, llmClient *LLMClient) gradeOutcome {
+	return gradeL1TextWithClassification(ctx, q, text, llmClient, ClassifyCOQuestion(q))
+}
+
+func gradeL1TextWithClassification(ctx context.Context, q *model.AssignmentQuestion, text string, llmClient *LLMClient, cls ClassificationResult) gradeOutcome {
+	if cls.Source == "" {
+		cls = ClassifyCOQuestion(q)
+	}
 	lower := strings.ToLower(text)
 	// 题目采分清单驱动的判分维度：新增题目按自身清单/标准答案严谨判分。
 	dimensions := l1DimensionsFor(q)
@@ -243,7 +253,7 @@ func gradeL1Text(ctx context.Context, q *model.AssignmentQuestion, text string, 
 				"matched_dimensions": []string{},
 			},
 		}
-		return applyLLMRefinement(ctx, q, text, base, llmClient)
+		return applyLLMRefinementWithCOType(ctx, q, text, base, llmClient, cls.QuestionType)
 	}
 
 	matched := make([]string, 0, len(dimensions))
@@ -298,20 +308,36 @@ func gradeL1Text(ctx context.Context, q *model.AssignmentQuestion, text string, 
 			"missed_dimensions":  missed,
 		},
 	}
-	return applyLLMRefinement(ctx, q, text, base, llmClient)
+	return applyLLMRefinementWithCOType(ctx, q, text, base, llmClient, cls.QuestionType)
 }
 
 func applyLLMRefinement(ctx context.Context, q *model.AssignmentQuestion, qText string, base gradeOutcome, llmClient *LLMClient) gradeOutcome {
+	return applyLLMRefinementWithCOType(ctx, q, qText, base, llmClient, ClassifyCOQuestion(q).QuestionType)
+}
+
+func applyLLMRefinementWithCOType(ctx context.Context, q *model.AssignmentQuestion, qText string, base gradeOutcome, llmClient *LLMClient, coType COQuestionType) gradeOutcome {
 	if llmClient == nil {
 		return base
 	}
-	res := llmClient.RefineL1Text(
-		ctx, q.Title, q.CustomPrompt, q.StandardAnswer, qText, base.Score, q.MaxScore, base.Feedback, q.ChecklistItems,
+	if !ValidCOQuestionType(coType) {
+		coType = ClassifyCOQuestion(q).QuestionType
+	}
+	res := llmClient.RefineL1TextWithCOType(
+		ctx, coType, q.Title, q.CustomPrompt, q.StandardAnswer, qText, base.Score, q.MaxScore, base.Feedback, q.ChecklistItems,
 	)
+	if res.OCRTruncated {
+		if base.Diff == nil {
+			base.Diff = map[string]any{}
+		}
+		base.Diff["ocr_truncated"] = true
+	}
 	if res.Degraded {
 		base.Feedback = base.Feedback + "；LLM 语义精修不可用，保留基准"
 		base.NeedsAttention = true
 		base.AttentionReason = "语义大模型精修失败，待人工核验"
+		if res.OCRTruncated {
+			base.AttentionReason += "；学生作答过长已截断"
+		}
 		return base
 	}
 	if !res.Relevant {
@@ -401,6 +427,23 @@ func applyLLMRefinement(ctx context.Context, q *model.AssignmentQuestion, qText 
 		base.AttentionReason = ""
 	}
 
+	if len(res.ErrorTags) > 0 {
+		base.Diff["error_tags"] = res.ErrorTags
+	}
+	if len(res.DimensionScores) > 0 {
+		base.Diff["dimension_scores"] = res.DimensionScores
+	}
+	if res.OCRTruncated {
+		base.Diff["ocr_truncated"] = true
+		base.NeedsAttention = true
+		truncMsg := "学生作答过长发生 OCR 截断，请人工核对原文"
+		if strings.TrimSpace(base.AttentionReason) == "" {
+			base.AttentionReason = truncMsg
+		} else if !strings.Contains(base.AttentionReason, truncMsg) {
+			base.AttentionReason = base.AttentionReason + "；" + truncMsg
+		}
+	}
+
 	base.Diff["llm"] = map[string]any{
 		"model":          llmClient.Config.ModelName,
 		"temperature":    llmClient.Config.Temperature,
@@ -413,8 +456,16 @@ func shouldUseCacheVerifier(q *model.AssignmentQuestion) bool {
 	if q == nil {
 		return false
 	}
+	// 入口排他守卫：题干或参数明确指向组相联/全相联时，禁止路由到直接映射验算器。
+	if isExplicitSetAssociative(q) {
+		return false
+	}
 	if q.VerifierPlugin != nil && strings.TrimSpace(*q.VerifierPlugin) != "" {
-		return strings.TrimSpace(*q.VerifierPlugin) == verifiers.CacheDirectMapPluginID
+		return strings.ToLower(strings.TrimSpace(*q.VerifierPlugin)) == verifiers.CacheDirectMapPluginID
+	}
+	// 组相联/全相联 Cache 题目禁止误路由到直接映射验算器。
+	if ClassifyCOQuestion(q).QuestionType == COTypeCacheSetAssoc {
+		return false
 	}
 	if len(q.ChecklistItems) == 0 && len(q.VerifierParams) > 0 {
 		for _, k := range []string{"main_mem_addr_bits", "word_size_bits", "words_per_block", "cache_data_words", "write_back"} {
@@ -478,8 +529,9 @@ func gradeL1DiagramCalc(ctx context.Context, q *model.AssignmentQuestion, text s
 	var tagBits, idxBits, offBits, entryBits *int
 	totalCap := ""
 
-	// 1. 优先用正则抽取（快速、零开销）
-	if m := reCacheTag.FindStringSubmatch(text); len(m) == 2 {
+	// 1. 优先用正则抽取（快速、零开销）；先剥离 Cache 块号段，避免「Cache字块标记」被 reCacheTag 的「块标记」分支误匹配
+	tagSearchText := reCacheIdx.ReplaceAllString(text, " ")
+	if m := reCacheTag.FindStringSubmatch(tagSearchText); len(m) == 2 {
 		if bits, err := strconv.Atoi(m[1]); err == nil {
 			tagBits = &bits
 		}
@@ -574,11 +626,12 @@ var (
 	reL2Step     = regexp.MustCompile(`第\s*(\d+)\s*轮[^+\n]*(\+X|\+0)[^\d\n]*([01]+)?[^01\n]*右移[^\d\n]*([01]+)\s*\|\s*([01]+)`)
 	reL2Sign     = regexp.MustCompile(`(?m)符号位[^\n]*[=：:]\s*([01])\s*(?:$|[；;（(\n])`)
 	reL2Prod     = regexp.MustCompile(`X\s*[·*]\s*Y\s*=\s*([+-]?0\.[01]+)`)
+	reBoothProd  = regexp.MustCompile(`(?i)(?:\[\s*X\s*[·*×]\s*Y\s*\]\s*补|X\s*[·*×]\s*Y|最终乘积|乘积)\s*[=：:]\s*([+-]?[01]{1,2}\.[01]+)`)
 	reBoothLine  = regexp.MustCompile(`(?i)^\s*(?:第\s*(\d+|[一二三四五六七八九十]+)\s*[步轮]|(?:step|步)\s*(\d+)|[（(]\s*(\d+)\s*[）)]|(\d+)\s*[.、:：)）])`)
-	reBinPair    = regexp.MustCompile(`([01]{2,})\s*\|\s*([01]{2,})`)
-	reBinSingle  = regexp.MustCompile(`([01]{3,})`)
-	reDivQBit    = regexp.MustCompile(`(?i)(?:商位|商|q)\s*[=：:]?\s*([01])`)
-	reDivRem     = regexp.MustCompile(`(?i)(?:余数|余|r)\s*[=：:]?\s*([01]{2,})`)
+	reBinPair    = regexp.MustCompile(`((?:[01]+\.[01]+|[01]{2,}))\s*\|\s*((?:[01]+\.[01]+|[01]{2,}))`)
+	reBinSingle  = regexp.MustCompile(`((?:[01]{1,2}\.[01]{2,}|[01]{2,}\.[01]+|[01]{3,}))`)
+	reDivQBit    = regexp.MustCompile(`(?i)(?:(?:商位|商)\s*[=：:]?|q\d*\s*[=：:]|q\s+)\s*([01])\b`)
+	reDivRem     = regexp.MustCompile(`(?i)(?:(?:余数|余)\s*[=：:]?|r\d*\s*[=：:]|r\s+)\s*([01]+\.[01]+|[01]{2,})`)
 	reDivFinalQ  = regexp.MustCompile(`(?i)(?:X\s*/\s*Y|最终商|商|Q)\s*[=：:]\s*([+-]?0\.[01]+)`)
 	reDivPipe    = regexp.MustCompile(`([01])\s*\|\s*([01]{2,})`)
 	reDivTailBit = regexp.MustCompile(`\b([01])\s*$`)
@@ -645,9 +698,9 @@ func parseBoothSteps(text string) []map[string]any {
 		if m == nil {
 			continue
 		}
-		// 排除小数点开头（如 1.5）
+		// 仅当分隔符为小数点 '.' 时排除小数开头（如 1.5），放行 1:0101 | 1010 与 1)0101 | 1010。
 		end := m[1]
-		if m[8] != -1 && end < len(line) && line[end] >= '0' && line[end] <= '9' {
+		if m[8] != -1 && end > 0 && line[end-1] == '.' && end < len(line) && line[end] >= '0' && line[end] <= '9' {
 			continue
 		}
 		stepNum := parseL2StepNumber(line, m)
@@ -685,7 +738,7 @@ func parseRestoringDiv(text string) ([]map[string]any, string) {
 			continue
 		}
 		end := m[1]
-		if m[8] != -1 && end < len(line) && line[end] >= '0' && line[end] <= '9' {
+		if m[8] != -1 && end > 0 && line[end-1] == '.' && end < len(line) && line[end] >= '0' && line[end] <= '9' {
 			continue
 		}
 		stepNum := parseL2StepNumber(line, m)
@@ -728,11 +781,18 @@ func parseRestoringDiv(text string) ([]map[string]any, string) {
 }
 
 func gradeL2LLMFallback(ctx context.Context, q *model.AssignmentQuestion, text string, llmClient *LLMClient) (gradeOutcome, bool) {
+	return gradeL2LLMFallbackWithCOType(ctx, q, text, llmClient, ClassifyCOQuestion(q).QuestionType)
+}
+
+func gradeL2LLMFallbackWithCOType(ctx context.Context, q *model.AssignmentQuestion, text string, llmClient *LLMClient, coType COQuestionType) (gradeOutcome, bool) {
 	if llmClient == nil {
 		return gradeOutcome{}, false
 	}
-	res := llmClient.RefineL1Text(
-		ctx, q.Title, q.CustomPrompt, q.StandardAnswer, text, 0.0, q.MaxScore,
+	if !ValidCOQuestionType(coType) {
+		coType = ClassifyCOQuestion(q).QuestionType
+	}
+	res := llmClient.RefineL1TextWithCOType(
+		ctx, coType, q.Title, q.CustomPrompt, q.StandardAnswer, text, 0.0, q.MaxScore,
 		"OCR 转写未匹配竖式步骤格式，确定性验算器无步可核，转 LLM 语义判分",
 		q.ChecklistItems,
 	)
@@ -771,20 +831,83 @@ func gradeL2LLMFallback(ctx context.Context, q *model.AssignmentQuestion, text s
 	if res.Uncertain {
 		fallbackDiff["llm_uncertain"] = true
 	}
+	if len(res.ErrorTags) > 0 {
+		fallbackDiff["error_tags"] = res.ErrorTags
+	}
+	if len(res.DimensionScores) > 0 {
+		fallbackDiff["dimension_scores"] = res.DimensionScores
+	}
+	if res.OCRTruncated {
+		fallbackDiff["ocr_truncated"] = true
+		needsAttn = true
+		truncMsg := "学生作答过长发生 OCR 截断，请人工核对原文"
+		if attnReason == "" {
+			attnReason = truncMsg
+		} else if !strings.Contains(attnReason, truncMsg) {
+			attnReason = attnReason + "；" + truncMsg
+		}
+	}
 	return gradeOutcome{
-		Score:           s,
-		NeedsAttention:  needsAttn,
-		AttentionReason: attnReason,
-		Feedback:        res.Feedback,
-		Diff:            fallbackDiff,
+		Score:            s,
+		NeedsAttention:   needsAttn,
+		AttentionReason:  attnReason,
+		Feedback:         res.Feedback,
+		Diff:             fallbackDiff,
+		ActualStrategyID: "specialized_l1_llm",
+		ActualMode:       AnalysisModeSpecializedLLM,
 	}, true
 }
 
+// hasRequiredL2XY 判断 L2 二进制竖式验算器是否具备非空的 x 与 y 参数。
+func hasRequiredL2XY(payload map[string]any) bool {
+	if payload == nil {
+		return false
+	}
+	x, okX := payload["x"].(string)
+	y, okY := payload["y"].(string)
+	return okX && okY && strings.TrimSpace(x) != "" && strings.TrimSpace(y) != ""
+}
+
+// fallbackL2MissingParams 在 L2 竖式题缺失必需的 x/y 验算参数时，禁止回退硬编码演示值，
+// 改为降级到 LLM 语义复核并在 Diff 中明确标注 missing_verifier_params 且强制转人工。
+func fallbackL2MissingParams(ctx context.Context, q *model.AssignmentQuestion, text string, llmClient *LLMClient, coType COQuestionType) gradeOutcome {
+	const reason = "L2 验算器缺少必要参数（x/y），已降级语义复核并转人工"
+	if out, ok := gradeL2LLMFallbackWithCOType(ctx, q, text, llmClient, coType); ok {
+		if out.Diff == nil {
+			out.Diff = map[string]any{}
+		}
+		out.Diff["missing_verifier_params"] = true
+		out.Diff["verifier_fallback_reason"] = reason
+		out.NeedsAttention = true
+		if strings.TrimSpace(out.AttentionReason) == "" {
+			out.AttentionReason = reason
+		} else if !strings.Contains(out.AttentionReason, reason) {
+			out.AttentionReason = out.AttentionReason + "；" + reason
+		}
+		out.VerifierFallbackReason = reason
+		return out
+	}
+	return gradeOutcome{
+		Score:                  0.0,
+		NeedsAttention:         true,
+		AttentionReason:        reason,
+		Feedback:               "本题未配置确定性验算必需的 x/y 操作数参数且语义大模型不可用，已转入人工复核队列。",
+		Diff:                   map[string]any{"missing_verifier_params": true, "verifier_fallback_reason": reason},
+		ActualStrategyID:       "specialized_l1_llm",
+		ActualMode:             AnalysisModeSpecializedLLM,
+		VerifierFallbackReason: reason,
+	}
+}
+
 func gradeL2BinaryVertical(ctx context.Context, q *model.AssignmentQuestion, text string, llmClient *LLMClient) gradeOutcome {
+	return gradeL2BinaryVerticalWithCOType(ctx, q, text, llmClient, ClassifyCOQuestion(q).QuestionType)
+}
+
+func gradeL2BinaryVerticalWithCOType(ctx context.Context, q *model.AssignmentQuestion, text string, llmClient *LLMClient, coType COQuestionType) gradeOutcome {
 	hasExplicitPlugin := q.VerifierPlugin != nil && strings.TrimSpace(*q.VerifierPlugin) != ""
 	pluginID := verifiers.SignMagMulPluginID
 	if hasExplicitPlugin {
-		pluginID = strings.TrimSpace(*q.VerifierPlugin)
+		pluginID = strings.ToLower(strings.TrimSpace(*q.VerifierPlugin))
 	}
 
 	payload := make(map[string]any, len(q.VerifierParams)+8)
@@ -792,6 +915,7 @@ func gradeL2BinaryVertical(ctx context.Context, q *model.AssignmentQuestion, tex
 		payload[k] = v
 	}
 	payload["max_score"] = q.MaxScore
+	extractOCRUncertain := false
 
 	switch pluginID {
 	case verifiers.SignMagMulPluginID:
@@ -822,6 +946,9 @@ func gradeL2BinaryVertical(ctx context.Context, q *model.AssignmentQuestion, tex
 		if len(steps) == 0 && llmClient != nil {
 			if ext, ok := llmClient.ExtractL2VerticalSteps(ctx, pluginID, q, text); ok && ext != nil && len(ext.Steps) > 0 {
 				steps = ext.Steps
+				if ext.OCRUncertain {
+					extractOCRUncertain = true
+				}
 				if finalSign == "" && ext.FinalSignBit != "" {
 					finalSign = ext.FinalSignBit
 				}
@@ -831,20 +958,17 @@ func gradeL2BinaryVertical(ctx context.Context, q *model.AssignmentQuestion, tex
 			}
 		}
 		if len(steps) == 0 {
-			if out, ok := gradeL2LLMFallback(ctx, q, text, llmClient); ok {
+			if out, ok := gradeL2LLMFallbackWithCOType(ctx, q, text, llmClient, coType); ok {
 				return out
 			}
 			if !hasExplicitPlugin {
-				return gradeL1Text(ctx, q, text, nil)
+				return gradeL1TextWithClassification(ctx, q, text, nil, ClassificationResult{QuestionType: coType, Source: "passthrough"})
 			}
 		}
+		if !hasRequiredL2XY(payload) {
+			return fallbackL2MissingParams(ctx, q, text, llmClient, coType)
+		}
 
-		if _, ok := payload["x"]; !ok {
-			payload["x"] = "+0.1101"
-		}
-		if _, ok := payload["y"]; !ok {
-			payload["y"] = "+0.1011"
-		}
 		if _, ok := payload["guard_bits"]; !ok {
 			payload["guard_bits"] = 2
 		}
@@ -859,27 +983,41 @@ func gradeL2BinaryVertical(ctx context.Context, q *model.AssignmentQuestion, tex
 		}
 	case verifiers.BoothMulPluginID:
 		steps := parseBoothSteps(text)
+		finalProd := ""
+		if pm := reBoothProd.FindStringSubmatch(text); len(pm) == 2 {
+			finalProd = strings.TrimSpace(pm[1])
+		} else if pm := reL2Prod.FindStringSubmatch(text); len(pm) == 2 {
+			finalProd = strings.TrimSpace(pm[1])
+		}
 		if len(steps) == 0 && llmClient != nil {
-			if ext, ok := llmClient.ExtractL2VerticalSteps(ctx, pluginID, q, text); ok && ext != nil && len(ext.Steps) > 0 {
-				steps = ext.Steps
+			if ext, ok := llmClient.ExtractL2VerticalSteps(ctx, pluginID, q, text); ok && ext != nil {
+				if len(ext.Steps) > 0 {
+					steps = ext.Steps
+				}
+				if ext.OCRUncertain {
+					extractOCRUncertain = true
+				}
+				if finalProd == "" && ext.FinalProduct != "" {
+					finalProd = ext.FinalProduct
+				}
 			}
 		}
 		if len(steps) == 0 {
-			if out, ok := gradeL2LLMFallback(ctx, q, text, llmClient); ok {
+			if out, ok := gradeL2LLMFallbackWithCOType(ctx, q, text, llmClient, coType); ok {
 				return out
 			}
 			if !hasExplicitPlugin {
-				return gradeL1Text(ctx, q, text, nil)
+				return gradeL1TextWithClassification(ctx, q, text, nil, ClassificationResult{QuestionType: coType, Source: "passthrough"})
 			}
 		}
-		if _, ok := payload["x"]; !ok {
-			payload["x"] = "-0.1101"
-		}
-		if _, ok := payload["y"]; !ok {
-			payload["y"] = "+0.1011"
+		if !hasRequiredL2XY(payload) {
+			return fallbackL2MissingParams(ctx, q, text, llmClient, coType)
 		}
 		payload["allow_carry_over_tolerance"] = true
 		payload["steps"] = steps
+		if finalProd != "" {
+			payload["final_product"] = finalProd
+		}
 	case verifiers.RestoringDivPluginID:
 		steps, finalQ := parseRestoringDiv(text)
 		if len(steps) == 0 && llmClient != nil {
@@ -887,24 +1025,24 @@ func gradeL2BinaryVertical(ctx context.Context, q *model.AssignmentQuestion, tex
 				if len(ext.Steps) > 0 {
 					steps = ext.Steps
 				}
+				if ext.OCRUncertain {
+					extractOCRUncertain = true
+				}
 				if finalQ == "" && ext.FinalQuotient != "" {
 					finalQ = ext.FinalQuotient
 				}
 			}
 		}
 		if len(steps) == 0 && finalQ == "" {
-			if out, ok := gradeL2LLMFallback(ctx, q, text, llmClient); ok {
+			if out, ok := gradeL2LLMFallbackWithCOType(ctx, q, text, llmClient, coType); ok {
 				return out
 			}
 			if !hasExplicitPlugin {
-				return gradeL1Text(ctx, q, text, nil)
+				return gradeL1TextWithClassification(ctx, q, text, nil, ClassificationResult{QuestionType: coType, Source: "passthrough"})
 			}
 		}
-		if _, ok := payload["x"]; !ok {
-			payload["x"] = "+0.1011"
-		}
-		if _, ok := payload["y"]; !ok {
-			payload["y"] = "+0.1101"
+		if !hasRequiredL2XY(payload) {
+			return fallbackL2MissingParams(ctx, q, text, llmClient, coType)
 		}
 		if _, ok := payload["mode"]; !ok {
 			payload["mode"] = "non_restoring"
@@ -914,11 +1052,11 @@ func gradeL2BinaryVertical(ctx context.Context, q *model.AssignmentQuestion, tex
 			payload["final_quotient"] = finalQ
 		}
 	default:
-		if out, ok := gradeL2LLMFallback(ctx, q, text, llmClient); ok {
+		if out, ok := gradeL2LLMFallbackWithCOType(ctx, q, text, llmClient, coType); ok {
 			return out
 		}
 		if !hasExplicitPlugin {
-			return gradeL1Text(ctx, q, text, nil)
+			return gradeL1TextWithClassification(ctx, q, text, nil, ClassificationResult{QuestionType: coType, Source: "passthrough"})
 		}
 	}
 
@@ -937,13 +1075,24 @@ func gradeL2BinaryVertical(ctx context.Context, q *model.AssignmentQuestion, tex
 	suggestedScore := safeFloat(report["suggested_score"], 0)
 	summary, _ := report["summary"].(string)
 	indErrors := safeInt(report["total_independent_errors"], 0)
-	attnReason := ""
-	if !passed {
+	attnReason, _ := report["attention_reason"].(string)
+	needsAttn := !passed
+	if !passed && attnReason == "" {
 		attnReason = fmt.Sprintf("L2 竖式检出 %d 处错位", indErrors)
+	}
+	if extractOCRUncertain {
+		report["ocr_uncertain"] = true
+		needsAttn = true
+		uncMsg := "LLM 抽取到数值型二进制串可能丢失前导/尾随零，待人工复核"
+		if strings.TrimSpace(attnReason) == "" {
+			attnReason = uncMsg
+		} else if !strings.Contains(attnReason, uncMsg) {
+			attnReason = attnReason + "；" + uncMsg
+		}
 	}
 	return gradeOutcome{
 		Score:           suggestedScore,
-		NeedsAttention:  !passed,
+		NeedsAttention:  needsAttn,
 		AttentionReason: attnReason,
 		Feedback:        summary,
 		Diff:            report,
@@ -962,6 +1111,25 @@ func gradeL3CircuitDrawing(
 	storageDir string,
 	submissionID int64,
 ) gradeOutcome {
+	return gradeL3CircuitDrawingWithCOType(ctx, conn, llmClient, q, text, asset, diagramBBox, pageW, pageH, storageDir, submissionID, ClassifyCOQuestion(q).QuestionType)
+}
+
+func gradeL3CircuitDrawingWithCOType(
+	ctx context.Context,
+	conn *sql.DB,
+	llmClient *LLMClient,
+	q *model.AssignmentQuestion,
+	text string,
+	asset *model.ImageAsset,
+	diagramBBox []float64,
+	pageW, pageH int,
+	storageDir string,
+	submissionID int64,
+	coType COQuestionType,
+) gradeOutcome {
+	if !ValidCOQuestionType(coType) {
+		coType = ClassifyCOQuestion(q).QuestionType
+	}
 	var croppedPath *string
 	var studentImgPath string
 	if asset != nil {
@@ -991,8 +1159,13 @@ func gradeL3CircuitDrawing(
 	trimmedText := strings.TrimSpace(text)
 	lower := strings.ToLower(text)
 	upper := strings.ToUpper(text)
-	has8Chips := trimmedText != "" && ((strings.Contains(text, "8") && strings.Contains(upper, "16K")) || strings.Contains(text, "8片"))
-	hasDecoder := trimmedText != "" && (strings.Contains(text, "2/4") || strings.Contains(text, "译码器"))
+	isMemExpansion := coType == COTypeMemoryExpansion
+	has8Chips := false
+	hasDecoder := false
+	if isMemExpansion {
+		has8Chips = trimmedText != "" && ((strings.Contains(text, "8") && strings.Contains(upper, "16K")) || strings.Contains(text, "8片"))
+		hasDecoder = trimmedText != "" && (strings.Contains(text, "2/4") || strings.Contains(text, "译码器"))
+	}
 
 	template := q.ChecklistItems
 	if len(template) == 0 {
@@ -1077,14 +1250,14 @@ func gradeL3CircuitDrawing(
 			} else if trimmedText == "" {
 				checked = false
 				reason = "OCR 转写为空，请人工对照手绘图核查"
-			} else if idx == 0 && (strings.Contains(item.Label, "芯片") || strings.Contains(item.Desc, "16K")) {
+			} else if isMemExpansion && idx == 0 && (strings.Contains(item.Label, "芯片") || strings.Contains(item.Desc, "16K")) {
 				checked = has8Chips
 				if has8Chips {
 					reason = "AI 已检出 8 片 16K×4 标注"
 				} else {
 					reason = "未检出完整 8 片芯片标注，请目视核查"
 				}
-			} else if idx == 1 && (strings.Contains(item.Label, "译码器") || strings.Contains(item.Desc, "2/4")) {
+			} else if isMemExpansion && idx == 1 && (strings.Contains(item.Label, "译码器") || strings.Contains(item.Desc, "2/4")) {
 				checked = hasDecoder
 				if hasDecoder {
 					reason = "AI 已检出 2/4 译码器与高位地址标注"
@@ -1135,6 +1308,13 @@ func gradeL3CircuitDrawing(
 	}
 
 	draftScore = math.Min(q.MaxScore, math.Round(draftScore*10)/10)
+	diff := map[string]any{
+		"vlm_visual_precheck": vlmUsed,
+	}
+	if isMemExpansion {
+		diff["has_8_chips"] = has8Chips
+		diff["has_decoder"] = hasDecoder
+	}
 	return gradeOutcome{
 		Score:              draftScore,
 		NeedsAttention:     true,
@@ -1142,11 +1322,7 @@ func gradeL3CircuitDrawing(
 		Feedback:           fmt.Sprintf("AI 已预检器件（暂估 %g/%g），请在双图对照台勾选剩余连线项。", draftScore, q.MaxScore),
 		ChecklistState:     checklistState,
 		CroppedDiagramPath: croppedPath,
-		Diff: map[string]any{
-			"has_8_chips":         has8Chips,
-			"has_decoder":         hasDecoder,
-			"vlm_visual_precheck": vlmUsed,
-		},
+		Diff:               diff,
 	}
 }
 
@@ -1617,8 +1793,7 @@ func parseSubmissionPageImage(
 }
 
 var (
-	relevanceTokenRe = regexp.MustCompile(`[\w\x{4e00}-\x{9fa5}]{2,}`)
-	reAlnumTok       = regexp.MustCompile(`[a-z0-9]{2,}`)
+	reAlnumTok = regexp.MustCompile(`[a-z0-9]{2,}`)
 	reZhRun          = regexp.MustCompile(`[\x{4e00}-\x{9fa5}]{2,}`)
 	l3PrecheckStopwords = map[string]bool{
 		"画出": true, "正确": true, "标明": true, "标注": true, "接入": true,
@@ -1712,9 +1887,12 @@ func shouldApplyTitleRelevanceGate(q *model.AssignmentQuestion, out gradeOutcome
 	if q == nil {
 		return false
 	}
-	// 当语义 LLM 已成功返回 llm_relevant: true 时，不再由字面 2-gram 门禁一票否决清零。
+	// 当语义 LLM 已成功返回 llm_relevant: true 或确定性验算插件已产出报告时，不再由字面 2-gram 门禁一票否决清零。
 	if out.Diff != nil {
 		if llmRel, ok := out.Diff["llm_relevant"].(bool); ok && llmRel {
+			return false
+		}
+		if _, hasPlugin := out.Diff["plugin_id"]; hasPlugin {
 			return false
 		}
 	}
@@ -1797,6 +1975,58 @@ func scoreCandidateForQuestion(q *model.AssignmentQuestion, text string, matched
 	return score
 }
 
+// hasAnyMatchedAnchor 判断单页切分结果中是否至少有一道题命中了显式题号锚点。
+func hasAnyMatchedAnchor(slices []questionTextSlice) bool {
+	for _, sl := range slices {
+		if sl.Matched {
+			return true
+		}
+	}
+	return false
+}
+
+// splitPageQuestionsWithLLMFallback 封装单页多题切段与无锚点塌缩 LLM 兜底拆分，
+// 供批量批改（matchQuestionsToPages）与逐题改判（regrade.go）共享复用。
+func splitPageQuestionsWithLLMFallback(
+	ctx context.Context,
+	questions []model.AssignmentQuestion,
+	blocks []ParsingBlock,
+	fullText string,
+	llmClient *LLMClient,
+) []questionTextSlice {
+	slices := splitQuestionTexts(questions, blocks, fullText)
+	// 零锚点多题单块塌缩保护：若仅第 1 题分到文本且其余全空，尝试轻量 LLM 按题号结构化拆分
+	if len(questions) > 1 && llmClient != nil && strings.TrimSpace(fullText) != "" {
+		anyMatched := false
+		nonEmpty := 0
+		for _, sl := range slices {
+			if sl.Matched {
+				anyMatched = true
+				break
+			}
+			if strings.TrimSpace(sl.Text) != "" {
+				nonEmpty++
+			}
+		}
+		if !anyMatched && nonEmpty <= 1 {
+			if segs, ok := llmClient.SplitQuestionsText(ctx, questions, fullText); ok {
+				var baseBBox []float64
+				if len(blocks) > 0 {
+					baseBBox = blocks[0].BlockBBox
+				}
+				for i := range questions {
+					if txt := strings.TrimSpace(segs[i]); txt != "" {
+						slices[i] = questionTextSlice{Text: txt, BBox: baseBBox, Matched: true}
+					} else {
+						slices[i] = questionTextSlice{Text: ""}
+					}
+				}
+			}
+		}
+	}
+	return slices
+}
+
 func matchQuestionsToPages(ctx context.Context, questions []model.AssignmentQuestion, pages []ocrPageResult, llmClient *LLMClient) []matchedQuestionPage {
 	out := make([]matchedQuestionPage, len(questions))
 	if len(pages) == 0 {
@@ -1804,36 +2034,7 @@ func matchQuestionsToPages(ctx context.Context, questions []model.AssignmentQues
 	}
 	if len(pages) == 1 {
 		p0 := pages[0]
-		slices := splitQuestionTexts(questions, p0.Blocks, p0.FullText)
-		// 零锚点多题单块塌缩保护：若仅第 1 题分到文本且其余全空，尝试轻量 LLM 按题号结构化拆分
-		if len(questions) > 1 && llmClient != nil && strings.TrimSpace(p0.FullText) != "" {
-			anyMatched := false
-			nonEmpty := 0
-			for _, sl := range slices {
-				if sl.Matched {
-					anyMatched = true
-					break
-				}
-				if strings.TrimSpace(sl.Text) != "" {
-					nonEmpty++
-				}
-			}
-			if !anyMatched && nonEmpty <= 1 {
-				if segs, ok := llmClient.SplitQuestionsText(ctx, questions, p0.FullText); ok {
-					var baseBBox []float64
-					if len(p0.Blocks) > 0 {
-						baseBBox = p0.Blocks[0].BlockBBox
-					}
-					for i := range questions {
-						if txt := strings.TrimSpace(segs[i]); txt != "" {
-							slices[i] = questionTextSlice{Text: txt, BBox: baseBBox, Matched: true}
-						} else {
-							slices[i] = questionTextSlice{Text: ""}
-						}
-					}
-				}
-			}
-		}
+		slices := splitPageQuestionsWithLLMFallback(ctx, questions, p0.Blocks, p0.FullText, llmClient)
 		for i := range questions {
 			out[i] = matchedQuestionPage{
 				pageArrayIdx: 0,
@@ -2109,90 +2310,26 @@ func persistSubmissionGradesMultiPage(
 		bbox := sec.BBox
 		SetGradeCurrent(sub.AssignmentID, "", q.QuestionNo)
 
-		// 未定位到本题作答区域：文本类题不自动扣分转人工，避免 OCR 版面错位导致 0 分；
-		// L3 画图题答案在图上，仍裁切手绘图并预检清单，不因版面错位整题挂起。
-		if strings.TrimSpace(qText) == "" {
-			if q.CapabilityTier == model.TierL3CircuitDrawing {
-				l3Out := gradeL3CircuitDrawing(ctx, conn, llmClient, q, qText, pRes.Asset, bbox, pRes.PageW, pRes.PageH, storageDir, sub.ID)
-				l3Out.NeedsAttention = true
-				l3Out.AttentionReason = "未定位到本题作答区域，画图清单待人工勾选"
-				l3Out.Diff["ocr_region_matched"] = sec.Matched
-				annotateScorePoints(q, &l3Out, qText)
-				reconcileOutcomeScorePoints(q, &l3Out)
-				prepared = append(prepared, preparedGrade{
-					questionID: q.ID,
-					qText:      "",
-					bbox:       bbox,
-					logID:      pRes.LogID,
-					pageIndex:  m.pageIndex,
-					outcome:    l3Out,
-					tier:       q.CapabilityTier,
-				})
-				continue
-			}
-			emptyReason := "未定位到本题作答区域，待人工核对"
-			emptyDiff := map[string]any{"ocr_region_matched": false}
-			if len(failedPageNums) > 0 {
-				emptyReason = fmt.Sprintf("部分页 OCR 失败（%s），未定位到本题作答区域，待人工核对原图", partialFailedSummary)
-				emptyDiff["partial_ocr_failed_pages"] = failedPageNums
-			}
-			emptyOut := gradeOutcome{
-				Score:           0.0,
-				NeedsAttention:  true,
-				AttentionReason: emptyReason,
-				Feedback: fmt.Sprintf(
-					"OCR 版面中未定位到「%s」的作答区域（转写为空）。为避免误判，本题不自动扣分，请人工确认。",
-					q.QuestionNo,
-				),
-				Diff: emptyDiff,
-			}
-			reconcileOutcomeScorePoints(q, &emptyOut)
-			prepared = append(prepared, preparedGrade{
-				questionID: q.ID,
-				qText:      "",
-				bbox:       bbox,
-				logID:      pRes.LogID,
-				pageIndex:  m.pageIndex,
-				outcome:    emptyOut,
-				tier:       q.CapabilityTier,
-			})
-			continue
-		}
-
-		var out gradeOutcome
-		switch q.CapabilityTier {
-		case model.TierL1Text:
-			out = gradeL1Text(ctx, q, qText, llmClient)
-		case model.TierL1DiagramCalc:
-			if shouldUseCacheVerifier(q) {
-				out = gradeL1DiagramCalc(ctx, q, qText, llmClient)
-			} else {
-				out = gradeL1Text(ctx, q, qText, llmClient)
-			}
-		case model.TierL2BinaryVertical:
-			out = gradeL2BinaryVertical(ctx, q, qText, llmClient)
-		default:
-			out = gradeL3CircuitDrawing(ctx, conn, llmClient, q, qText, pRes.Asset, bbox, pRes.PageW, pRes.PageH, storageDir, sub.ID)
-		}
-		if out.Diff == nil {
-			out.Diff = map[string]any{}
-		}
-		// 相关性门禁：仅对文本/语义类判分生效，避免误杀纯二进制竖式或 Cache 表达式。
-		if shouldApplyTitleRelevanceGate(q, out) && !titleRelevant(q, qText) {
-			out = gradeOutcome{
-				Score:           0.0,
-				NeedsAttention:  true,
-				AttentionReason: "疑似答非所问（作答/图片与本题不匹配）",
-				Feedback: fmt.Sprintf(
-					"OCR 转写与「%s」题目关键词无交集，暂评 0 分；请用复核台逐题「作答页」绑定改判。",
-					q.QuestionNo,
-				),
-				Diff: map[string]any{"relevance_passed": false, "matched_dimensions": []string{}},
-			}
-		}
-		out.Diff["ocr_region_matched"] = sec.Matched
+		out := gradeSingleQuestion(AnalysisContext{
+			Ctx:             ctx,
+			Conn:            conn,
+			LLMClient:       llmClient,
+			Question:        q,
+			Text:            qText,
+			RegionMatched:   sec.Matched,
+			Asset:           pRes.Asset,
+			BBox:            bbox,
+			PageW:           pRes.PageW,
+			PageH:           pRes.PageH,
+			StorageDir:      storageDir,
+			SubmissionID:    sub.ID,
+			PageIndex:       m.pageIndex,
+			IsRegrade:       false,
+			FailedPageNums:  failedPageNums,
+			FailedPageLabel: partialFailedSummary,
+		})
 		// 若本题所在页之后存在 OCR 失败页，强制标记待人工核对，防止跨页续写后半段遗漏未察觉。
-		if len(failedPageNums) > 0 && m.pageArrayIdx >= 0 {
+		if strings.TrimSpace(qText) != "" && len(failedPageNums) > 0 && m.pageArrayIdx >= 0 {
 			laterFailed := make([]string, 0, len(failedPageNums))
 			for _, fn := range failedPageNums {
 				if fn > m.pageArrayIdx+1 {
@@ -2209,13 +2346,14 @@ func persistSubmissionGradesMultiPage(
 				}
 			}
 		}
-		// 得分点明细：命中/漏掉维度、验算项、逐轮步骤 → 带 OCR 证据摘录，供复核台颜色加重。
-		annotateScorePoints(q, &out, qText)
-		reconcileOutcomeScorePoints(q, &out)
 
+		storedText := qText
+		if strings.TrimSpace(storedText) == "" {
+			storedText = ""
+		}
 		prepared = append(prepared, preparedGrade{
 			questionID: q.ID,
-			qText:      qText,
+			qText:      storedText,
 			bbox:       bbox,
 			logID:      pRes.LogID,
 			pageIndex:  m.pageIndex,

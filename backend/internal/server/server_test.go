@@ -295,8 +295,8 @@ func TestSettingsAdminAndSecretPreservation(t *testing.T) {
 	if masked.LLMAPIKey != "sk-l****1234" {
 		t.Fatalf("LLM key not masked properly: %q", masked.LLMAPIKey)
 	}
-	if !masked.MandatoryHumanReviewLocked || len(masked.VerifierPlugins) != 4 {
-		t.Fatalf("expected locked human review & 4 plugins, got %+v", masked)
+	if !masked.MandatoryHumanReviewLocked || len(masked.VerifierPlugins) != 8 {
+		t.Fatalf("expected locked human review & 8 plugins, got %+v", masked)
 	}
 
 	// Admin saves again with masked placeholders -> real secrets must be preserved

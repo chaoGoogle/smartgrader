@@ -94,7 +94,7 @@ func TestAnalyzeChecklistPromptOverrideAndFallback(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// 1. Custom AnalyzeRubricPrompt completely overrides analyzeChecklistSystemPrompt
+	// 1. Custom AnalyzeRubricPrompt is appended as teacher override while preserving immutable JSON schema footer
 	customClient := NewLLMClient(LLMConfig{
 		Mode:                LLMModeLocal,
 		BaseURL:             srv.URL + "/v1",
@@ -112,14 +112,15 @@ func TestAnalyzeChecklistPromptOverrideAndFallback(t *testing.T) {
 	}
 	msgs := capturedPayloads[0]["messages"].([]any)
 	sysMsg := msgs[0].(map[string]any)
-	if sysMsg["role"] != "system" || sysMsg["content"] != "CUSTOM-ANALYZE-SYSTEM-PROMPT" {
-		t.Fatalf("unexpected custom system message: %+v", sysMsg)
+	sysContent, _ := sysMsg["content"].(string)
+	if sysMsg["role"] != "system" || !strings.Contains(sysContent, "CUSTOM-ANALYZE-SYSTEM-PROMPT") {
+		t.Fatalf("expected custom prompt included in system message: %+v", sysMsg)
 	}
-	if strings.Contains(sysMsg["content"].(string), "命题与阅卷助手") || strings.Contains(sysMsg["content"].(string), analyzeChecklistSystemPrompt) {
-		t.Fatalf("default prompt leaked into custom system prompt: %q", sysMsg["content"])
+	if !strings.Contains(sysContent, analyzeChecklistJSONFooter) {
+		t.Fatalf("expected immutable JSON schema footer preserved with custom prompt: %q", sysContent)
 	}
 
-	// 2. Empty/whitespace AnalyzeRubricPrompt falls back to analyzeChecklistSystemPrompt
+	// 2. Empty/whitespace AnalyzeRubricPrompt falls back cleanly to default base prompt + JSON schema footer
 	defaultClient := NewLLMClient(LLMConfig{
 		Mode:                LLMModeLocal,
 		BaseURL:             srv.URL + "/v1",
@@ -134,8 +135,12 @@ func TestAnalyzeChecklistPromptOverrideAndFallback(t *testing.T) {
 	}
 	msgs2 := capturedPayloads[1]["messages"].([]any)
 	sysMsg2 := msgs2[0].(map[string]any)
-	if sysMsg2["content"] != analyzeChecklistSystemPrompt {
-		t.Fatalf("expected fallback to default system prompt, got %q", sysMsg2["content"])
+	sysContent2, _ := sysMsg2["content"].(string)
+	if !strings.Contains(sysContent2, analyzeChecklistBasePrompt) || !strings.Contains(sysContent2, analyzeChecklistJSONFooter) {
+		t.Fatalf("expected fallback to default system prompt with JSON schema, got %q", sysContent2)
+	}
+	if strings.Contains(sysContent2, "CUSTOM-ANALYZE-SYSTEM-PROMPT") {
+		t.Fatalf("unexpected custom prompt in default fallback: %q", sysContent2)
 	}
 }
 

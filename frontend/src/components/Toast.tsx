@@ -111,6 +111,7 @@ export function ToastViewport({ toasts, onDismiss }: ToastViewportProps): React.
 export function useToasts(autoDismissMs = 4000) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const seqRef = useRef(0);
+  const maxCommittedIdRef = useRef(0);
   const autoTimersRef = useRef(new Map<number, ReturnType<typeof setTimeout>>());
   const leaveTimersRef = useRef(new Map<number, ReturnType<typeof setTimeout>>());
   const leavingRef = useRef(new Set<number>());
@@ -151,20 +152,26 @@ export function useToasts(autoDismissMs = 4000) {
 
   useEffect(() => {
     const visibleIds = new Set(toasts.map((t) => t.id));
+    let committedMax = maxCommittedIdRef.current;
+    for (const t of toasts) {
+      if (t.id > committedMax) committedMax = t.id;
+    }
+    maxCommittedIdRef.current = committedMax;
+
     autoTimersRef.current.forEach((timer, id) => {
-      if (!visibleIds.has(id)) {
+      if (!visibleIds.has(id) && id <= committedMax) {
         clearTimeout(timer);
         autoTimersRef.current.delete(id);
       }
     });
     leaveTimersRef.current.forEach((timer, id) => {
-      if (!visibleIds.has(id)) {
+      if (!visibleIds.has(id) && id <= committedMax) {
         clearTimeout(timer);
         leaveTimersRef.current.delete(id);
       }
     });
     leavingRef.current.forEach((id) => {
-      if (!visibleIds.has(id)) {
+      if (!visibleIds.has(id) && id <= committedMax) {
         leavingRef.current.delete(id);
       }
     });

@@ -6,10 +6,10 @@ import (
 
 func TestListPlugins(t *testing.T) {
 	plugins := ListPlugins()
-	if len(plugins) != 4 {
-		t.Fatalf("expected 4 plugins, got %d", len(plugins))
+	if len(plugins) != 8 {
+		t.Fatalf("expected 8 plugins, got %d", len(plugins))
 	}
-	expected := []string{"sign_mag_mul", "booth_mul", "restoring_div", "cache_direct_map"}
+	expected := []string{"sign_mag_mul", "booth_mul", "restoring_div", "cache_direct_map", "ieee754_float", "pipeline_perf", "cache_set_assoc", "memory_expansion"}
 	for i, id := range expected {
 		if plugins[i].PluginID != id || !plugins[i].Enabled {
 			t.Errorf("plugin[%d] = %+v, want id=%s enabled=true", i, plugins[i], id)
@@ -68,8 +68,8 @@ func TestSignMagMulExactAndCarryOverAndError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Verify sign_mag_mul carry-over error: %v", err)
 	}
-	if res2["total_independent_errors"].(float64) != 1 {
-		t.Fatalf("expected 1 independent error, got %v", res2["total_independent_errors"])
+	if res2["total_independent_errors"].(float64) != 2 {
+		t.Fatalf("expected 2 independent errors (step 2 + final_product), got %v", res2["total_independent_errors"])
 	}
 	if res2["total_carry_over_exemptions"].(float64) != 2 {
 		t.Fatalf("expected 2 carry-over exemptions, got %v", res2["total_carry_over_exemptions"])

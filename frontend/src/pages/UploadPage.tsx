@@ -894,6 +894,7 @@ export function UploadPage({
         okText="保存名单"
         cancelText="取消"
         confirmLoading={busy}
+        okButtonProps={{ disabled: rosterImporting || busy }}
         onCancel={() => {
           rosterImportSeqRef.current += 1;
           setRosterImporting(false);
@@ -901,6 +902,7 @@ export function UploadPage({
           setRosterError('');
         }}
         onOk={async () => {
+          if (rosterImporting || busy) return;
           const defGrade = rosterDefaultGrade.trim();
           const defClass = rosterDefaultClass.trim();
           const rawParsed = parseRosterText(rosterDraft);
@@ -922,7 +924,7 @@ export function UploadPage({
           });
           const parsed = preserveRosterNotes(withDefaults, detail.roster_json);
           const ok = await onSaveRoster(parsed);
-          if (ok) {
+          if (ok && mountedRef.current) {
             setRosterModalOpen(false);
             setRosterError('');
           }
@@ -959,6 +961,7 @@ export function UploadPage({
           <Upload
             accept=".xlsx,.xlsm,.csv"
             showUploadList={false}
+            disabled={busy || rosterImporting}
             beforeUpload={(file) => {
               void handleRosterFile(file as File);
               return false;

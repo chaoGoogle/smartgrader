@@ -13,7 +13,7 @@ const (
 	SignMagMulPluginName = "原码一位乘（双栏部分积 + 乘数丢失位）验算器"
 )
 
-// SignMagMulStepInput represents one student-transcribed round of sign-magnitude 1-bit multiplication.
+// SignMagMulStepInput 表示学生单轮原码一位乘的转写结果。
 type SignMagMulStepInput struct {
 	Step                  int     `json:"step"`
 	MultiplierBit         *string `json:"multiplier_bit,omitempty"`
@@ -24,7 +24,7 @@ type SignMagMulStepInput struct {
 	DroppedBit            *string `json:"dropped_bit,omitempty"`
 }
 
-// SignMagMulRequest holds the parameters and student steps for sign-magnitude multiplication verification.
+// SignMagMulRequest 保存原码一位乘验算的题目参数与学生作答步骤。
 type SignMagMulRequest struct {
 	X                       string  `json:"x"`
 	Y                       string  `json:"y"`
@@ -48,7 +48,7 @@ func defaultSignMagMulRequest() SignMagMulRequest {
 	}
 }
 
-// SignMagMulStepDiff matches the frontend L2StepDiff JSON contract.
+// SignMagMulStepDiff 对应前端 L2StepDiff JSON 协议的单步验算差异。
 type SignMagMulStepDiff struct {
 	Step               int         `json:"step"`
 	MultiplierBit      string      `json:"multiplier_bit"`
@@ -68,7 +68,7 @@ type SignMagMulStepDiff struct {
 	Note               string      `json:"note"`
 }
 
-// SignMagMulReport is the full verification report for sign-magnitude 1-bit multiplication.
+// SignMagMulReport 是原码一位乘的完整验算报告。
 type SignMagMulReport struct {
 	PluginID                 string               `json:"plugin_id"`
 	PluginName               string               `json:"plugin_name"`
@@ -104,7 +104,7 @@ func normSignMagOp(raw *string) string {
 	}
 }
 
-var errProductOverflow = errors.New("product integer or sign overflow")
+var errProductOverflow = errors.New("乘积整数位或符号位溢出")
 
 func normProductBits(raw string) (string, string, error) {
 	s := strings.ReplaceAll(normalizeSignPrefix(raw), " ", "")
@@ -127,7 +127,7 @@ func normProductBits(raw string) (string, string, error) {
 		if err != nil {
 			return "", "", err
 		}
-		// 仅允许单符号位（0/1）或一致双符号位（00/11），拒绝 01/10 溢出符号位静默截断
+		// 仅允许单符号位（0/1）或一致双符号位（00/11），拒绝 01/10 溢出符号位静默截断。
 		if left != "0" && left != "1" && left != "00" && left != "11" {
 			return "", "", fmt.Errorf("%w: 乘积符号位异常（疑似溢出）：%q", errProductOverflow, raw)
 		}
@@ -140,7 +140,7 @@ func normProductBits(raw string) (string, string, error) {
 	return b[:1], b[1:], nil
 }
 
-// VerifySignMagMul verifies sign-magnitude 1-bit multiplication with carry-over tolerance.
+// VerifySignMagMul 对原码一位乘执行逐轮验算并支持连带容错与 OCR 不确定保护。
 func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 	if req.GuardBits != 1 && req.GuardBits != 2 {
 		return nil, fmt.Errorf("guard_bits 必须为 1 或 2，当前为 %d", req.GuardBits)
@@ -153,6 +153,9 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	// 若被乘数或乘数为 0，则乘积真值为 0，后续符号校验放行 ±0。
+	isZeroProduct := strings.Trim(xFrac, "0") == "" || strings.Trim(yFrac, "0") == ""
 
 	n := len(yFrac)
 	pWidth := req.GuardBits + len(xFrac)
@@ -168,9 +171,15 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 	for _, item := range req.Steps {
 		stepMap[item.Step] = item
 	}
-	// 只有至少解析出一轮作答时，才把「缺失轮次」判定为 OCR 未识别；
-	// 整题一行都没转写出来属于整体 OCR 失败，仍按缺失处理并转人工。
-	hasAnyParsedStep := len(stepMap) > 0
+	// 只有至少解析出一轮有效移位部分积时，才把其余缺失轮次判定为 OCR 未识别；
+	// 空白步骤或越界步号不计入有效轮次，避免整体 OCR 失败时误给满分。
+	hasAnyParsedStep := false
+	for stepIdx := 1; stepIdx <= n; stepIdx++ {
+		if item, ok := stepMap[stepIdx]; ok && item.ShiftedPartialProduct != nil && strings.TrimSpace(*item.ShiftedPartialProduct) != "" {
+			hasAnyParsedStep = true
+			break
+		}
+	}
 	assumeOCRUncertain := req.AssumeMissingIsOCRUncertain && hasAnyParsedStep
 
 	stepDiffs := make([]SignMagMulStepDiff, 0, n)
@@ -224,7 +233,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 		stu, exists := stepMap[stepIdx]
 		if !exists || stu.ShiftedPartialProduct == nil || strings.TrimSpace(*stu.ShiftedPartialProduct) == "" {
 			if assumeOCRUncertain {
-				// OCR 未转写本轮：无法区分学生漏写还是识别丢失 → 不扣分，转人工确认。
+				// OCR 未转写本轮：无法区分学生漏写还是识别丢失 -> 不扣分，转人工确认。
 				ocrUncertain++
 				stepDiffs = append(stepDiffs, SignMagMulStepDiff{
 					Step:             stepIdx,
@@ -417,7 +426,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 		}
 	}
 
-	// Sign bit XOR check.
+	// 符号位异或校验（乘积为 0 时放行 0/1 两种符号位写法）。
 	expSign := strconv.Itoa(sx ^ sy)
 	var (
 		signCheck  WeightedFieldCheck
@@ -470,13 +479,13 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 				EarnedPoints: signWeight,
 			}
 			signDeduct = 0.0
-		} else if stuSign == expSign {
+		} else if stuSign == expSign || (isZeroProduct && (stuSign == "0" || stuSign == "1")) {
 			signCheck = WeightedFieldCheck{
 				FieldCheckResult: FieldCheckResult{
 					FieldName:        "final_sign_bit",
 					Status:           StatusExactMatch,
 					ExpectedStandard: strPtr(expSign),
-					Actual:           strPtr(expSign),
+					Actual:           strPtr(stuSign),
 					Deducted:         false,
 					Message:          "符号位异或正确",
 				},
@@ -502,7 +511,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 		}
 	}
 
-	// Final product check.
+	// 最终乘积核对。
 	stdMag := stdP[req.GuardBits:] + stdQ
 	coMag := coP[req.GuardBits:] + coQ
 	signChar := "+"
@@ -580,7 +589,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 				}
 				prodDeduct = 0.0
 			}
-		} else if stuSB == expSign && stuMag == stdMag {
+		} else if (stuSB == expSign || isZeroProduct) && stuMag == stdMag {
 			productCheck = WeightedFieldCheck{
 				FieldCheckResult: FieldCheckResult{
 					FieldName:        "final_product",
@@ -594,7 +603,8 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 				EarnedPoints: prodWeight,
 			}
 			prodDeduct = 0.0
-		} else if req.AllowCarryOverTolerance && stuSB == expSign && stuMag == coMag && coMag != stdMag {
+		} else if req.AllowCarryOverTolerance && (stuSB == expSign || isZeroProduct) && stuMag == coMag && coMag != stdMag {
+			// 最终乘积受前轮偏差影响仍扣结果分并标记 StatusIndependentError，与 independentErrors 计数口径保持一致。
 			bd, err := DiffBits(stdMag, stuMag)
 			if err != nil {
 				return nil, err
@@ -613,6 +623,7 @@ func VerifySignMagMul(req SignMagMulRequest) (*SignMagMulReport, error) {
 				WeightPoints: prodWeight,
 				EarnedPoints: 0.0,
 			}
+			independentErrors++
 			prodDeduct = prodWeight
 		} else {
 			bd, err := DiffBits(stdMag, stuMag)

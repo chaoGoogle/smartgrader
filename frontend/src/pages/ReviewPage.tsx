@@ -30,6 +30,13 @@ import {
   buildRosterMap,
   formatStudentClassLabel,
 } from '../utils/roster';
+import {
+  ANALYSIS_MODE_LABELS,
+  CLASSIFICATION_SOURCE_LABELS,
+  getAnalysisStrategyMeta,
+  getCOErrorTagLabel,
+  getCOTypeMeta,
+} from '../utils/coProfiles';
 
 type QueueFilter = 'all' | 'pending' | 'confirmed';
 type CenterView = 'image' | 'ocr';
@@ -76,9 +83,9 @@ const STATUS_PRIORITY: Record<ScorePointStatus, number> = {
  */
 function renderOcrWithScoreHighlight(grade: SubmissionDetail['question_grades'][number]): React.ReactNode {
   const text =
-    grade.extracted_content_json.ocr_text ||
+    grade.extracted_content_json?.ocr_text ||
     '未在 OCR 版面中定位到本题作答区域，已转人工确认（不自动扣分）';
-  const points = (grade.verifier_diff_json.score_points || []) as ScorePointExt[];
+  const points = (grade.verifier_diff_json?.score_points || []) as ScorePointExt[];
   const ranges: Array<{ s: number; e: number; status: ScorePointStatus; label: string }> = [];
   for (const p of points) {
     const ev = (p.evidence || '').replace(/^…+|…+$/g, '').trim();
@@ -156,7 +163,7 @@ function ScorePointTags({ grade }: { grade: SubmissionDetail['question_grades'][
  * 旧数据无 score_points 时由命中/漏掉维度兜底生成轻量明细。
  */
 function ScorePointDetailPanel({ grade }: { grade: SubmissionDetail['question_grades'][number] }) {
-  const diff = grade.verifier_diff_json;
+  const diff = grade.verifier_diff_json || {};
   let points: ScorePointExt[] = (diff.score_points || []) as ScorePointExt[];
   if (points.length === 0) {
     const matched = (diff.matched_dimensions as string[]) || [];
@@ -246,6 +253,308 @@ function ScorePointDetailPanel({ grade }: { grade: SubmissionDetail['question_gr
   );
 }
 
+/**
+ * 程序验算器与计组分析管线诊断卡片：展示题型分类元信息、降级提示、错因标签，
+ * 以及独立错误/连带免扣/OCR未识别统计与各类计组验算器的结构化期望值。
+ */
+function VerifierDiagnosticsCard({ grade }: { grade: SubmissionDetail['question_grades'][number] }) {
+  const diff = grade.verifier_diff_json;
+  const pluginId = typeof diff?.plugin_id === 'string' ? diff.plugin_id.trim() : '';
+  const profileObj =
+    diff?.analysis_profile && typeof diff.analysis_profile === 'object' ? diff.analysis_profile : null;
+  const fallbackReason =
+    typeof diff?.verifier_fallback_reason === 'string' ? diff.verifier_fallback_reason.trim() : '';
+  const errorTags = Array.isArray(diff?.error_tags)
+    ? diff.error_tags.filter((t): t is string => typeof t === 'string' && t.trim() !== '')
+    : [];
+  const coTypeRaw = typeof diff?.co_question_type === 'string' ? diff.co_question_type.trim() : '';
+
+  if (!pluginId && !profileObj && !fallbackReason && errorTags.length === 0) return null;
+
+  const meta = getAnalysisStrategyMeta(
+    grade.capability_tier,
+    pluginId || null,
+    coTypeRaw || null,
+  );
+  const coTypeMeta = coTypeRaw ? getCOTypeMeta(coTypeRaw) : null;
+  const indepErrors = typeof diff.total_independent_errors === 'number' ? diff.total_independent_errors : null;
+  const carryExempt =
+    typeof diff.total_carry_over_exemptions === 'number' ? diff.total_carry_over_exemptions : null;
+  const ocrUncertain = typeof diff.total_ocr_uncertain === 'number' ? diff.total_ocr_uncertain : null;
+  const checks = Array.isArray(diff.checks) ? diff.checks : [];
+
+  // IEEE 754 兼容新旧字段名
+  const ieeeSign = diff.expected_sign_bit ?? diff.expected_sign;
+  const ieeeExp = diff.expected_exponent_bits ?? diff.expected_exponent;
+  const ieeeMant = diff.expected_mantissa_bits ?? diff.expected_mantissa;
+  const hasIeeeFields =
+    ieeeSign !== undefined ||
+    ieeeExp !== undefined ||
+    ieeeMant !== undefined ||
+    diff.expected_hex !== undefined ||
+    diff.expected_decimal !== undefined;
+
+  // 流水线性能指标展示判断
+  const hasPipelineFields =
+    diff.expected_clock_cycle_ns !== undefined ||
+    diff.expected_total_time_ns !== undefined ||
+    diff.expected_total_cycles !== undefined ||
+    diff.expected_throughput !== undefined ||
+    diff.expected_speedup !== undefined ||
+    diff.expected_efficiency !== undefined ||
+    diff.expected_cpi !== undefined;
+
+  return (
+    <div className="mt-3 rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-3 space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-xs font-semibold text-indigo-950">
+            {pluginId ? '程序验算诊断' : '计组分析管线'}
+          </span>
+          {pluginId && (
+            <Tag color={meta.color} className="!mr-0 !text-[11px]">
+              {typeof diff.plugin_name === 'string' && diff.plugin_name.trim()
+                ? diff.plugin_name
+                : meta.badge}
+            </Tag>
+          )}
+          {coTypeMeta && (
+            <Tag color={coTypeMeta.color} className="!mr-0 !text-[11px]">
+              {coTypeMeta.label}
+            </Tag>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-1">
+          {indepErrors !== null && (
+            <Tag color={indepErrors > 0 ? 'error' : 'success'} className="!mr-0 !text-[11px]">
+              独立错误 {indepErrors}
+            </Tag>
+          )}
+          {carryExempt !== null && (
+            <Tag color={carryExempt > 0 ? 'blue' : 'default'} className="!mr-0 !text-[11px]">
+              连带免扣 {carryExempt}
+            </Tag>
+          )}
+          {ocrUncertain !== null && (
+            <Tag color={ocrUncertain > 0 ? 'gold' : 'default'} className="!mr-0 !text-[11px]">
+              OCR未识别 {ocrUncertain}
+            </Tag>
+          )}
+        </div>
+      </div>
+
+      {/* 计组分类与分析管线元信息（analysis_profile） */}
+      {profileObj && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-slate-200/80 bg-white/80 px-2.5 py-1 text-[11px] text-slate-600">
+          {profileObj.mode && (
+            <span>
+              分析模式：
+              <strong className="font-medium text-slate-800">
+                {ANALYSIS_MODE_LABELS[profileObj.mode] || profileObj.mode}
+              </strong>
+            </span>
+          )}
+          {profileObj.classification_source && (
+            <span>
+              分类来源：
+              <strong className="font-medium text-slate-800">
+                {CLASSIFICATION_SOURCE_LABELS[profileObj.classification_source] ||
+                  profileObj.classification_source}
+              </strong>
+            </span>
+          )}
+          {typeof profileObj.confidence === 'number' && (
+            <span>
+              置信度：
+              <strong className="font-medium text-slate-800">
+                {Math.round(profileObj.confidence * 100)}%
+              </strong>
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* 验算器降级原因提示 */}
+      {fallbackReason && (
+        <div className="rounded-lg border border-amber-300/80 bg-amber-50/90 px-2.5 py-1.5 text-xs text-amber-900">
+          验算器降级提示：{fallbackReason}
+        </div>
+      )}
+
+      {/* Cache 直接映射三段式与容量诊断 */}
+      {pluginId === 'cache_direct_map' && (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-cyan-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800">
+          <span>Tag={diff.expected_tag_bits ?? '--'}位</span>
+          <span className="text-slate-400">|</span>
+          <span>Index={diff.expected_index_bits ?? '--'}位</span>
+          <span className="text-slate-400">|</span>
+          <span>Offset={diff.expected_offset_bits ?? '--'}位</span>
+          {diff.expected_tag_entry_bits !== undefined && (
+            <>
+              <span className="text-slate-400">·</span>
+              <span>Tag项={diff.expected_tag_entry_bits}位</span>
+            </>
+          )}
+          {diff.expected_total_kbits_label && (
+            <>
+              <span className="text-slate-400">·</span>
+              <span className="font-semibold text-indigo-800">总容量={diff.expected_total_kbits_label}</span>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Cache 组相联映射诊断 */}
+      {pluginId === 'cache_set_assoc' && (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-teal-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800">
+          <span>Tag={diff.expected_tag_bits ?? '--'}位</span>
+          <span className="text-slate-400">|</span>
+          <span>SetIndex={diff.expected_set_index_bits ?? diff.expected_index_bits ?? '--'}位</span>
+          <span className="text-slate-400">|</span>
+          <span>Offset={diff.expected_offset_bits ?? '--'}位</span>
+          {diff.expected_hits !== undefined && (
+            <>
+              <span className="text-slate-400">·</span>
+              <span>命中次数={diff.expected_hits}</span>
+            </>
+          )}
+          {diff.expected_hit_rate !== undefined && (
+            <>
+              <span className="text-slate-400">·</span>
+              <span className="font-semibold text-teal-800">
+                命中率={Number((Number(diff.expected_hit_rate) <= 1 ? Number(diff.expected_hit_rate) * 100 : Number(diff.expected_hit_rate)).toFixed(2))}%
+              </span>
+            </>
+          )}
+          {diff.expected_total_kbits_label && (
+            <>
+              <span className="text-slate-400">·</span>
+              <span className="font-semibold text-indigo-800">总容量={diff.expected_total_kbits_label}</span>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* 主存字位扩展诊断 */}
+      {pluginId === 'memory_expansion' && (
+        <div className="space-y-1 rounded-lg border border-orange-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            {diff.expected_word_groups !== undefined && <span>字扩展组数={diff.expected_word_groups}</span>}
+            {diff.expected_bit_chips_per_group !== undefined && (
+              <span>每组位扩展片数={diff.expected_bit_chips_per_group}</span>
+            )}
+            {diff.expected_total_chips !== undefined && (
+              <span className="font-semibold text-orange-800">总芯片数={diff.expected_total_chips}片</span>
+            )}
+          </div>
+          {Array.isArray(diff.expected_group_ranges) && diff.expected_group_ranges.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 font-sans text-[11px] text-slate-700">
+              <span className="text-slate-500">地址范围：</span>
+              {diff.expected_group_ranges.map((rng, idx) => (
+                <Tag key={`${rng}-${idx}`} color="orange" className="!mr-0 font-mono !text-[11px]">
+                  {rng}
+                </Tag>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Booth 补码一位乘预备值 */}
+      {pluginId === 'booth_mul' && (diff.x_twos || diff.neg_x_twos || diff.y_twos || diff.expected_product_twos) && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-purple-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800">
+          {diff.x_twos && <span>[X]补={diff.x_twos}</span>}
+          {diff.neg_x_twos && <span>[-X]补={diff.neg_x_twos}</span>}
+          {diff.y_twos && <span>[Y]补={diff.y_twos}</span>}
+          {diff.expected_product_twos && (
+            <span className="font-semibold text-purple-800">标准积={diff.expected_product_twos}</span>
+          )}
+        </div>
+      )}
+
+      {/* IEEE 754 浮点编码标准值（优先读取新字段并兼容历史旧字段） */}
+      {pluginId === 'ieee754_float' && hasIeeeFields && (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-blue-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800">
+          <span>S={ieeeSign ?? '--'}</span>
+          <span className="text-slate-400">|</span>
+          <span>E={ieeeExp ?? '--'}</span>
+          <span className="text-slate-400">|</span>
+          <span className="break-all">M={ieeeMant ?? '--'}</span>
+          {diff.expected_hex && (
+            <>
+              <span className="text-slate-400">|</span>
+              <span className="font-semibold text-indigo-800">Hex={diff.expected_hex}</span>
+            </>
+          )}
+          {diff.expected_decimal !== undefined && diff.expected_decimal !== '' && (
+            <>
+              <span className="text-slate-400">|</span>
+              <span className="font-semibold text-emerald-800">真值={diff.expected_decimal}</span>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* 流水线性能期望指标（时钟周期/总时间/吞吐率/加速比/效率/CPI） */}
+      {pluginId === 'pipeline_perf' && hasPipelineFields && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-sky-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800">
+          {diff.expected_clock_cycle_ns !== undefined && (
+            <span>时钟周期={diff.expected_clock_cycle_ns}ns</span>
+          )}
+          {diff.expected_total_time_ns !== undefined && (
+            <span>总时间={diff.expected_total_time_ns}ns</span>
+          )}
+          {diff.expected_total_cycles !== undefined && <span>总周期={diff.expected_total_cycles}</span>}
+          {diff.expected_throughput !== undefined && <span>吞吐率={diff.expected_throughput}</span>}
+          {diff.expected_speedup !== undefined && <span>加速比={diff.expected_speedup}</span>}
+          {diff.expected_efficiency !== undefined && (
+            <span>
+              效率={Number((Number(diff.expected_efficiency) <= 1 ? Number(diff.expected_efficiency) * 100 : Number(diff.expected_efficiency)).toFixed(2))}%
+            </span>
+          )}
+          {diff.expected_cpi !== undefined && <span>CPI={diff.expected_cpi}</span>}
+        </div>
+      )}
+
+      {/* 错因标签 error_tags */}
+      {errorTags.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-medium text-rose-800">错因标签：</span>
+          {errorTags.map((tag, idx) => (
+            <Tag key={`${tag}-${idx}`} color="volcano" className="!mr-0 !text-[11px]">
+              {getCOErrorTagLabel(tag)}
+            </Tag>
+          ))}
+        </div>
+      )}
+
+      {/* 逐项字段核查摘要 checks[] */}
+      {checks.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {checks.map((ck, idx) => {
+            const st = String(ck.status || '').toLowerCase();
+            const tagColor =
+              st === 'exact_match' || st === 'hit' || st === 'pass'
+                ? 'green'
+                : st === 'carry_over_exempt' || st === 'partial'
+                  ? 'blue'
+                  : st === 'ocr_uncertain' || st === 'manual'
+                    ? 'gold'
+                    : 'red';
+            const label = ck.label || ck.field || `核查项 ${idx + 1}`;
+            return (
+              <Tag key={`${label}-${idx}`} color={tagColor} className="!mr-0 !text-[11px]">
+                {label}
+                {ck.expected !== undefined ? `（标准:${String(ck.expected)}）` : ''}
+              </Tag>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** 将二进制串中的错位索引渲染为红色高亮片段。 */
 function renderHighlightedBits(bits: string, mismatchIndices: number[]): React.ReactNode {
   if (!bits) return <span className="text-slate-600">--</span>;
@@ -270,12 +579,19 @@ function getStepDiffColumns(pluginId?: string): ColumnsType<StepDiff> {
   const isBooth = pluginId === 'booth_mul';
   const isDiv = pluginId === 'restoring_div';
   const cols: ColumnsType<StepDiff> = [
-    { title: '轮次', dataIndex: 'step', key: 'step', render: (v: number) => `第${v}轮` },
     {
-      title: isDiv ? '商位' : '操作',
+      title: '轮次',
+      dataIndex: 'step',
+      key: 'step',
+      render: (v: number) => (isDiv && v === 0 ? '初算' : `第${v}轮`),
+    },
+    {
+      title: isDiv ? '操作说明' : '操作',
       key: 'operation',
       render: (_v, st) => {
-        if (isDiv) return st.expected_q_bit ?? '--';
+        if (isDiv) {
+          return st.note || (st.step === 0 ? '|X|-|Y| 判溢出' : '移位加减');
+        }
         if (isBooth && st.judge_pair) {
           return `${st.judge_pair} · ${st.operation || ''}`;
         }
@@ -1030,8 +1346,26 @@ export function ReviewPage({
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
-                      <div className="text-sm font-semibold text-slate-900">
-                        {g.question_no} · {g.question_title}
+                      <div className="flex flex-wrap items-center gap-1.5 text-sm font-semibold text-slate-900">
+                        <span>
+                          {g.question_no} · {g.question_title}
+                        </span>
+                        {(() => {
+                          const meta = getAnalysisStrategyMeta(
+                            g.capability_tier,
+                            typeof g.verifier_diff_json?.plugin_id === 'string'
+                              ? g.verifier_diff_json.plugin_id
+                              : detail?.questions.find((q) => q.id === g.question_id)?.verifier_plugin ?? null,
+                            typeof g.verifier_diff_json?.co_question_type === 'string'
+                              ? g.verifier_diff_json.co_question_type
+                              : null,
+                          );
+                          return (
+                            <Tag color={meta.color} className="!mr-0 !text-[11px] !leading-4" title={meta.strategyLabel}>
+                              {meta.badge}
+                            </Tag>
+                          );
+                        })()}
                       </div>
                       {g.needs_attention && g.attention_reason && (
                         <div className="mt-0.5 text-xs font-medium text-amber-900">
@@ -1091,6 +1425,9 @@ export function ReviewPage({
                       )}
                     </div>
                   )}
+
+                  {/* 程序验算器结构化诊断卡片 */}
+                  <VerifierDiagnosticsCard grade={g} />
 
                   {/* L2 竖式逐位验算表（可横向滚动） */}
                   {g.verifier_diff_json?.step_diffs && g.verifier_diff_json.step_diffs.length > 0 && (

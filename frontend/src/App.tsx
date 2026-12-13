@@ -956,10 +956,25 @@ export default function App(): React.ReactElement {
       await refreshActiveAssignment(activeId);
       setAssignments(await fetchAssignments());
       if (autoGrade) {
-        await runGradingWithProgress(activeId);
-        lastSyncedSubIdRef.current = null;
-        await refreshActiveAssignment(activeId);
-        setAssignments(await fetchAssignments());
+        try {
+          await runGradingWithProgress(activeId);
+          lastSyncedSubIdRef.current = null;
+          await refreshActiveAssignment(activeId);
+          setAssignments(await fetchAssignments());
+        } catch (gradeErr) {
+          lastSyncedSubIdRef.current = null;
+          try {
+            await refreshActiveAssignment(activeId);
+            setAssignments(await fetchAssignments());
+          } catch {
+            // 忽略刷新异常，保留上传成功状态
+          }
+          notify(
+            `答卷已保存，但自动初评失败：${(gradeErr as Error)?.message || '未知错误'}`,
+            'error',
+          );
+          return true;
+        }
       }
       notify(mode === 'append' ? '已追加页并保存' : '上传成功', 'success');
       return true;
@@ -1250,8 +1265,18 @@ export default function App(): React.ReactElement {
       return probe;
     } catch (err) {
       const detail = err instanceof Error ? err.message : '失败';
+      const endpoint = override?.llm_api_base_url ?? savedSettingsRef.current?.llm_api_base_url ?? '';
+      if (probingSaved && isProbingSavedConfig(override) && seq === aiProbeSeqRef.current && mountedRef.current) {
+        setAiStatus({
+          checked: true,
+          checking: false,
+          ok: false,
+          detail,
+          endpoint,
+        });
+      }
       notify(detail, 'error');
-      return { ok: false, endpoint: override?.llm_api_base_url ?? '', detail };
+      return { ok: false, endpoint, detail };
     }
   };
 
@@ -1273,8 +1298,18 @@ export default function App(): React.ReactElement {
       return probe;
     } catch (err) {
       const detail = err instanceof Error ? err.message : '失败';
+      const endpoint = override?.llm_api_base_url ?? savedSettingsRef.current?.llm_api_base_url ?? '';
+      if (probingSaved && isProbingSavedConfig(override) && seq === aiProbeSeqRef.current && mountedRef.current) {
+        setAiStatus({
+          checked: true,
+          checking: false,
+          ok: false,
+          detail,
+          endpoint,
+        });
+      }
       notify(detail, 'error');
-      return { ok: false, endpoint: override?.llm_api_base_url ?? '', detail };
+      return { ok: false, endpoint, detail };
     }
   };
 

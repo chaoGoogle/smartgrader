@@ -13,18 +13,19 @@ const (
 	CacheDirectMapPluginName = "Cache 地址结构与总容量位宽验算器"
 )
 
-// CacheBoxItem represents one labeled box in the 3-box Cache address diagram.
+// CacheBoxItem 表示三格 Cache 地址结构图中的单个标注框。
 type CacheBoxItem struct {
 	Label string `json:"label"`
 	Bits  int    `json:"bits"`
 }
 
-// CacheDirectMapRequest holds Cache parameters and student answers for direct-mapping verification.
+// CacheDirectMapRequest 保存 Cache 直接映射题目参数及学生作答。
 type CacheDirectMapRequest struct {
 	MainMemAddrBits       int            `json:"main_mem_addr_bits"`
 	WordSizeBits          int            `json:"word_size_bits"`
 	WordsPerBlock         int            `json:"words_per_block"`
 	CacheDataWords        int            `json:"cache_data_words"`
+	AddressingMode        string         `json:"addressing_mode,omitempty"`
 	WriteBack             bool           `json:"write_back"`
 	HasReplacementBits    bool           `json:"has_replacement_bits"`
 	DiagramAsScoringPoint bool           `json:"diagram_as_scoring_point"`
@@ -36,6 +37,9 @@ type CacheDirectMapRequest struct {
 	StudentTagEntryBits   *int           `json:"student_tag_entry_bits,omitempty"`
 	StudentTotalCapacity  any            `json:"student_total_capacity,omitempty"`
 	StudentAddress        *int64         `json:"student_address,omitempty"`
+	StudentAddrTag        *int64         `json:"student_addr_tag,omitempty"`
+	StudentAddrIndex      *int64         `json:"student_addr_index,omitempty"`
+	StudentAddrOffset     *int64         `json:"student_addr_offset,omitempty"`
 }
 
 func defaultCacheDirectMapRequest() CacheDirectMapRequest {
@@ -44,6 +48,7 @@ func defaultCacheDirectMapRequest() CacheDirectMapRequest {
 		WordSizeBits:          32,
 		WordsPerBlock:         4,
 		CacheDataWords:        4096,
+		AddressingMode:        "byte",
 		WriteBack:             true,
 		HasReplacementBits:    false,
 		DiagramAsScoringPoint: true,
@@ -51,7 +56,7 @@ func defaultCacheDirectMapRequest() CacheDirectMapRequest {
 	}
 }
 
-// WeightedFieldCheck extends FieldCheckResult with scaled item weight and earned points.
+// WeightedFieldCheck 在 FieldCheckResult 基础上附加折算后的分值权重与实得分。
 type WeightedFieldCheck struct {
 	FieldCheckResult
 	WeightPoints float64 `json:"weight_points"`
@@ -95,7 +100,7 @@ func scaleWeights(nominals []float64, maxScore float64) []float64 {
 	return out
 }
 
-// CacheDirectMapReport is the full verification report for Cache direct-mapping questions.
+// CacheDirectMapReport 是 Cache 直接映射验算器的完整报告结构。
 type CacheDirectMapReport struct {
 	PluginID                 string               `json:"plugin_id"`
 	PluginName               string               `json:"plugin_name"`
@@ -142,6 +147,13 @@ func formatOptInt(v *int) string {
 	return strconv.Itoa(*v)
 }
 
+func formatOptInt64(v *int64) string {
+	if v == nil {
+		return "未填"
+	}
+	return strconv.FormatInt(*v, 10)
+}
+
 func formatBoxesActual(boxes []CacheBoxItem) string {
 	parts := make([]string, len(boxes))
 	for i, b := range boxes {
@@ -150,7 +162,7 @@ func formatBoxesActual(boxes []CacheBoxItem) string {
 	return "[" + strings.Join(parts, ", ") + "]"
 }
 
-// VerifyCacheDirectMap verifies Cache direct-mapping address bit widths, 3-box diagram, tag entry width, and total capacity.
+// VerifyCacheDirectMap 验算 Cache 直接映射的地址位宽、三格地址框、每行标记项位宽、总容量与主存地址分解。
 func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, error) {
 	if math.IsNaN(req.MaxScore) || math.IsInf(req.MaxScore, 0) || req.MaxScore < 0 {
 		req.MaxScore = 0
@@ -161,19 +173,47 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 	if req.WordsPerBlock <= 0 || req.WordSizeBits <= 0 || req.CacheDataWords <= 0 {
 		return nil, fmt.Errorf("Cache 块大小、字长与总字数必须为正整数")
 	}
-	if (req.WordsPerBlock*req.WordSizeBits)%8 != 0 || req.CacheDataWords%req.WordsPerBlock != 0 {
-		return nil, fmt.Errorf("Cache 参数无法整除换算为字节与行数")
+	if req.CacheDataWords%req.WordsPerBlock != 0 {
+		return nil, fmt.Errorf("Cache 总字数无法整除每块字数换算为行数")
 	}
-	blockBytes := (req.WordsPerBlock * req.WordSizeBits) / 8
+
+	addrMode := strings.ToLower(strings.TrimSpace(req.AddressingMode))
+	if addrMode == "" {
+		addrMode = "byte"
+	}
+	if addrMode != "byte" && addrMode != "word" {
+		return nil, fmt.Errorf("addressing_mode 必须为 byte 或 word，当前为 %q", req.AddressingMode)
+	}
+
+	var (
+		expOffset  int
+		offsetMask uint64
+	)
+	if addrMode == "word" {
+		// 按字编址：块内偏移位数仅由每块字数决定。
+		if (req.WordsPerBlock & (req.WordsPerBlock - 1)) != 0 {
+			return nil, fmt.Errorf("按字编址时每块字数 %d 必须为 2 的正整数次幂", req.WordsPerBlock)
+		}
+		expOffset = bits.Len(uint(req.WordsPerBlock)) - 1
+		offsetMask = uint64(req.WordsPerBlock - 1)
+	} else {
+		// 按字节编址：块内偏移位数由每块字节数决定。
+		if (req.WordsPerBlock*req.WordSizeBits)%8 != 0 {
+			return nil, fmt.Errorf("Cache 参数无法整除换算为字节")
+		}
+		blockBytes := (req.WordsPerBlock * req.WordSizeBits) / 8
+		if blockBytes <= 0 || (blockBytes&(blockBytes-1)) != 0 {
+			return nil, fmt.Errorf("块大小 %dB 必须为 2 的正整数次幂", blockBytes)
+		}
+		expOffset = bits.Len(uint(blockBytes)) - 1
+		offsetMask = uint64(blockBytes - 1)
+	}
+
 	cacheLines := req.CacheDataWords / req.WordsPerBlock
-	if blockBytes <= 0 || (blockBytes&(blockBytes-1)) != 0 {
-		return nil, fmt.Errorf("块大小 %dB 必须为 2 的正整数次幂", blockBytes)
-	}
 	if cacheLines <= 0 || (cacheLines&(cacheLines-1)) != 0 {
 		return nil, fmt.Errorf("Cache 行数 %d 必须为 2 的正整数次幂", cacheLines)
 	}
 
-	expOffset := bits.Len(uint(blockBytes)) - 1
 	expIndex := bits.Len(uint(cacheLines)) - 1
 	expTag := req.MainMemAddrBits - expIndex - expOffset
 	if expTag < 0 {
@@ -184,6 +224,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 	if req.WriteBack {
 		dirtyBits = 1
 	}
+	// 直接映射默认无替换位；仅当调用方显式指定 HasReplacementBits 时保留兼容计入 1 位。
 	replBits := 0
 	if req.HasReplacementBits {
 		replBits = 1
@@ -246,7 +287,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 	carryExemptions := 0
 	totalEarned := 0.0
 
-	// 1. Three-box diagram scoring point.
+	// 1. 三格地址结构框核对。
 	if req.DiagramAsScoringPoint {
 		w := nextWeight()
 		boxOrderOK := len(boxRoles) == 3 && boxRoles[0] == "tag" && boxRoles[1] == "index" && boxRoles[2] == "offset"
@@ -285,7 +326,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 		}
 	}
 
-	// 2. Address bit widths.
+	// 2. 地址三位宽核对。
 	{
 		w := nextWeight()
 		if effTag != nil && effIndex != nil && effOffset != nil &&
@@ -320,7 +361,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 		}
 	}
 
-	// 3. Tag entry width per line (with write-back dirty bit check).
+	// 3. 每行标记项位宽核对（含回写脏位漏加检测）。
 	missedDirtyBit := false
 	stuEntryBits := req.StudentTagEntryBits
 	if stuEntryBits != nil && *stuEntryBits <= 0 {
@@ -390,7 +431,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 		}
 	}
 
-	// 4. Total capacity check (supports 148K位 / 18.5KB equivalence & carry-over tolerance on missed dirty bit).
+	// 4. 总容量核对（支持 148K位 / 18.5KB 等价换算及基于学生每行标记项位宽的连带容错）。
 	expKbitsLabel := FormatCapacityLabel(expTotalBits)
 	effEntryForCarry := expEntryBits
 	if stuEntryBits != nil {
@@ -444,12 +485,17 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 					WeightPoints: w,
 					EarnedPoints: w,
 				})
-			} else if missedDirtyBit && stuBits == carryTotalBits {
+			} else if stuEntryBits != nil && *stuEntryBits != expEntryBits && stuBits == carryTotalBits {
+				// 放宽总容量连带容错：只要学生按自算的每行标记项位宽正确套用总容量公式，均触发连带容错保留步骤分。
 				carryExemptions++
 				deduct := round1(w * (2.0 / 6.0))
 				earned := math.Max(0.0, round1(w-deduct))
 				totalEarned += earned
 				carryLabel := FormatCapacityLabel(carryTotalBits)
+				msg := fmt.Sprintf("受每行标记项位宽（实算 %d 位/行）连带影响算得 %s，总容量公式正确，触发连带容错保留步骤分", *stuEntryBits, carryLabel)
+				if missedDirtyBit {
+					msg = fmt.Sprintf("受漏加脏位连带影响算得 %s，总容量公式正确，触发连带容错保留步骤分", carryLabel)
+				}
 				checks = append(checks, WeightedFieldCheck{
 					FieldCheckResult: FieldCheckResult{
 						FieldName:         "total_capacity",
@@ -458,7 +504,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 						ExpectedCarryOver: strPtr(carryLabel),
 						Actual:            strPtr(capStr),
 						Deducted:          false,
-						Message:           fmt.Sprintf("受漏加脏位连带影响算得 %s，总容量公式正确，触发连带容错保留步骤分", carryLabel),
+						Message:           msg,
 					},
 					WeightPoints: w,
 					EarnedPoints: earned,
@@ -481,7 +527,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 		}
 	}
 
-	// 5. Optional main memory address decomposition & bounds check.
+	// 5. 可选主存地址分解与越界核对：需三项均非 nil 且全部匹配才判 exact_match，部分缺失按比例扣分。
 	if req.StudentAddress != nil {
 		w := nextWeight()
 		addr := *req.StudentAddress
@@ -512,23 +558,98 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 				EarnedPoints: 0.0,
 			})
 		} else {
-			offVal := uint64(addr) & uint64(blockBytes-1)
+			offVal := uint64(addr) & offsetMask
 			idxVal := (uint64(addr) >> uint(expOffset)) & uint64(cacheLines-1)
 			tagVal := uint64(addr) >> uint(expOffset+expIndex)
 			decomp := fmt.Sprintf("Tag=%d, Index=%d, Offset=%d", tagVal, idxVal, offVal)
-			totalEarned += w
-			checks = append(checks, WeightedFieldCheck{
-				FieldCheckResult: FieldCheckResult{
-					FieldName:        "address_decomposition",
-					Status:           StatusExactMatch,
-					ExpectedStandard: strPtr(decomp),
-					Actual:           strPtr(decomp),
-					Deducted:         false,
-					Message:          fmt.Sprintf("地址 %d 分解：Tag=%d、行索引=%d、块内偏移=%d", addr, tagVal, idxVal, offVal),
-				},
-				WeightPoints: w,
-				EarnedPoints: w,
-			})
+
+			if req.StudentAddrTag == nil && req.StudentAddrIndex == nil && req.StudentAddrOffset == nil {
+				// 未提供任何学生分解字段时不得循环自证判对，记为缺失待复核。
+				independentErrors++
+				checks = append(checks, WeightedFieldCheck{
+					FieldCheckResult: FieldCheckResult{
+						FieldName:        "address_decomposition",
+						Status:           StatusMissing,
+						ExpectedStandard: strPtr(decomp),
+						Deducted:         true,
+						Message:          fmt.Sprintf("未提供地址 %d 的学生分解结果（标准答案：%s）", addr, decomp),
+					},
+					WeightPoints: w,
+					EarnedPoints: 0.0,
+				})
+			} else {
+				actualDesc := fmt.Sprintf("Tag=%s, Index=%s, Offset=%s",
+					formatOptInt64(req.StudentAddrTag),
+					formatOptInt64(req.StudentAddrIndex),
+					formatOptInt64(req.StudentAddrOffset),
+				)
+				correctCount := 0
+				missingCount := 0
+				wrongCount := 0
+
+				checkPart := func(stu *int64, exp uint64) {
+					if stu == nil {
+						missingCount++
+					} else if *stu == int64(exp) {
+						correctCount++
+					} else {
+						wrongCount++
+					}
+				}
+				checkPart(req.StudentAddrTag, tagVal)
+				checkPart(req.StudentAddrIndex, idxVal)
+				checkPart(req.StudentAddrOffset, offVal)
+
+				if correctCount == 3 && missingCount == 0 && wrongCount == 0 {
+					totalEarned += w
+					checks = append(checks, WeightedFieldCheck{
+						FieldCheckResult: FieldCheckResult{
+							FieldName:        "address_decomposition",
+							Status:           StatusExactMatch,
+							ExpectedStandard: strPtr(decomp),
+							Actual:           strPtr(actualDesc),
+							Deducted:         false,
+							Message:          fmt.Sprintf("地址 %d 分解正确（%s）", addr, actualDesc),
+						},
+						WeightPoints: w,
+						EarnedPoints: w,
+					})
+				} else if missingCount > 0 && wrongCount == 0 {
+					// 部分缺失且已填项均正确：标记 StatusMissing 并按正确项比例计分，不给满分。
+					independentErrors++
+					earned := math.Min(w, round1(w*float64(correctCount)/3.0))
+					if earned >= w && w > 0 {
+						earned = math.Max(0.0, round1(w-0.1))
+					}
+					totalEarned += earned
+					checks = append(checks, WeightedFieldCheck{
+						FieldCheckResult: FieldCheckResult{
+							FieldName:        "address_decomposition",
+							Status:           StatusMissing,
+							ExpectedStandard: strPtr(decomp),
+							Actual:           strPtr(actualDesc),
+							Deducted:         true,
+							Message:          fmt.Sprintf("地址 %d 分解部分缺失（答对 %d/3 项，标准答案：%s）", addr, correctCount, decomp),
+						},
+						WeightPoints: w,
+						EarnedPoints: earned,
+					})
+				} else {
+					independentErrors++
+					checks = append(checks, WeightedFieldCheck{
+						FieldCheckResult: FieldCheckResult{
+							FieldName:        "address_decomposition",
+							Status:           StatusIndependentError,
+							ExpectedStandard: strPtr(decomp),
+							Actual:           strPtr(actualDesc),
+							Deducted:         true,
+							Message:          fmt.Sprintf("地址 %d 分解错误（期望 %s，实填 %s）", addr, decomp, actualDesc),
+						},
+						WeightPoints: w,
+						EarnedPoints: 0.0,
+					})
+				}
+			}
 		}
 	}
 
@@ -541,7 +662,7 @@ func VerifyCacheDirectMap(req CacheDirectMapRequest) (*CacheDirectMapReport, err
 	passed := independentErrors == 0
 	attentionReason := ""
 	if !passed {
-		attentionReason = "Cache 位宽或回写脏位待复核"
+		attentionReason = "Cache 位宽、地址分解或回写脏位待复核"
 	}
 
 	return &CacheDirectMapReport{

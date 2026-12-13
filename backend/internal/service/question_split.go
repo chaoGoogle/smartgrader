@@ -27,7 +27,7 @@ var (
 	reQuestionSubNo     = regexp.MustCompile(`\d+(?:[.\-．]\d+)+`)
 	reQuestionNoDigits  = regexp.MustCompile(`\d+`)
 	reBlankLineSplit    = regexp.MustCompile(`\r?\n[ \t]*\r?\n+`)
-	reSubListStart      = regexp.MustCompile(`(?m)^\s*(?:[#>*_~` + "`" + `]+\s*)*0*1\s*([.、．)）])`)
+	reSubListStart      = regexp.MustCompile(`(?m)^\s*(?:[#>*_~` + "`" + `]+\s*)*(?:[（(]\s*0*1\s*[）)]|0*1\s*([.、．)）]))`)
 	mdLinePrefixPattern = `(?:[ \t]*(?:#{1,6}[ \t]+|>[ \t]*|\*{1,2}|_{1,2})[ \t]*)*`
 )
 

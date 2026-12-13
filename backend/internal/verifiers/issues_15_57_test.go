@@ -51,7 +51,7 @@ func TestIssue16RestoringDivMissingFinalQuotientAndCarryOver(t *testing.T) {
 	if len(noiseRep.StepDiffs) != 5 {
 		t.Fatalf("expected 5 step diffs even with OCR noise, got %d", len(noiseRep.StepDiffs))
 	}
-	if noiseRep.StepDiffs[2].Status != StatusIndependentError || !strings.Contains(noiseRep.StepDiffs[2].Note, "非二进制噪声") {
+	if noiseRep.StepDiffs[2].Status != StatusOCRUncertain || !strings.Contains(noiseRep.StepDiffs[2].Note, "非二进制噪声") {
 		t.Fatalf("expected step 2 degraded with non-binary noise note, got status=%s note=%q", noiseRep.StepDiffs[2].Status, noiseRep.StepDiffs[2].Note)
 	}
 }

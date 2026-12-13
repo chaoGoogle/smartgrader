@@ -52,6 +52,7 @@ export interface QuestionPayload {
   verifier_plugin: string | null;
   verifier_params_json: Record<string, unknown>;
   checklist_items_json: ChecklistItemDraft[];
+  rubric_flags_json?: Record<string, unknown>;
   custom_prompt: string;
   standard_answer: string;
 }
@@ -70,25 +71,63 @@ export interface QuestionItem {
   verifier_plugin: string | null;
   verifier_params_json: Record<string, unknown>;
   checklist_items_json: ChecklistItemDraft[];
+  rubric_flags_json?: Record<string, unknown>;
   custom_prompt: string;
   standard_answer: string;
+}
+
+/** 单题高频失分采分点统计。 */
+export interface AnalyticsMissedPoint {
+  label: string;
+  miss_count: number;
+  total_count: number;
+  miss_rate_pct: number;
+}
+
+/** 按计组题型能力分级聚合的学情统计。 */
+export interface AnalyticsTierStat {
+  capability_tier: string;
+  question_count: number;
+  graded_question_count?: number;
+  avg_score_rate_pct: number;
+  weak_count: number;
+}
+
+/** 按 12 类计组细分题型聚合的学情分布与高频错因统计。 */
+export interface AnalyticsCOTypeStat {
+  co_question_type: string;
+  question_count: number;
+  graded_question_count: number;
+  avg_score_rate_pct: number;
+  weak_question_count: number;
+  top_error_tags: string[];
+}
+
+/** 逐题学情统计行。 */
+export interface AnalyticsQuestionRow {
+  question_id: number;
+  question_no: string;
+  title: string;
+  capability_tier: string;
+  co_question_type?: string;
+  verifier_plugin?: string | null;
+  max_score: number;
+  graded_count?: number;
+  avg_score: number;
+  score_rate_pct: number;
+  needs_attention_count?: number;
+  teacher_adjusted_count?: number;
+  top_missed_points?: AnalyticsMissedPoint[];
+  advice: string;
 }
 
 export interface AnalyticsResponse {
   summary: AssignmentSummary;
   confirmed_avg_score: number;
   stats_scope?: 'all' | 'confirmed';
-  question_stats: Array<{
-    question_id: number;
-    question_no: string;
-    title: string;
-    capability_tier: string;
-    max_score: number;
-    graded_count?: number;
-    avg_score: number;
-    score_rate_pct: number;
-    advice: string;
-  }>;
+  question_stats: AnalyticsQuestionRow[];
+  co_tier_stats?: AnalyticsTierStat[];
+  co_type_stats?: AnalyticsCOTypeStat[];
   student_rows: Array<{
     submission_id: number;
     student_no: string;
@@ -159,6 +198,85 @@ export interface UploadProgressState {
   percent: number;
 }
 
+/** 后端分类器与策略分析管线元信息（对应 analyzer_registry.attachAnalysisProfile）。 */
+export interface AnalysisProfile {
+  strategy_id?: string;
+  mode?: string;
+  classification_source?: string;
+  confidence?: number;
+  matched_rules?: string[];
+  prompt_profile?: string;
+}
+
+/** 确定性验算器与智能判分器输出的统一诊断差异结构（保留旧字段兼容历史数据）。 */
+export interface VerifierDiff {
+  co_question_type?: string;
+  analysis_profile?: AnalysisProfile;
+  plugin_id?: string;
+  plugin_name?: string;
+  checks?: Array<{
+    field?: string;
+    label?: string;
+    expected?: unknown;
+    actual?: unknown;
+    status?: string;
+    weight_points?: number;
+    earned_points?: number;
+    note?: string;
+  }>;
+  // Cache 直接映射 / 组相联映射
+  expected_tag_bits?: number;
+  expected_index_bits?: number;
+  expected_set_index_bits?: number;
+  expected_offset_bits?: number;
+  expected_tag_entry_bits?: number;
+  expected_total_bits?: number;
+  expected_total_kbits_label?: string;
+  expected_hits?: number;
+  expected_hit_rate?: number;
+  // IEEE 754 浮点数（含旧字段兼容）
+  expected_sign_bit?: string;
+  expected_exponent_bits?: string;
+  expected_mantissa_bits?: string;
+  expected_sign?: string;
+  expected_exponent?: string;
+  expected_mantissa?: string;
+  expected_hex?: string;
+  expected_decimal?: string;
+  expected_binary?: string;
+  // 流水线性能（含旧字段兼容）
+  expected_clock_cycle_ns?: number;
+  expected_total_time_ns?: number;
+  expected_total_cycles?: number;
+  expected_cpi?: number;
+  expected_speedup?: number;
+  expected_throughput?: number;
+  expected_efficiency?: number;
+  // 主存扩展计算
+  expected_word_groups?: number;
+  expected_bit_chips_per_group?: number;
+  expected_total_chips?: number;
+  expected_group_ranges?: string[];
+  // L2 二进制竖式乘除
+  x_twos?: string;
+  neg_x_twos?: string;
+  y_twos?: string;
+  expected_product_twos?: string;
+  total_independent_errors?: number;
+  total_carry_over_exemptions?: number;
+  total_ocr_uncertain?: number;
+  step_diffs?: L2StepDiff[];
+  // 诊断摘要、错因标签与降级原因
+  summary?: string;
+  error_tags?: string[];
+  verifier_fallback_reason?: string;
+  matched_dimensions?: string[];
+  missed_dimensions?: string[];
+  relevance_passed?: boolean;
+  score_points?: ScorePoint[];
+  [key: string]: unknown;
+}
+
 export interface SubmissionQuestionGrade {
   id: number;
   question_id: number;
@@ -168,15 +286,7 @@ export interface SubmissionQuestionGrade {
   max_score: number;
   reference_image_url: string | null;
   extracted_content_json: { ocr_text?: string };
-  verifier_diff_json: {
-    step_diffs?: L2StepDiff[];
-    summary?: string;
-    matched_dimensions?: string[];
-    missed_dimensions?: string[];
-    relevance_passed?: boolean;
-    score_points?: ScorePoint[];
-    [key: string]: unknown;
-  };
+  verifier_diff_json: VerifierDiff;
   checklist_state_json: L3CheckItem[];
   cropped_diagram_url: string | null;
   ai_draft_score: number;

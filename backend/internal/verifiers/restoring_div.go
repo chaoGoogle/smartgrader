@@ -1,6 +1,7 @@
 package verifiers
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -12,14 +13,14 @@ const (
 	RestoringDivPluginName = "原码恢复余数除 / 加减交替除逐位验算器"
 )
 
-// DivStepInput represents one student-transcribed division step.
+// DivStepInput 表示学生单轮除法的转写结果。
 type DivStepInput struct {
 	Step        int     `json:"step"`
 	QuotientBit string  `json:"quotient_bit"`
 	Remainder   *string `json:"remainder,omitempty"`
 }
 
-// RestoringDivRequest holds parameters for restoring / non-restoring sign-magnitude division.
+// RestoringDivRequest 保存原码恢复余数除 / 加减交替除的题目与作答参数。
 type RestoringDivRequest struct {
 	X             string         `json:"x"`
 	Y             string         `json:"y"`
@@ -36,7 +37,7 @@ func defaultRestoringDivRequest() RestoringDivRequest {
 	}
 }
 
-// DivStepDiff represents a per-step comparison for division verification.
+// DivStepDiff 表示原码除法单轮验算差异。
 type DivStepDiff struct {
 	Step              int         `json:"step"`
 	ExpectedQBit      string      `json:"expected_q_bit"`
@@ -50,7 +51,7 @@ type DivStepDiff struct {
 	Note              string      `json:"note"`
 }
 
-// RestoringDivReport is the full verification report for restoring / non-restoring division.
+// RestoringDivReport 是原码恢复余数除 / 加减交替除的完整验算报告。
 type RestoringDivReport struct {
 	PluginID                 string              `json:"plugin_id"`
 	PluginName               string              `json:"plugin_name"`
@@ -59,6 +60,7 @@ type RestoringDivReport struct {
 	AttentionReason          string              `json:"attention_reason"`
 	TotalIndependentErrors   int                 `json:"total_independent_errors"`
 	TotalCarryOverExemptions int                 `json:"total_carry_over_exemptions"`
+	TotalOCRUncertain        int                 `json:"total_ocr_uncertain"`
 	TotalScore               float64             `json:"total_score"`
 	SuggestedScore           float64             `json:"suggested_score"`
 	MaxScore                 float64             `json:"max_score"`
@@ -69,7 +71,7 @@ type RestoringDivReport struct {
 	QuotientCheck            *WeightedFieldCheck `json:"quotient_check,omitempty"`
 }
 
-// VerifyRestoringDiv verifies fixed-point sign-magnitude division (restoring or non_restoring).
+// VerifyRestoringDiv 对原码定点小数恢复余数除 / 加减交替除执行逐轮确定性验算。
 func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 	if req.Mode != "restoring" && req.Mode != "non_restoring" {
 		return nil, fmt.Errorf("mode 必须为 restoring 或 non_restoring，当前为 %q", req.Mode)
@@ -111,8 +113,10 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 	rem := absX - absY
 	expectedQBits := make([]string, 0, n+1)
 	expectedRems := make([]string, 0, n+1)
+	expectedRemVals := make([]int64, 0, n+1)
 	expectedQBits = append(expectedQBits, "0")
 	expectedRems = append(expectedRems, IntToTwos(rem, scale+1))
+	expectedRemVals = append(expectedRemVals, rem)
 
 	if req.Mode == "restoring" {
 		rem += absY
@@ -125,6 +129,7 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 				rem += absY
 			}
 			expectedRems = append(expectedRems, IntToTwos(rem, scale+1))
+			expectedRemVals = append(expectedRemVals, rem)
 		}
 	} else {
 		for i := 0; i < n; i++ {
@@ -139,6 +144,7 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 				expectedQBits = append(expectedQBits, "0")
 			}
 			expectedRems = append(expectedRems, IntToTwos(rem, scale+1))
+			expectedRemVals = append(expectedRemVals, rem)
 		}
 	}
 
@@ -148,7 +154,7 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 	}
 
 	hasFinalQuotient := req.FinalQuotient != nil && strings.TrimSpace(*req.FinalQuotient) != ""
-	// 最终商固定计入权重分母，防止漏写最终商反拿满分
+	// 最终商固定计入权重分母，防止漏写最终商反拿满分。
 	totalItems := len(expectedQBits) + 1
 	nominals := make([]float64, totalItems)
 	for i := range nominals {
@@ -159,21 +165,27 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 	stepDiffs := make([]DivStepDiff, 0, len(expectedQBits))
 	independentErrors := 0
 	carryOverExemptions := 0
+	ocrUncertain := 0
 	totalEarned := 0.0
 
-	// 连带推演余数基准（基于前轮学生余数继续推演，支持连带免扣）
+	// 连带推演余数基准（基于前轮学生余数继续推演，支持连带免扣）。
 	coRem := absX - absY
 	remBitWidth := scale + 1
+	doubleRemBitWidth := scale + 2
+	step0RestoredRem := IntToTwos(absX, remBitWidth)
+	step0RestoredRemDouble := IntToTwos(absX, doubleRemBitWidth)
 
 	for idx, expQ := range expectedQBits {
 		w := itemWeights[idx]
 		expR := expectedRems[idx]
+		expRDouble := IntToTwos(expectedRemVals[idx], doubleRemBitWidth)
 
-		var coExpQ, coExpR string
+		var coExpQ, coExpR, coExpRDouble string
 		var coNextRem int64
 		if idx == 0 {
 			coExpQ = "0"
 			coExpR = IntToTwos(coRem, remBitWidth)
+			coExpRDouble = IntToTwos(coRem, doubleRemBitWidth)
 			coNextRem = coRem
 			if req.Mode == "restoring" {
 				coNextRem = coRem + absY
@@ -188,6 +200,7 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 				coNextRem = rTmp + absY
 			}
 			coExpR = IntToTwos(coNextRem, remBitWidth)
+			coExpRDouble = IntToTwos(coNextRem, doubleRemBitWidth)
 		} else {
 			var rTmp int64
 			if coRem < 0 {
@@ -202,6 +215,7 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 			}
 			coNextRem = rTmp
 			coExpR = IntToTwos(coNextRem, remBitWidth)
+			coExpRDouble = IntToTwos(coNextRem, doubleRemBitWidth)
 		}
 
 		stu, exists := stepMap[idx]
@@ -229,25 +243,38 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 			stuR, rErr = NormalizeBits(*stu.Remainder)
 		}
 		if qErr != nil || rErr != nil {
-			independentErrors++
+			// OCR 非二进制噪声按不确定处理：不扣分，但必须标红转人工复核。
+			ocrUncertain++
+			totalEarned += w
+			studentRemDisplay := stuR
+			if hasRem && rErr != nil {
+				studentRemDisplay = strings.TrimSpace(*stu.Remainder)
+			}
 			stepDiffs = append(stepDiffs, DivStepDiff{
 				Step:              idx,
 				ExpectedQBit:      expQ,
 				StudentQBit:       strings.TrimSpace(stu.QuotientBit),
 				ExpectedRemainder: expR,
-				StudentRemainder:  stuR,
-				Status:            StatusIndependentError,
+				StudentRemainder:  studentRemDisplay,
+				Status:            StatusOCRUncertain,
 				WeightPoints:      w,
-				EarnedPoints:      0.0,
-				DeductedPoints:    w,
-				Note:              fmt.Sprintf("第 %d 轮包含非二进制噪声字符，待人工核对", idx),
+				EarnedPoints:      w,
+				DeductedPoints:    0.0,
+				Note:              fmt.Sprintf("第 %d 轮包含非二进制噪声字符，暂不扣分，待人工核对", idx),
 			})
 			coRem = coNextRem
 			continue
 		}
 
-		remOK := !hasRem || stuR == expR
-		coRemOK := !hasRem || stuR == coExpR
+		// 同时支持单符号位（scale+1 位）与双符号位（scale+2 位，如 00.xxxx / 11.xxxx）补码余数。
+		remOK := !hasRem || stuR == expR || (len(stuR) == doubleRemBitWidth && stuR == expRDouble)
+		// 恢复余数法 Step 0 同时兼容未恢复余数（absX-absY）与已恢复余数（absX）两种写法。
+		if !remOK && idx == 0 && req.Mode == "restoring" {
+			if stuR == step0RestoredRem || (len(stuR) == doubleRemBitWidth && stuR == step0RestoredRemDouble) {
+				remOK = true
+			}
+		}
+		coRemOK := !hasRem || stuR == coExpR || (len(stuR) == doubleRemBitWidth && stuR == coExpRDouble)
 
 		if stuQ == expQ && remOK {
 			note := "商位正确"
@@ -304,11 +331,17 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 			})
 		}
 
-		// 若学生填写了合法余数，以其作为下一轮连带推演基准
-		if hasRem && len(stuR) == remBitWidth {
+		// 若学生填写了合法单符号位或双符号位余数，以其作为下一轮连带推演基准。
+		if hasRem && (len(stuR) == remBitWidth || len(stuR) == doubleRemBitWidth) {
 			if parsedRem, err := parseTwosBits(stuR); err == nil {
 				if idx == 0 && req.Mode == "restoring" {
-					coRem = parsedRem + absY
+					// 若学生 Step 0 填写的是未恢复负余数（如 absX-absY），进入下一轮前加 |Y| 恢复；
+					// 若已为非负余数（已恢复为 absX），则直接使用，避免双重加 |Y|。
+					if parsedRem < 0 {
+						coRem = parsedRem + absY
+					} else {
+						coRem = parsedRem
+					}
 				} else {
 					coRem = parsedRem
 				}
@@ -332,39 +365,71 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 	var quotientCheck *WeightedFieldCheck
 	if hasFinalQuotient {
 		sClean := normalizeSignPrefix(*req.FinalQuotient)
-		var ok bool
-		if fs, ff, err := normProductBits(sClean); err == nil {
-			if bd, err2 := DiffBits(fracQ, ff); err2 == nil {
-				ok = fs == expSign && bd.IsExactMatch
-			}
-		}
-		if ok {
-			totalEarned += qw
-			quotientCheck = &WeightedFieldCheck{
-				FieldCheckResult: FieldCheckResult{
-					FieldName:        "final_quotient",
-					Status:           StatusExactMatch,
-					ExpectedStandard: strPtr(expQuot),
-					Actual:           strPtr(sClean),
-					Deducted:         false,
-					Message:          "最终商结论正确",
-				},
-				WeightPoints: qw,
-				EarnedPoints: qw,
+		fs, ff, parseErr := normProductBits(sClean)
+		if parseErr != nil {
+			if errors.Is(parseErr, errProductOverflow) {
+				independentErrors++
+				quotientCheck = &WeightedFieldCheck{
+					FieldCheckResult: FieldCheckResult{
+						FieldName:        "final_quotient",
+						Status:           StatusIndependentError,
+						ExpectedStandard: strPtr(expQuot),
+						Actual:           strPtr(sClean),
+						Deducted:         true,
+						Message:          fmt.Sprintf("最终商整数位或符号位溢出，标准答案应为 %s", expQuot),
+					},
+					WeightPoints: qw,
+					EarnedPoints: 0.0,
+				}
+			} else {
+				// 非二进制 OCR 噪声按不确定处理：不扣分，但转人工确认。
+				ocrUncertain++
+				totalEarned += qw
+				quotientCheck = &WeightedFieldCheck{
+					FieldCheckResult: FieldCheckResult{
+						FieldName:        "final_quotient",
+						Status:           StatusOCRUncertain,
+						ExpectedStandard: strPtr(expQuot),
+						Actual:           strPtr(sClean),
+						Deducted:         false,
+						Message:          fmt.Sprintf("最终商包含非二进制 OCR 噪声字符（标准答案 %s），暂不扣分，待人工核对", expQuot),
+					},
+					WeightPoints: qw,
+					EarnedPoints: qw,
+				}
 			}
 		} else {
-			independentErrors++
-			quotientCheck = &WeightedFieldCheck{
-				FieldCheckResult: FieldCheckResult{
-					FieldName:        "final_quotient",
-					Status:           StatusIndependentError,
-					ExpectedStandard: strPtr(expQuot),
-					Actual:           strPtr(sClean),
-					Deducted:         true,
-					Message:          fmt.Sprintf("最终商错误，标准答案应为 %s", expQuot),
-				},
-				WeightPoints: qw,
-				EarnedPoints: 0.0,
+			bd, err2 := DiffBits(fracQ, ff)
+			// 被除数为 0 时商为 0，放行 +0 / -0 两种符号写法。
+			signOK := fs == expSign || absX == 0
+			if err2 == nil && signOK && bd.IsExactMatch {
+				totalEarned += qw
+				quotientCheck = &WeightedFieldCheck{
+					FieldCheckResult: FieldCheckResult{
+						FieldName:        "final_quotient",
+						Status:           StatusExactMatch,
+						ExpectedStandard: strPtr(expQuot),
+						Actual:           strPtr(sClean),
+						Deducted:         false,
+						Message:          "最终商结论正确",
+					},
+					WeightPoints: qw,
+					EarnedPoints: qw,
+				}
+			} else {
+				independentErrors++
+				quotientCheck = &WeightedFieldCheck{
+					FieldCheckResult: FieldCheckResult{
+						FieldName:        "final_quotient",
+						Status:           StatusIndependentError,
+						ExpectedStandard: strPtr(expQuot),
+						Actual:           strPtr(sClean),
+						Deducted:         true,
+						Message:          fmt.Sprintf("最终商错误，标准答案应为 %s", expQuot),
+					},
+					WeightPoints: qw,
+					EarnedPoints: 0.0,
+				}
 			}
 		}
 	} else {
@@ -389,10 +454,14 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 	} else {
 		suggested = 0.0
 	}
-	passed := independentErrors == 0
+	passed := independentErrors == 0 && ocrUncertain == 0
 	attentionReason := ""
-	if !passed {
+	if independentErrors > 0 && ocrUncertain > 0 {
+		attentionReason = fmt.Sprintf("L2 竖式检出 %d 处错位，另有 %d 轮存在 OCR 噪声待人工核对", independentErrors, ocrUncertain)
+	} else if independentErrors > 0 {
 		attentionReason = fmt.Sprintf("L2 竖式检出 %d 处错位", independentErrors)
+	} else if ocrUncertain > 0 {
+		attentionReason = fmt.Sprintf("L2 竖式有 %d 轮存在 OCR 噪声字符，暂不扣分，待人工核对", ocrUncertain)
 	}
 
 	return &RestoringDivReport{
@@ -403,6 +472,7 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 		AttentionReason:          attentionReason,
 		TotalIndependentErrors:   independentErrors,
 		TotalCarryOverExemptions: carryOverExemptions,
+		TotalOCRUncertain:        ocrUncertain,
 		TotalScore:               suggested,
 		SuggestedScore:           suggested,
 		MaxScore:                 req.MaxScore,
@@ -414,9 +484,10 @@ func VerifyRestoringDiv(req RestoringDivRequest) (*RestoringDivReport, error) {
 	}, nil
 }
 
+// parseTwosBits 将单/双符号位补码二进制串解析为有符号整数。
 func parseTwosBits(bits string) (int64, error) {
 	if len(bits) == 0 || len(bits) > 62 {
-		return 0, fmt.Errorf("invalid twos bit width: %d", len(bits))
+		return 0, fmt.Errorf("非法补码位宽：%d", len(bits))
 	}
 	u, err := strconv.ParseInt(bits, 2, 64)
 	if err != nil {

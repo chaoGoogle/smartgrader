@@ -47,6 +47,7 @@ type QuestionItem struct {
 	VerifierPlugin        *string               `json:"verifier_plugin"`
 	VerifierParamsJSON    map[string]any        `json:"verifier_params_json"`
 	ChecklistItemsJSON    []model.ChecklistItem `json:"checklist_items_json"`
+	RubricFlagsJSON       map[string]any        `json:"rubric_flags_json"`
 	CustomPrompt          string                `json:"custom_prompt"`
 	StandardAnswer        string                `json:"standard_answer"`
 }
@@ -427,10 +428,11 @@ func (s *Server) handleDeleteAssignment(w http.ResponseWriter, r *http.Request) 
 		writeError(w, status, msg)
 		return
 	}
-	if service.IsGrading(assignmentID) {
+	if !service.TryStartAssignmentMutation(assignmentID) {
 		writeError(w, http.StatusConflict, "该任务正在批量批改/复测中，请等待完成后再删除")
 		return
 	}
+	defer service.FinishAssignmentMutation(assignmentID)
 
 	// 收集关联图片资产 ID 与裁切图路径，删除任务后回收孤儿磁盘文件
 	var candidateAssetIDs []int64
@@ -554,8 +556,33 @@ type questionPayloadRequest struct {
 	VerifierPlugin        *string               `json:"verifier_plugin"`
 	VerifierParamsJSON    map[string]any        `json:"verifier_params_json"`
 	ChecklistItemsJSON    []model.ChecklistItem `json:"checklist_items_json"`
+	RubricFlagsJSON       map[string]any        `json:"rubric_flags_json"`
 	CustomPrompt          string                `json:"custom_prompt"`
 	StandardAnswer        string                `json:"standard_answer"`
+}
+
+
+// validateVerifierPluginForTier 校验程序验算器插件是否受支持且与题型能力分级匹配。
+func validateVerifierPluginForTier(tier, plugin string) (int, string) {
+	switch plugin {
+	case "cache_direct_map":
+		if tier != model.TierL1DiagramCalc {
+			return http.StatusBadRequest, fmt.Sprintf("题型分级 %s 不支持验算器插件 %s（仅适用于 L1_DIAGRAM_CALC）", tier, plugin)
+		}
+		return 0, ""
+	case "cache_set_assoc", "memory_expansion", "ieee754_float", "pipeline_perf":
+		if tier != model.TierL1DiagramCalc && tier != model.TierL1Text {
+			return http.StatusBadRequest, fmt.Sprintf("题型分级 %s 不支持验算器插件 %s（仅适用于 L1_DIAGRAM_CALC / L1_TEXT）", tier, plugin)
+		}
+		return 0, ""
+	case "sign_mag_mul", "booth_mul", "restoring_div":
+		if tier != model.TierL2BinaryVertical {
+			return http.StatusBadRequest, fmt.Sprintf("题型分级 %s 不支持验算器插件 %s（仅适用于 L2_BINARY_VERTICAL）", tier, plugin)
+		}
+		return 0, ""
+	default:
+		return http.StatusBadRequest, fmt.Sprintf("不支持的验算器插件：%s", plugin)
+	}
 }
 
 func (s *Server) validateQuestionPayload(req *questionPayloadRequest, ownerID int64) (int, string) {
@@ -589,6 +616,9 @@ func (s *Server) validateQuestionPayload(req *questionPayloadRequest, ownerID in
 			req.VerifierPlugin = nil
 		} else {
 			req.VerifierPlugin = &trimmed
+			if st, msg := validateVerifierPluginForTier(req.CapabilityTier, trimmed); st != 0 {
+				return st, msg
+			}
 		}
 	}
 	if req.VerifierParamsJSON == nil {
@@ -596,6 +626,26 @@ func (s *Server) validateQuestionPayload(req *questionPayloadRequest, ownerID in
 	}
 	if req.ChecklistItemsJSON == nil {
 		req.ChecklistItemsJSON = []model.ChecklistItem{}
+	}
+	if req.RubricFlagsJSON == nil {
+		req.RubricFlagsJSON = map[string]any{}
+	}
+	// 校验教师显式指定的计组细分题型覆盖值（空字符串视为自动识别并清除覆盖）
+	if rawCO, exists := req.RubricFlagsJSON["co_question_type"]; exists && rawCO != nil {
+		rawStr, ok := rawCO.(string)
+		if !ok {
+			return http.StatusBadRequest, "rubric_flags_json.co_question_type 必须为字符串"
+		}
+		trimmed := strings.TrimSpace(rawStr)
+		if trimmed == "" {
+			delete(req.RubricFlagsJSON, "co_question_type")
+		} else {
+			parsed, valid := service.ParseCOQuestionType(trimmed)
+			if !valid {
+				return http.StatusBadRequest, fmt.Sprintf("不支持的计组细分题型：%s", trimmed)
+			}
+			req.RubricFlagsJSON["co_question_type"] = string(parsed)
+		}
 	}
 	if len(req.ChecklistItemsJSON) > 0 {
 		sumPoints := 0.0
@@ -670,10 +720,11 @@ func (s *Server) handleCreateQuestion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, msg)
 		return
 	}
-	if service.IsGrading(assignmentID) {
+	if !service.TryStartAssignmentMutation(assignmentID) {
 		writeError(w, http.StatusConflict, "该任务正在批量批改/复测中，请等待完成后再新增题目")
 		return
 	}
+	defer service.FinishAssignmentMutation(assignmentID)
 
 	var req questionPayloadRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -691,6 +742,7 @@ func (s *Server) handleCreateQuestion(w http.ResponseWriter, r *http.Request) {
 	}
 	paramsBytes, _ := json.Marshal(req.VerifierParamsJSON)
 	checklistBytes, _ := json.Marshal(req.ChecklistItemsJSON)
+	rubricFlagsBytes, _ := json.Marshal(req.RubricFlagsJSON)
 
 	tx, err := s.db.BeginTx(r.Context(), nil)
 	if err != nil {
@@ -704,10 +756,10 @@ func (s *Server) handleCreateQuestion(w http.ResponseWriter, r *http.Request) {
 			assignment_id, order_index, question_no, title, capability_tier,
 			max_score, reference_image_id, diagram_as_scoring_point, verifier_plugin,
 			verifier_params_json, checklist_items_json, rubric_flags_json, custom_prompt, standard_answer
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		assignmentID, req.OrderIndex, req.QuestionNo, req.Title, req.CapabilityTier,
 		req.MaxScore, req.ReferenceImageID, diagInt, req.VerifierPlugin,
-		string(paramsBytes), string(checklistBytes), req.CustomPrompt, req.StandardAnswer,
+		string(paramsBytes), string(checklistBytes), string(rubricFlagsBytes), req.CustomPrompt, req.StandardAnswer,
 	)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "创建题目失败")
@@ -749,10 +801,11 @@ func (s *Server) handleUpdateQuestion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, msg)
 		return
 	}
-	if service.IsGrading(assignmentID) {
+	if !service.TryStartAssignmentMutation(assignmentID) {
 		writeError(w, http.StatusConflict, "该任务正在批量批改/复测中，请等待完成后再修改题目")
 		return
 	}
+	defer service.FinishAssignmentMutation(assignmentID)
 
 	var req questionPayloadRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -770,6 +823,7 @@ func (s *Server) handleUpdateQuestion(w http.ResponseWriter, r *http.Request) {
 	}
 	paramsBytes, _ := json.Marshal(req.VerifierParamsJSON)
 	checklistBytes, _ := json.Marshal(req.ChecklistItemsJSON)
+	rubricFlagsBytes, _ := json.Marshal(req.RubricFlagsJSON)
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -793,12 +847,12 @@ func (s *Server) handleUpdateQuestion(w http.ResponseWriter, r *http.Request) {
 		    SET order_index = ?, question_no = ?, title = ?, capability_tier = ?,
 		        max_score = ?, reference_image_id = ?, diagram_as_scoring_point = ?,
 		        verifier_plugin = ?, verifier_params_json = ?, checklist_items_json = ?,
-		        custom_prompt = ?, standard_answer = ?
+		        rubric_flags_json = ?, custom_prompt = ?, standard_answer = ?
 		  WHERE id = ?`,
 		req.OrderIndex, req.QuestionNo, req.Title, req.CapabilityTier,
 		req.MaxScore, req.ReferenceImageID, diagInt,
 		req.VerifierPlugin, string(paramsBytes), string(checklistBytes),
-		req.CustomPrompt, req.StandardAnswer, questionID,
+		string(rubricFlagsBytes), req.CustomPrompt, req.StandardAnswer, questionID,
 	)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "更新题目失败")
@@ -852,10 +906,11 @@ func (s *Server) handleDeleteQuestion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, msg)
 		return
 	}
-	if service.IsGrading(assignmentID) {
+	if !service.TryStartAssignmentMutation(assignmentID) {
 		writeError(w, http.StatusConflict, "该任务正在批量批改/复测中，请等待完成后再删除题目")
 		return
 	}
+	defer service.FinishAssignmentMutation(assignmentID)
 
 	// 收集关联参考图资产 ID 与裁切图路径，删除题目后回收孤儿磁盘文件
 	var candidateAssetIDs []int64
@@ -1041,9 +1096,14 @@ func (s *Server) handleReverseRubric(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	rawBytes, err := io.ReadAll(io.LimitReader(file, s.cfg.MaxUploadBytes()+1))
+	maxUpload := s.cfg.MaxUploadBytes()
+	rawBytes, err := io.ReadAll(io.LimitReader(file, maxUpload+1))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "读取上传图片失败")
+		return
+	}
+	if int64(len(rawBytes)) > maxUpload {
+		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("参考图超过大小限制（上限 %d MB）", s.cfg.MaxUploadMB))
 		return
 	}
 
@@ -1168,7 +1228,7 @@ func (s *Server) listQuestionItems(assignmentID int64) ([]QuestionItem, error) {
 	rows, err := s.db.Query(
 		`SELECT id, assignment_id, order_index, question_no, title, capability_tier,
 		        max_score, reference_image_id, diagram_as_scoring_point, verifier_plugin,
-		        verifier_params_json, checklist_items_json, custom_prompt, standard_answer
+		        verifier_params_json, checklist_items_json, rubric_flags_json, custom_prompt, standard_answer
 		   FROM assignment_questions
 		  WHERE assignment_id = ?
 		  ORDER BY order_index ASC, id ASC`,
@@ -1194,7 +1254,7 @@ func (s *Server) getQuestionItem(questionID int64) (*QuestionItem, error) {
 	rows, err := s.db.Query(
 		`SELECT id, assignment_id, order_index, question_no, title, capability_tier,
 		        max_score, reference_image_id, diagram_as_scoring_point, verifier_plugin,
-		        verifier_params_json, checklist_items_json, custom_prompt, standard_answer
+		        verifier_params_json, checklist_items_json, rubric_flags_json, custom_prompt, standard_answer
 		   FROM assignment_questions
 		  WHERE id = ?`,
 		questionID,
@@ -1219,10 +1279,11 @@ func scanQuestionItem(rows *sql.Rows) (QuestionItem, error) {
 	var diagInt int
 	var plugin sql.NullString
 	var paramsRaw, checklistRaw string
+	var rubricFlagsRaw sql.NullString
 	if err := rows.Scan(
 		&q.ID, &q.AssignmentID, &q.OrderIndex, &q.QuestionNo, &q.Title, &q.CapabilityTier,
 		&q.MaxScore, &refID, &diagInt, &plugin,
-		&paramsRaw, &checklistRaw, &q.CustomPrompt, &q.StandardAnswer,
+		&paramsRaw, &checklistRaw, &rubricFlagsRaw, &q.CustomPrompt, &q.StandardAnswer,
 	); err != nil {
 		return q, err
 	}
@@ -1241,5 +1302,12 @@ func scanQuestionItem(rows *sql.Rows) (QuestionItem, error) {
 	_ = json.Unmarshal([]byte(paramsRaw), &q.VerifierParamsJSON)
 	q.ChecklistItemsJSON = []model.ChecklistItem{}
 	_ = json.Unmarshal([]byte(checklistRaw), &q.ChecklistItemsJSON)
+	q.RubricFlagsJSON = map[string]any{}
+	if rubricFlagsRaw.Valid && strings.TrimSpace(rubricFlagsRaw.String) != "" {
+		_ = json.Unmarshal([]byte(rubricFlagsRaw.String), &q.RubricFlagsJSON)
+		if q.RubricFlagsJSON == nil {
+			q.RubricFlagsJSON = map[string]any{}
+		}
+	}
 	return q, nil
 }
